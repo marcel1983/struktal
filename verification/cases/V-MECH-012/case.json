@@ -1,0 +1,39 @@
+{
+  "case_id": "V-MECH-012",
+  "title": "A joint held only by a load-only frame is a mechanism",
+  "feature_ids": [
+    "F01-014",
+    "F08",
+    "stability"
+  ],
+  "model": "model.json",
+  "model_sha256": "89abe1a90d2099568fe746d0e7427f893149a8d301db4911980e15272cd2c487",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Joint 3 has no stiffness: six free rigid-body components",
+    "derivation": [
+      "nullity(K) = 6"
+    ]
+  },
+  "expected_status": [
+    {
+      "case": "LC1",
+      "completion": "error",
+      "physical_status": "mechanism",
+      "message_contains": "nullity = 6 (exact)"
+    },
+    {
+      "case": "LC1",
+      "completion": "error",
+      "physical_status": "mechanism",
+      "message_contains": "moves 1/3 joints"
+    }
+  ],
+  "expected": [],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}
