@@ -1,6 +1,6 @@
 # Plan para igualar el alcance no lineal de OpenSees
 
-Fecha: 2026-12-17. Estado: en ejecución. Fase 1 (P-Delta en barras) implementada y verificada; el resto de fases está planificado. Decisiones relacionadas: 0013 (motores externos como segunda opinión), 0027 (arquitectura del plan) y 0028 (P-Delta).
+Fecha: 2026-12-17. Estado: en ejecución. Fase 1 (P-Delta en barras) implementada y verificada; fase 2 parcial (materiales uniaxiales bilineal/elastoplástico perfecto, secciones de fibra homogéneas, barra no lineal y Newton con pasos de carga); el resto de fases está planificado. Decisiones relacionadas: 0013 (motores externos como segunda opinión), 0027 (arquitectura del plan), 0028 (P-Delta) y 0029 (materiales y fibras).
 
 ## Objetivo y límites
 
@@ -15,9 +15,9 @@ Cubrir con Struktal las capacidades de análisis no lineal de OpenSees que sirve
 | Capacidad | En OpenSees | Requisitos Struktal | Fase | Estado 2026-12-17 |
 |---|---|---|---|---|
 | P-Delta en barras | `geomTransf PDelta` | F08-005 | 1 | **Implementado y verificado** (barras; sin láminas) |
-| Estática no lineal con Newton, control de carga/desplazamiento/arco | `algorithm Newton`/`ModifiedNewton`, `integrator LoadControl`/`DisplacementControl`/`ArcLength`, `test` | F12-001, F12-005 | 2, 8 | No implementado: P-Delta usa iteración de punto fijo con carga completa |
-| Materiales uniaxiales | `Elastic`, `ElasticPP`, `Steel01/02`, `Concrete01/02`, `Hysteretic`, `ElasticPPGap`, etc. | F12-001 | 2 | No implementado |
-| Secciones de fibra y plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | F12-002 | 2 | No implementado |
+| Estática no lineal con Newton, control de carga/desplazamiento/arco | `algorithm Newton`/`ModifiedNewton`, `integrator LoadControl`/`DisplacementControl`/`ArcLength`, `test` | F12-001, F12-005 | 2, 8 | Parcial: Newton con pasos de carga (`steps`) para materiales con fibras; sin control por desplazamiento ni arco; P-Delta sigue con iteración de punto fijo |
+| Materiales uniaxiales | `Elastic`, `ElasticPP`, `Steel01/02`, `Concrete01/02`, `Hysteretic`, `ElasticPPGap`, etc. | F12-001 | 2 | Parcial: `Bilinear` (cinemático) y `ElasticPerfectlyPlastic` con commit/revert; sin hormigón ni histéresis |
+| Secciones de fibra y plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | F12-002 | 2 | Parcial: fibras homogéneas (un material) en barras Euler–Bernoulli en desplazamientos con 5 puntos de Gauss; sin rótulas concentradas ni secciones mixtas |
 | Rótulas plásticas concentradas | `beamWithHinges`, rótulas | F12-002 | 3 | No implementado |
 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores) | `zeroLength`/`twoNodeLink` con materiales uniaxiales, `viscous`, `ViscousDamper`, etc. | F04-007, F12-003 | 3 | No implementado |
 | Grandes desplazamientos | `geomTransf Corotational` | F12-004 | 4 | No implementado (solo P-Delta) |
@@ -28,14 +28,15 @@ Cubrir con Struktal las capacidades de análisis no lineal de OpenSees que sirve
 | Estado estacionario, PSD, FNA, fuerza objetivo | análisis en frecuencia y no lineales rápidos | F14-001..005 | 8 | No implementado |
 | Cargas móviles y líneas de influencia | `MovingLoad` y herramientas asociadas | F15-001..003 | 8 | No implementado |
 
-**Evaluación honesta:** de los requisitos no lineales del inventario (familias F08-005/006, F11, F12, F13, F14, F15 y partes de F03/F04), hoy solo F08-005 está implementado y verificado. **No se iguala todavía el alcance no lineal de OpenSees.** La fase 1 es la base geométrica; las fases 2 a 8 son el resto del camino.
+**Evaluación honesta:** de los requisitos no lineales del inventario (familias F08-005/006, F11, F12, F13, F14, F15 y partes de F03/F04), hoy F08-005 está verificado y F12-001/F12-002 están parciales (leyes básicas y fibras en barras con control de carga). **No se iguala todavía el alcance no lineal de OpenSees.** Las fases 2 (resto) a 8 son el camino pendiente.
 
 ## Arquitectura propuesta
 
 ### Esquema del modelo
 
-- **v9 (actual):** `LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance }`, con `geometric: None | PDelta`. `None` resuelve como estático lineal y queda reservado para la futura no linealidad de material. Los archivos anteriores a v9 con este tipo se rechazan; los demás migran sin cambios.
-- **Fase 2:** materiales uniaxiales con leyes y parámetros (`Elastic`, `ElasticPP`, `Bilinear`/`Steel01`, `Concrete`...), secciones de fibra (`FiberSection` con fibras o parches y material), y campos de control en el caso no lineal: pasos de carga, algoritmo, criterio de convergencia y control (carga o desplazamiento).
+- **v9:** `LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance }`, con `geometric: None | PDelta` (decisión 0028).
+- **v10 (actual, decisión 0029):** `materials[].nonlinear` (`Bilinear`, `ElasticPerfectlyPlastic`), `sections[].fibers` (fibras `{ area, y, z }`), `NonlinearStatic.steps` y resultados v3 con `NonlinearResult.steps`. Los archivos anteriores a v10 con estos campos se rechazan; un caso v9 sin `steps` migra con 1 paso.
+- **Pendiente de fase 2:** leyes de hormigón e histéresis, secciones de fibra con varios materiales, control por desplazamiento y arco, y campos de algoritmo explícitos si hacen falta.
 - **Fase 3:** entidad `Link` entre dos nudos con seis componentes, rigidez o material uniaxial por componente, y rótulas plásticas en barras.
 - **Fase 4:** transformación corotacional por barra o caso, pandeo lineal como tipo de caso, y rigidez geométrica en láminas.
 - **Fase 5:** casos `TimeHistory` (modal lineal, integración directa lineal y no lineal), funciones de excitación, amortiguamiento de Rayleigh/modal, condiciones iniciales y registros de salida.
@@ -49,7 +50,7 @@ Cada cambio de esquema sube la versión y añade la migración o el rechazo expl
 
 - **Estado y retorno:** cada material, sección y elemento guarda estado de prueba y confirma o revierte al cerrar la iteración (`commit`/`revert`), para que un paso fallido no deje estado parcial.
 - **Solución incremental-iterativa:** pasos de carga con Newton-Raphson (y variantes), criterios de convergencia por norma de desplazamiento, fuerza o energía, con número máximo de iteraciones y mensaje explícito al no converger.
-- **Matriz tangente:** los materiales con ablandamiento, plasticidad no asociada o pandeo pueden dar tangentes indefinidas o no simétricas; el control por desplazamiento o arco necesita sistemas aumentados. Los backends actuales (`faer-sparse-ldlt` y `skyline-ldlt`) solo admiten matrices simétricas definidas positivas. **Decisión pendiente:** backend para matrices indefinidas/no simétricas (MUMPS u otro) antes de las fases 2 y 4; sin regularizaciones ocultas.
+- **Matriz tangente:** con endurecimiento positivo la tangente de fibra es simétrica y definida positiva y los backends actuales (`faer-sparse-ldlt`, `skyline-ldlt`) sirven. Los materiales con ablandamiento, el colapso perfectamente plástico o el pandeo pueden dar tangentes indefinidas o no simétricas; el control por desplazamiento o arco necesita sistemas aumentados. **Decisión pendiente:** backend para matrices indefinidas/no simétricas (MUMPS u otro) para esos casos; sin regularizaciones ocultas.
 - **Rendimiento:** reutilizar ensamblaje simbólico y factorizaciones cuando la tangente no cambie; hoy P-Delta reensambla y factoriza en cada iteración.
 - **Resultados:** `CaseResult.nonlinear` guarda geometría, iteraciones, cambio relativo y convergencia. En fases siguientes se añadirán pasos, iteraciones por paso, estado de materiales y registros; el esquema de resultados está versionado (v2 actual).
 
@@ -66,7 +67,7 @@ Cada cambio de esquema sube la versión y añade la migración o el rechazo expl
 |---|---|---|---|---|---|
 | 0 | Plan, decisiones 0027/0028 y esquema v9 con `NonlinearStatic` | F08-005 | S | — | **Hecho** (2026-12-17) |
 | 1 | P-Delta en barras: rigidez geométrica consistente de Hermite, iteración hasta converger, comprobación de equilibrio en geometría deformada, límite físico por pérdida de definición positiva, V-PD-001/002 y comparación con OpenSees | F08-005 | M | 0 | **Hecho** (2026-12-17) |
-| 2 | Materiales uniaxiales (elástico, elastoplástico perfecto, bilineal con endurecimiento; después hormigón), secciones de fibra, barra no lineal por integración numérica, Newton con pasos de carga y control de desplazamiento; casos de barra elastoplástica, viga con rótula y sección P-M | F12-001, F12-002 | XL | 0, solver indefinido | Planificado |
+| 2 | Materiales uniaxiales (`Bilinear`, `ElasticPerfectlyPlastic`), secciones de fibra homogéneas, barra no lineal Euler–Bernoulli en desplazamientos, Newton con pasos de carga y V-NL-001/002; **hecho**. Faltan hormigón/histéresis, secciones mixtas, control de desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales y S2K | F12-001, F12-002 | XL | 0, solver indefinido para ablandamiento/colapso | **Parcial** (2026-12-17) |
 | 3 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores viscosos) y rótulas plásticas concentradas; casos de apertura/cierre y ciclo histéresis | F04-007, F12-003, F12-002 | L | 2 | Planificado |
 | 4 | Grandes desplazamientos (corotacional), pandeo lineal y P-Delta en láminas; casos de viga-columna con gran giro y carga crítica de Euler | F12-004, F08-006 | L | 2, solver indefinido | Planificado |
 | 5 | Historia temporal: modal lineal, integración directa lineal y no lineal, Newmark/HHT/Generalized-alpha, excitación de base y multi-apoyo, amortiguamiento; casos de oscilador y pórtico | F11-001..004 | XL | 2 | Planificado |
@@ -91,3 +92,11 @@ Tamaño relativo: S pequeño, M medio, L grande, XL muy grande. Las fases 2 y 5 
 - `V-PD-002`: carga por encima de la carga crítica de Euler: el caso P-Delta termina en `partial / physical_limit` con mensaje de pérdida de definición positiva; el caso lineal sigue resolviéndose.
 - Pruebas unitarias: rigidez geométrica simétrica, nula sin axil, igual a `N ∫ v'² dx` por integración de Gauss independiente, tracción rigidiza y compresión ablanda; validación del esquema v9; no convergencia y rechazo con láminas.
 - Comparación externa: `tools/compare_engines.py` con OpenSeesPy 3.8.0.0 en V-PD-001/002; ver `docs/comparativa-no-lineal.md`.
+
+## Estado de verificación de la fase 2 (parcial)
+
+- `V-NL-001`: barra axial con material `Bilinear` a 400 kN; solución cerrada `u = 0.1525 m` y caso lineal `u = 0.004 m`; pasa con ambos backends.
+- `V-NL-002`: voladizo con sección de fibra (20×4 fibras) y momento constante; suma independiente de fibras en `tools/gen_cases.py`; `UZ = 0.04 m`, `RY = -0.04 rad`; pasa con ambos backends.
+- Pruebas unitarias de `fibers`: las fibras elásticas reproducen exactamente la rigidez y fuerzas de extremo de `frame3d`; leyes bilineal y elastoplástica con carga, descarga y recarga.
+- Comparación con OpenSeesPy 3.8: V-NL-001 y V-NL-002 coinciden en sus casos lineal y no lineal (`match`; peor error 4,2e-9 y 1,1e-6 de la tolerancia), con `Steel01` + `section Fiber` + `dispBeamColumn` y 5 puntos de Legendre.
+- Límites de esta fase: solo control de carga con pasos iguales, sin P-Delta combinado, sin liberaciones en barras con fibras en el camino no lineal, sin asientos impuestos en ese camino, sin secciones de fibra con varios materiales ni S2K.

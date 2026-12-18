@@ -1,0 +1,76 @@
+{
+  "case_id": "V-NL-002",
+  "title": "Fiber section under a constant end moment: distributed plasticity against the fiber sum",
+  "feature_ids": [
+    "F12-001",
+    "F12-002"
+  ],
+  "model": "model.json",
+  "model_sha256": "7eb3b45f40df0bc88a6747dd1f968cc2ee3f423ad82ec1e916b35ad8752eb885",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Fiber section under constant end moment: independent fiber sum in tools/gen_cases.py, constant curvature Euler-Bernoulli",
+    "derivation": [
+      "fiber strain eps = -y kappa3; bilinear stress from fy, E, b",
+      "M3 = sum(-y sigma A); a cantilever under a constant moment has constant curvature",
+      "tip UZ = kappa L^2/2 and RY = -kappa L; linear case kappa = M3/(E I33)"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "LIN",
+      "entity": "2",
+      "component": "UZ",
+      "value": 0.023743157894736844,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "LIN",
+      "entity": "2",
+      "component": "RY",
+      "value": -0.023743157894736844,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LIN",
+      "entity": "1",
+      "component": "MY",
+      "value": 1065771.0,
+      "unit": "N*m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UZ",
+      "value": 0.04,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "RY",
+      "value": -0.04,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "NL",
+      "entity": "1",
+      "component": "MY",
+      "value": 1065771.0,
+      "unit": "N*m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

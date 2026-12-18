@@ -78,14 +78,28 @@ def load_model(path):
         mat["g"] = mat["g"] * stress if mat.get("g") is not None else mat["e"] / (2 * (1 + mat["nu"]))
         mat["unit_weight"] = mat.get("unit_weight", 0.0) * f / l**3
         mat["mass_density"] = mat.get("mass_density", 0.0) * f / l**4
+        if mat.get("nonlinear") is not None:
+            mat["nonlinear"]["yield_stress"] *= stress
     for s in m["sections"]:
         if s.get("shape"):
             raise SystemExit("parametric sections are not translated: their properties would only repeat the same formulas")
-        s["area"] *= l**2
-        for k in ("i33", "i22", "j"):
-            s[k] *= l**4
-        s["as2"] = s.get("as2", 0.0) * l**2
-        s["as3"] = s.get("as3", 0.0) * l**2
+        if s.get("fibers") is not None:
+            for fb in s["fibers"]:
+                fb["area"] *= l**2
+                fb["y"] *= l
+                fb["z"] *= l
+            s["area"] = sum(fb["area"] for fb in s["fibers"])
+            s["i33"] = sum(fb["area"] * fb["y"] ** 2 for fb in s["fibers"])
+            s["i22"] = sum(fb["area"] * fb["z"] ** 2 for fb in s["fibers"])
+            s["j"] = s.get("j", 0.0) * l**4
+            s["as2"] = 0.0
+            s["as3"] = 0.0
+        else:
+            s["area"] *= l**2
+            for k in ("i33", "i22", "j"):
+                s[k] *= l**4
+            s["as2"] = s.get("as2", 0.0) * l**2
+            s["as3"] = s.get("as3", 0.0) * l**2
     for j in m["joints"]:
         for k in "xyz":
             j[k] *= l
@@ -458,6 +472,12 @@ def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None):
             continue
         try:
             m["_pdelta"] = case.get("type") == "NonlinearStatic" and case.get("geometric") == "PDelta"
+            m["_material"] = (
+                case.get("type") == "NonlinearStatic"
+                and case.get("geometric") == "None"
+                and any(s.get("fibers") is not None for s in m["sections"])
+            )
+            m["_steps"] = int(case.get("steps", 1))
             joints = solve_case(m, case_loads(m, case))
             results[case["name"]] = {"status": "ok", "joints": joints}
         except Unsupported as e:

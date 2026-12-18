@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 2;
+pub const RESULTS_SCHEMA_VERSION: u32 = 3;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
@@ -146,9 +146,19 @@ pub struct NonlinearResult {
     /// Iterations performed, including the initial elastic solve (1 when
     /// there is no geometric nonlinearity).
     pub iterations: u32,
-    /// Relative L2 change of the free displacements in the last iteration.
+    /// Relative L2 change of the free displacements in the last P-Delta
+    /// iteration, or relative residual of the last material iteration.
     pub relative_change: f64,
     pub converged: bool,
+    /// Equal load increments applied (1 unless material nonlinearity stepped).
+    #[serde(default = "NonlinearResult::one")]
+    pub steps: u32,
+}
+
+impl NonlinearResult {
+    fn one() -> u32 {
+        1
+    }
 }
 
 /// Natural modes (decision 0020). Components [X, Y, Z] are the global directions.

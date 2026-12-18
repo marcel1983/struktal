@@ -155,12 +155,40 @@ def solve_case(m, loads):
 
     ele_of = {}
     transform = "PDelta" if m.get("_pdelta") else "Linear"
+    fiber_mat_tags = {}
+    fiber_sec_info = {}
+    next_section = 1000
+    next_integ = 1000
     for k, fr in enumerate(m["frames"]):
         s, mat = fr["sec"], fr["mat"]
         # OpenSees local z is the vecxz direction, so its y and z are Struktal's 2 and 3.
         ops.geomTransf(transform, k + 1, *fr["axes"][2], "-jntOffset", *fr["off_i"], *fr["off_j"])
         i, j = tags[fr["i"]], tags[fr["j"]]
-        if is_link(fr):
+        nonlinear_fiber = bool(m.get("_material")) and s.get("fibers") is not None
+        if nonlinear_fiber:
+            if fr["section"] not in fiber_sec_info:
+                if mat["name"] not in fiber_mat_tags:
+                    if mat.get("nonlinear") is not None:
+                        law = mat["nonlinear"]
+                        hardening = law.get("hardening", 0.0)
+                        ops.uniaxialMaterial("Steel01", next_mat, law["yield_stress"], mat["e"], hardening)
+                    else:
+                        ops.uniaxialMaterial("Elastic", next_mat, mat["e"])
+                    fiber_mat_tags[mat["name"]] = next_mat
+                    next_mat += 1
+                mat_tag = fiber_mat_tags[mat["name"]]
+                sec_tag = next_section
+                next_section += 1
+                ops.section("Fiber", sec_tag, "-GJ", mat["g"] * s["j"])
+                for fb in s["fibers"]:
+                    ops.fiber(fb["y"], fb["z"], fb["area"], mat_tag)
+                integ_tag = next_integ
+                next_integ += 1
+                ops.beamIntegration("Legendre", integ_tag, sec_tag, 5)
+                fiber_sec_info[fr["section"]] = (sec_tag, integ_tag)
+            integ_tag = fiber_sec_info[fr["section"]][1]
+            ops.element("dispBeamColumn", next_ele, i, j, k + 1, integ_tag)
+        elif is_link(fr):
             ops.uniaxialMaterial("Elastic", next_mat, mat["e"])
             ops.element("Truss", next_ele, i, j, s["area"], next_mat)
             next_mat += 1
@@ -228,14 +256,23 @@ def solve_case(m, loads):
     ops.system("UmfPack")
     ops.numberer("RCM")
     ops.constraints("Transformation")
-    ops.integrator("LoadControl", 1.0)
     if m.get("_pdelta"):
+        ops.integrator("LoadControl", 1.0)
         ops.algorithm("Newton")
         ops.test("NormDispIncr", 1e-10, 100)
+        nsteps = 1
+    elif m.get("_material"):
+        steps = max(1, int(m.get("_steps", 1)))
+        ops.integrator("LoadControl", 1.0 / steps)
+        ops.algorithm("Newton")
+        ops.test("NormDispIncr", 1e-10, 100)
+        nsteps = steps
     else:
+        ops.integrator("LoadControl", 1.0)
         ops.algorithm("Linear")
+        nsteps = 1
     ops.analysis("Static")
-    if ops.analyze(1) != 0:
+    if ops.analyze(nsteps) != 0:
         raise RuntimeError("analysis failed: singular system or no convergence")
     ops.reactions()
 

@@ -1,0 +1,60 @@
+{
+  "case_id": "V-NL-001",
+  "title": "Bilinear uniaxial material in a fiber bar: elastic, yield and hardening against the closed form",
+  "feature_ids": [
+    "F12-001",
+    "F12-002"
+  ],
+  "model": "model.json",
+  "model_sha256": "0c99b643c4538de7376fa7174791bd0100be261f8705f1281aae25d161e5a65c",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Bilinear kinematic-hardening uniaxial bar under constant axial force, closed form",
+    "derivation": [
+      "yield strain ey = fy/E and yield force Fy = fy A",
+      "for P > Fy: u = ey L + (P - Fy)/(b E A / L)",
+      "linear case: u = P L/(E A)"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "LIN",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.004,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LIN",
+      "entity": "1",
+      "component": "FX",
+      "value": -400000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.1525,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "NL",
+      "entity": "1",
+      "component": "FX",
+      "value": -400000.0,
+      "unit": "N"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

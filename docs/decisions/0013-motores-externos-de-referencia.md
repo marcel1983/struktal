@@ -72,7 +72,7 @@ Sobre 48 resultados por motor (casos y combinaciones), sin ninguna diferencia.
 
 ## Ampliación del 2026-12-17
 
-El traductor de OpenSees reconoce `NonlinearStatic` con `geometric: PDelta` (transformación `PDelta`, `Newton`, `NormDispIncr`) y las diferencias de casos no lineales se marcan `FORM-DIFF`. Resultado de la suite completa: 63 `match`, 7 `FORM-DIFF`, 2 `DIFF` (V-TRI-001, decisión 0021), 0 `ENG-FAIL`, 7 `ONLY-ST` (6 mecanismos y V-PD-002, donde Struktal detecta el límite físico y OpenSees devuelve números), 7 `both-stop` y 12 `n/a`. Detalle y ejemplos en `docs/comparativa-no-lineal.md`.
+El traductor de OpenSees reconoce `NonlinearStatic` con `geometric: PDelta` (transformación `PDelta`, `Newton`, `NormDispIncr`), y los materiales no lineales y secciones de fibra con `Steel01` + `section Fiber` + `dispBeamColumn` (`Newton`, `LoadControl` en `steps` pasos, 5 puntos de Legendre). Las diferencias de casos no lineales se marcan `FORM-DIFF`. Resultado de la suite completa: 67 `match`, 7 `FORM-DIFF`, 2 `DIFF` (V-TRI-001, decisión 0021), 0 `ENG-FAIL`, 7 `ONLY-ST` (6 mecanismos y V-PD-002, donde Struktal detecta el límite físico y OpenSees devuelve números), 7 `both-stop` y 12 `n/a`. V-NL-001 y V-NL-002 coinciden en sus casos lineal y no lineal. Detalle y ejemplos en `docs/comparativa-no-lineal.md`.
 
 ## Sin cubrir
 

@@ -69,4 +69,12 @@ Estado: convenciones de struktal definidas y verificadas analíticamente. La cor
 - Rigidez geométrica consistente de Hermite con el axil medio de cada barra (tracción positiva); se rearma y factoriza en cada iteración hasta que el cambio relativo L2 de los desplazamientos libres es `<= tolerance`.
 - Si la rigidez deja de ser definida positiva (pandeo o inestabilidad), el caso termina en `partial / physical_limit`; si no converge en `max_iterations`, en `error / numerical_non_convergence`. No se regulariza.
 - Las acciones de estación y las fuerzas de extremo usan la rigidez total; el equilibrio se comprueba corrigiendo la resultante aplicada con la diferencia entre fuerzas internas totales y elásticas.
-- Sin grandes desplazamientos, sin P-Delta en láminas y sin materiales no lineales: ver `docs/plan-no-lineal.md`.
+- Sin grandes desplazamientos, sin P-Delta en láminas: ver `docs/plan-no-lineal.md`.
+
+## Materiales no lineales y secciones de fibra (decisión 0029)
+
+- `materials[].nonlinear`: `Bilinear { yield_stress, hardening }` (endurecimiento cinemático lineal, `hardening = Et/E` en `[0, 1)`) o `ElasticPerfectlyPlastic { yield_stress }`. Sin ley, el material es elástico. La tensión de fluencia usa las unidades de tensión del modelo; `hardening` es adimensional.
+- `sections[].fibers`: fibras `{ area, y, z }` con `y` en el eje local 2 y `z` en el eje local 3. La validación deriva `area = Σ A`, `i33 = Σ A y²`, `i22 = Σ A z²` y exige centro de gravedad en el origen. No se admite con `shape`; `j` es explícito y `as2 = as3 = 0` (elemento de fibra Euler–Bernoulli).
+- Un caso `NonlinearStatic` con `geometric: "None"` y secciones de fibra usa Newton-Raphson con `steps` pasos iguales de carga (`λ = k/steps`), `max_iterations` por paso y convergencia por residuo relativo L2 `<= tolerance`. El estado plástico se confirma por fibra y punto de integración (5 puntos de Gauss–Legendre) al converger cada paso.
+- El caso lineal con secciones de fibra usa las propiedades elásticas derivadas; el cálculo no lineal usa `materials[].nonlinear` en cada fibra.
+- Limitaciones: sin hormigón ni histéresis; `steps` solo con `geometric: None`; sin P-Delta con fibras; sin liberaciones en barras con fibras en el camino no lineal; sin asientos impuestos en ese camino; secciones de un solo material; sin S2K de materiales no lineales.

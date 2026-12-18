@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use std::time::Instant;
 use struktal_core::{Combination, FrameLoadKind, GeometricNonlinearity, LoadCase, LoadDirection, Snapshot};
+use struktal_elements::fibers::{self, FiberMaterial, FiberPoint, FiberState};
 use struktal_elements::frame3d::{self, LinearSegment, LocalSpanLoads, Mat12, SectionProps, Vec3};
 use struktal_elements::release::Condensation;
 
@@ -56,6 +57,16 @@ pub(crate) struct FrameData {
     /// Position of element end I (joint plus offset).
     xi: Vec3,
     props: SectionProps,
+    /// Fiber layout and material law, when the section is a fiber section.
+    fiber: Option<FiberFrame>,
+}
+
+#[derive(Clone)]
+struct FiberFrame {
+    fibers: Vec<FiberPoint>,
+    material: FiberMaterial,
+    g: f64,
+    j: f64,
 }
 
 /// Local stiffness and condensation of a frame for one stiffness state:
@@ -787,6 +798,251 @@ fn base_manifest(s: &Snapshot, opts: &Options) -> Manifest {
     }
 }
 
+fn norm2(v: &[f64]) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+struct MaterialOutcome {
+    u: Vec<f64>,
+    fiber_ends: Vec<Option<[f64; 12]>>,
+    residual_relative: f64,
+    iterations: u32,
+    external_work: f64,
+}
+
+/// Newton-Raphson load stepping for material nonlinearity with fiber
+/// sections (decision 0029). Frames without fibers, areas and springs stay
+/// linear. A frame with fibers must not have releases; imposed displacements
+/// and P-Delta are rejected by the caller before this runs.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn run_material_case(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    linear_fst: &[FrameStiffness],
+    area_data: &[AreaData],
+    cl: &CaseLoads,
+    opts: &Options,
+    name: &str,
+    max_iterations: u32,
+    tolerance: f64,
+    steps: u32,
+    manifest: &mut Manifest,
+) -> Result<MaterialOutcome, CaseResult> {
+    let m = &s.model;
+    let ndof = 6 * m.joints.len();
+    let mut committed: Vec<Option<Vec<FiberState>>> = vec![None; frames.len()];
+    for (f, fd) in frames.iter().enumerate() {
+        if let Some(ff) = &fd.fiber {
+            committed[f] = Some(vec![FiberState::default(); fibers::fiber_state_len(ff.fibers.len())]);
+        }
+    }
+    let mut x = vec![0.0; map.n];
+    let mut u_full = vec![0.0; ndof];
+    let mut total_iters = 0u32;
+    let mut prev_u = vec![0.0; ndof];
+    let mut prev_lambda = 0.0;
+    let mut external_work = 0.0;
+    let f_ext_full = cl.f_full.clone();
+
+    for step in 1..=steps {
+        let lambda = f64::from(step) / f64::from(steps);
+        let f_ext_red = map.reduce(&f_ext_full.iter().map(|v| lambda * v).collect::<Vec<_>>());
+        let mut converged = false;
+        let mut last_rel = f64::INFINITY;
+        for _ in 0..max_iterations {
+            let mut f_int_full = vec![0.0; ndof];
+            let mut trial_states: Vec<Option<Vec<FiberState>>> = vec![None; frames.len()];
+            let mut fst_iter = linear_fst.to_vec();
+            for (f, fd) in frames.iter().enumerate() {
+                let ue: [f64; 12] = fd.dofs.map(|d| u_full[d]);
+                if let Some(ff) = &fd.fiber {
+                    let ul = frame3d::mat_vec(&fd.t, &ue);
+                    let resp = fibers::fiber_element_response(
+                        fd.length,
+                        ff.material,
+                        ff.g,
+                        ff.j,
+                        &ff.fibers,
+                        committed[f].as_ref().expect("fiber state"),
+                        &ul,
+                    );
+                    let fg = frame3d::mat_t_vec(&fd.t, &resp.end_forces);
+                    for (k, &d) in fd.dofs.iter().enumerate() {
+                        f_int_full[d] += fg[k];
+                    }
+                    fst_iter[f] = FrameStiffness { k_local: resp.tangent, cond: None, k_node: resp.tangent };
+                    trial_states[f] = Some(resp.trial_states);
+                } else {
+                    let fs = &linear_fst[f];
+                    let ul = frame3d::mat_vec(&fd.t, &ue);
+                    let fg = frame3d::mat_t_vec(&fd.t, &frame3d::mat_vec(&fs.k_node, &ul));
+                    for (k, &d) in fd.dofs.iter().enumerate() {
+                        f_int_full[d] += fg[k];
+                    }
+                }
+            }
+            for a in area_data {
+                let ue: [f64; 24] = a.dofs.map(|d| u_full[d]);
+                for (row, &d) in a.k_global.iter().zip(&a.dofs) {
+                    f_int_full[d] += row.iter().zip(&ue).map(|(k, v)| k * v).sum::<f64>();
+                }
+            }
+            for (j, joint) in m.joints.iter().enumerate() {
+                for (d, &kd) in joint.springs.iter().enumerate() {
+                    if kd != 0.0 {
+                        f_int_full[6 * j + d] += kd * u_full[6 * j + d];
+                    }
+                }
+            }
+            let residual_full: Vec<f64> = (0..ndof).map(|g| lambda * f_ext_full[g] - f_int_full[g]).collect();
+            let r_red = map.reduce(&residual_full);
+            let scale = norm2(&f_ext_red).max(norm2(&map.reduce(&f_int_full))).max(f64::MIN_POSITIVE);
+            let rel = norm2(&r_red) / scale;
+            last_rel = rel;
+            if rel <= tolerance {
+                for f in 0..frames.len() {
+                    if let Some(ts) = trial_states[f].take() {
+                        committed[f] = Some(ts);
+                    }
+                }
+                converged = true;
+                break;
+            }
+            let t_asm = Instant::now();
+            let k_t = match assemble_stiffness(s, map, frames, &fst_iter, area_data) {
+                Ok(k) => k,
+                Err(msg) => {
+                    return Err(failed_case(
+                        name,
+                        "nonlinear_static",
+                        Completion::Error,
+                        PhysicalStatus::Indeterminate,
+                        vec![msg],
+                    ));
+                }
+            };
+            manifest.timings.assembly_s += t_asm.elapsed().as_secs_f64();
+            if map.n == 0 {
+                return Err(failed_case(
+                    name,
+                    "nonlinear_static",
+                    Completion::Error,
+                    PhysicalStatus::NumericalNonConvergence,
+                    vec![format!("nonlinear static (material): residual {rel:e} with no free degrees of freedom")],
+                ));
+            }
+            let t_fact = Instant::now();
+            let factor_t = match struktal_math::factorize(opts.backend, &k_t, MatrixClass::Spd, opts.memory_budget) {
+                Ok(f) => f,
+                Err(err) => {
+                    let (c, p, msg) = match &err {
+                        SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. } => (
+                            Completion::Partial,
+                            PhysicalStatus::PhysicalLimit,
+                            format!(
+                                "nonlinear static (material): tangent stiffness is singular or not positive definite \
+                                 at load step {step}/{steps} ({err}): collapse or instability"
+                            ),
+                        ),
+                        other => (
+                            Completion::Error,
+                            PhysicalStatus::Indeterminate,
+                            format!(
+                                "nonlinear static (material): factorization failed at load step {step}/{steps}: {other}"
+                            ),
+                        ),
+                    };
+                    return Err(failed_case(name, "nonlinear_static", c, p, vec![msg]));
+                }
+            };
+            manifest.timings.factorization_s += t_fact.elapsed().as_secs_f64();
+            let t_solve = Instant::now();
+            let dx = factor_t.solve(&r_red);
+            manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
+            total_iters += 1;
+            if dx.iter().any(|v| !v.is_finite()) {
+                return Err(failed_case(
+                    name,
+                    "nonlinear_static",
+                    Completion::Error,
+                    PhysicalStatus::NumericalNonConvergence,
+                    vec![format!("nonlinear static (material): non-finite increment at load step {step}/{steps}")],
+                ));
+            }
+            for (xi, d) in x.iter_mut().zip(&dx) {
+                *xi += d;
+            }
+            u_full = map.expand(&x);
+        }
+        if !converged {
+            return Err(failed_case(
+                name,
+                "nonlinear_static",
+                Completion::Error,
+                PhysicalStatus::NumericalNonConvergence,
+                vec![format!(
+                    "nonlinear static (material): load step {step}/{steps} did not converge in {max_iterations} \
+                     iteration(s): relative residual {last_rel:e}, tolerance {tolerance:e}"
+                )],
+            ));
+        }
+        let dot = f_ext_full.iter().zip(u_full.iter().zip(&prev_u)).map(|(f, (a, b))| f * (a - b)).sum::<f64>();
+        external_work += 0.5 * (prev_lambda + lambda) * dot;
+        prev_u = u_full.clone();
+        prev_lambda = lambda;
+    }
+
+    // Final evaluation of every frame with the committed state.
+    let mut f_int_full = vec![0.0; ndof];
+    let mut fiber_ends: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
+    for (f, fd) in frames.iter().enumerate() {
+        let ue: [f64; 12] = fd.dofs.map(|d| u_full[d]);
+        if let Some(ff) = &fd.fiber {
+            let ul = frame3d::mat_vec(&fd.t, &ue);
+            let resp = fibers::fiber_element_response(
+                fd.length,
+                ff.material,
+                ff.g,
+                ff.j,
+                &ff.fibers,
+                committed[f].as_ref().expect("fiber state"),
+                &ul,
+            );
+            let fg = frame3d::mat_t_vec(&fd.t, &resp.end_forces);
+            for (k, &d) in fd.dofs.iter().enumerate() {
+                f_int_full[d] += fg[k];
+            }
+            fiber_ends[f] = Some(resp.end_forces);
+        } else {
+            let fs = &linear_fst[f];
+            let ul = frame3d::mat_vec(&fd.t, &ue);
+            let fg = frame3d::mat_t_vec(&fd.t, &frame3d::mat_vec(&fs.k_node, &ul));
+            for (k, &d) in fd.dofs.iter().enumerate() {
+                f_int_full[d] += fg[k];
+            }
+        }
+    }
+    for a in area_data {
+        let ue: [f64; 24] = a.dofs.map(|d| u_full[d]);
+        for (row, &d) in a.k_global.iter().zip(&a.dofs) {
+            f_int_full[d] += row.iter().zip(&ue).map(|(k, v)| k * v).sum::<f64>();
+        }
+    }
+    for (j, joint) in m.joints.iter().enumerate() {
+        for (d, &kd) in joint.springs.iter().enumerate() {
+            if kd != 0.0 {
+                f_int_full[6 * j + d] += kd * u_full[6 * j + d];
+            }
+        }
+    }
+    let residual_full: Vec<f64> = (0..ndof).map(|g| f_ext_full[g] - f_int_full[g]).collect();
+    let r_red = map.reduce(&residual_full);
+    let scale = norm2(&map.reduce(&f_ext_full)).max(norm2(&map.reduce(&f_int_full))).max(f64::MIN_POSITIVE);
+    let residual_relative = norm2(&r_red) / scale;
+    Ok(MaterialOutcome { u: u_full, fiber_ends, residual_relative, iterations: total_iters, external_work })
+}
+
 /// The analysis mesh could not be built: every case fails with the reason.
 fn mesh_failure(s: &Snapshot, opts: &Options, msg: String) -> RunResult {
     let mut manifest = base_manifest(s, opts);
@@ -855,6 +1111,15 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 as3: sc.as3,
             };
             let k_local = frame3d::local_stiffness(length, &props);
+            let fiber = sc.fibers.as_ref().map(|fibers| FiberFrame {
+                fibers: fibers.iter().map(|f| FiberPoint { area: f.area, y: f.y, z: f.z }).collect(),
+                material: match mt.nonlinear {
+                    Some(law) => FiberMaterial::new(mt.e, law),
+                    None => FiberMaterial { e: mt.e, fy: f64::INFINITY, hardening: 0.0 },
+                },
+                g: props.g,
+                j: sc.j,
+            });
             let release = match &fr.releases {
                 Some(r) if r.i.iter().chain(&r.j).any(|&x| x) => {
                     let mut released = [false; 12];
@@ -874,7 +1139,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 dofs[d] = 6 * i + d;
                 dofs[6 + d] = 6 * j + d;
             }
-            Ok(FrameData { name: fr.name.clone(), length, axes, k_local, release, t, dofs, xi, props })
+            Ok(FrameData { name: fr.name.clone(), length, axes, k_local, release, t, dofs, xi, props, fiber })
         })
         .collect::<Result<_, String>>();
     let frames: Vec<FrameData> = match frames {
@@ -1042,112 +1307,119 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
 
     // What a displacement field gives: joint results with reactions, frame and
     // area results. Used by static cases and, mode by mode, by spectra.
-    let respond = |fst: &[FrameStiffness], cl: &CaseLoads, u: &[f64]| -> Response {
-        // Internal nodal forces from element end forces.
-        let mut internal = vec![0.0; 6 * nj];
-        let mut piece_ends = Vec::with_capacity(frames.len());
-        for (f, fd) in frames.iter().enumerate() {
-            let fs = &fst[f];
-            let ue: [f64; 12] = fd.dofs.map(|d| u[d]);
-            let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl.span[f]);
-            let ul = frame3d::mat_vec(&fd.t, &ue);
-            // Forces on joints: condensed stiffness and loads.
-            let fnode = fs.cond.as_ref().map_or(feq, |c| c.condense_loads(&feq));
-            let ku = frame3d::mat_vec(&fs.k_node, &ul);
-            let nodal: [f64; 12] = std::array::from_fn(|k| ku[k] - fnode[k]);
-            let fg = frame3d::mat_t_vec(&fd.t, &nodal);
-            // Forces on the element ends, from the element-end displacements.
-            let fl = match &fs.cond {
-                None => nodal,
-                Some(c) => {
-                    let w = c.end_displacements(&ul, &feq);
-                    let kw = frame3d::mat_vec(&fs.k_local, &w);
-                    std::array::from_fn(|k| kw[k] - feq[k])
-                }
-            };
-            for (kk, &d) in fd.dofs.iter().enumerate() {
-                internal[d] += fg[kk];
-            }
-            piece_ends.push(fl);
-        }
-        let mut area_results = Vec::with_capacity(area_data.len());
-        for (k, a) in area_data.iter().enumerate() {
-            let ue: [f64; 24] = a.dofs.map(|d| u[d]);
-            for (row, &d) in a.k_global.iter().zip(&a.dofs) {
-                internal[d] += row.iter().zip(&ue).map(|(q, v)| q * v).sum::<f64>();
-            }
-            for (&d, f) in a.dofs.iter().zip(&cl.area_nodal[k]) {
-                internal[d] -= f;
-            }
-            area_results.push(a.result(&m.areas[k].name, &ue));
-        }
-
-        // Results per frame of the model: its end I and J pieces give the end
-        // forces, and each station comes from the piece that holds it.
-        let frame_results: Vec<FrameResult> = mesh
-            .parents
-            .iter()
-            .map(|p| {
-                let first: &[f64; 12] = &piece_ends[p.pieces[0]];
-                let last: &[f64; 12] = &piece_ends[p.pieces[p.pieces.len() - 1]];
-                let end_forces_local = std::array::from_fn(|k| if k < 6 { first[k] } else { last[k] });
-                let ns = opts.stations.max(2);
-                let stations = (0..ns)
-                    .map(|i| {
-                        let rel = i as f64 / (ns - 1) as f64;
-                        let x = rel * p.length;
-                        let (piece, local) = p.locate(x);
-                        Station {
-                            x,
-                            rel,
-                            actions: frame3d::station_actions(&piece_ends[piece], &cl.span[piece], local),
+    let respond =
+        |fst: &[FrameStiffness], fiber_ends: Option<&[Option<[f64; 12]>]>, cl: &CaseLoads, u: &[f64]| -> Response {
+            // Internal nodal forces from element end forces.
+            let mut internal = vec![0.0; 6 * nj];
+            let mut piece_ends = Vec::with_capacity(frames.len());
+            for (f, fd) in frames.iter().enumerate() {
+                let fs = &fst[f];
+                let ue: [f64; 12] = fd.dofs.map(|d| u[d]);
+                let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl.span[f]);
+                let ul = frame3d::mat_vec(&fd.t, &ue);
+                let fnode = fs.cond.as_ref().map_or(feq, |c| c.condense_loads(&feq));
+                let (nodal, fl) = if let Some(ends) = fiber_ends.and_then(|v| v[f]) {
+                    // Fiber frame: the element end force comes from the fiber
+                    // stresses, not from a tangent times the displacement.
+                    let nodal: [f64; 12] = std::array::from_fn(|k| ends[k] - fnode[k]);
+                    (nodal, nodal)
+                } else {
+                    let ku = frame3d::mat_vec(&fs.k_node, &ul);
+                    let nodal: [f64; 12] = std::array::from_fn(|k| ku[k] - fnode[k]);
+                    let fl = match &fs.cond {
+                        None => nodal,
+                        Some(c) => {
+                            let w = c.end_displacements(&ul, &feq);
+                            let kw = frame3d::mat_vec(&fs.k_local, &w);
+                            std::array::from_fn(|k| kw[k] - feq[k])
                         }
-                    })
-                    .collect();
-                FrameResult { frame: p.name.clone(), length: p.length, end_forces_local, stations }
-            })
-            .collect();
-
-        let mut reaction_res = [0.0; 6];
-        // Work of the reactions on the imposed displacements.
-        let mut reaction_work = 0.0;
-        // Largest single reaction: the scale of the equilibrium check when the
-        // reactions balance each other, as under support movements alone.
-        let mut gross = [0.0_f64; 2];
-        let joints: Vec<JointResult> = (0..nj)
-            .map(|j| {
-                let reaction = restrained_joint[j].then(|| {
-                    let mut r = [0.0; 6];
-                    for (d, rd) in r.iter_mut().enumerate() {
-                        let g = 6 * j + d;
-                        *rd = if m.joints[j].restraint[d] {
-                            internal[g] - cl.joint_loads[g]
-                        } else {
-                            m.joints[j].springs[d] * (cl.imposed[g] - u[g])
-                        };
-                        reaction_work += *rd * cl.imposed[g];
-                    }
-                    add_resultant(&mut reaction_res, s.joint_xyz(j), [r[0], r[1], r[2]]);
-                    let arm = cross(s.joint_xyz(j), [r[0], r[1], r[2]]);
-                    for k in 0..3 {
-                        reaction_res[3 + k] += r[3 + k];
-                        gross[0] = gross[0].max(r[k].abs());
-                        gross[1] = gross[1].max(r[3 + k].abs()).max(arm[k].abs());
-                    }
-                    r
-                });
-                let mut disp = [0.0; 6];
-                disp.copy_from_slice(&u[6 * j..6 * j + 6]);
-                JointResult {
-                    joint: m.joints[j].name.clone(),
-                    displacement: disp,
-                    reaction,
-                    generated: j >= mesh.user_joints,
+                    };
+                    (nodal, fl)
+                };
+                let fg = frame3d::mat_t_vec(&fd.t, &nodal);
+                for (kk, &d) in fd.dofs.iter().enumerate() {
+                    internal[d] += fg[kk];
                 }
-            })
-            .collect();
-        Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work }
-    };
+                piece_ends.push(fl);
+            }
+            let mut area_results = Vec::with_capacity(area_data.len());
+            for (k, a) in area_data.iter().enumerate() {
+                let ue: [f64; 24] = a.dofs.map(|d| u[d]);
+                for (row, &d) in a.k_global.iter().zip(&a.dofs) {
+                    internal[d] += row.iter().zip(&ue).map(|(q, v)| q * v).sum::<f64>();
+                }
+                for (&d, f) in a.dofs.iter().zip(&cl.area_nodal[k]) {
+                    internal[d] -= f;
+                }
+                area_results.push(a.result(&m.areas[k].name, &ue));
+            }
+
+            // Results per frame of the model: its end I and J pieces give the end
+            // forces, and each station comes from the piece that holds it.
+            let frame_results: Vec<FrameResult> = mesh
+                .parents
+                .iter()
+                .map(|p| {
+                    let first: &[f64; 12] = &piece_ends[p.pieces[0]];
+                    let last: &[f64; 12] = &piece_ends[p.pieces[p.pieces.len() - 1]];
+                    let end_forces_local = std::array::from_fn(|k| if k < 6 { first[k] } else { last[k] });
+                    let ns = opts.stations.max(2);
+                    let stations = (0..ns)
+                        .map(|i| {
+                            let rel = i as f64 / (ns - 1) as f64;
+                            let x = rel * p.length;
+                            let (piece, local) = p.locate(x);
+                            Station {
+                                x,
+                                rel,
+                                actions: frame3d::station_actions(&piece_ends[piece], &cl.span[piece], local),
+                            }
+                        })
+                        .collect();
+                    FrameResult { frame: p.name.clone(), length: p.length, end_forces_local, stations }
+                })
+                .collect();
+
+            let mut reaction_res = [0.0; 6];
+            // Work of the reactions on the imposed displacements.
+            let mut reaction_work = 0.0;
+            // Largest single reaction: the scale of the equilibrium check when the
+            // reactions balance each other, as under support movements alone.
+            let mut gross = [0.0_f64; 2];
+            let joints: Vec<JointResult> = (0..nj)
+                .map(|j| {
+                    let reaction = restrained_joint[j].then(|| {
+                        let mut r = [0.0; 6];
+                        for (d, rd) in r.iter_mut().enumerate() {
+                            let g = 6 * j + d;
+                            *rd = if m.joints[j].restraint[d] {
+                                internal[g] - cl.joint_loads[g]
+                            } else {
+                                m.joints[j].springs[d] * (cl.imposed[g] - u[g])
+                            };
+                            reaction_work += *rd * cl.imposed[g];
+                        }
+                        add_resultant(&mut reaction_res, s.joint_xyz(j), [r[0], r[1], r[2]]);
+                        let arm = cross(s.joint_xyz(j), [r[0], r[1], r[2]]);
+                        for k in 0..3 {
+                            reaction_res[3 + k] += r[3 + k];
+                            gross[0] = gross[0].max(r[k].abs());
+                            gross[1] = gross[1].max(r[3 + k].abs()).max(arm[k].abs());
+                        }
+                        r
+                    });
+                    let mut disp = [0.0; 6];
+                    disp.copy_from_slice(&u[6 * j..6 * j + 6]);
+                    JointResult {
+                        joint: m.joints[j].name.clone(),
+                        displacement: disp,
+                        reaction,
+                        generated: j >= mesh.user_joints,
+                    }
+                })
+                .collect();
+            Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work }
+        };
 
     let dynamic =
         m.load_cases.iter().any(|c| !matches!(c, LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. }));
@@ -1177,11 +1449,12 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
     let no_loads = build_case_loads(s, &frames, &linear_fst, &area_data, &[], &no_auto);
     let mut modal_cache: HashMap<&str, dynamics::Solved> = HashMap::new();
 
+    let has_fibers = frames.iter().any(|fd| fd.fiber.is_some());
     for case in &m.load_cases {
         let (name, loads, nonlinear_opts) = match case {
             LoadCase::LinearStatic { name, loads } => (name, loads, None),
-            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance } => {
-                (name, loads, Some((*geometric, *max_iterations, *tolerance)))
+            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps } => {
+                (name, loads, Some((*geometric, *max_iterations, *tolerance, *steps)))
             }
             LoadCase::Modal { name, modes } => {
                 let cr = dynamics::modal_case(name, *modes as usize, s, &map, &k, factor.as_ref(), mass.as_ref());
@@ -1210,7 +1483,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                             damping: *damping,
                         };
                         let (per_mode, used, cover) =
-                            dynamics::modal_responses(solved, &set, &map, |u| respond(&linear_fst, &no_loads, u));
+                            dynamics::modal_responses(solved, &set, &map, |u| respond(&linear_fst, None, &no_loads, u));
                         dynamics::combine_response(name, &per_mode, &used, cover, &set)
                     }
                 };
@@ -1234,206 +1507,287 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             continue;
         }
         let mut cl = build_case_loads(s, &frames, &linear_fst, &area_data, &pats, &auto_forces);
-        let rhs0 = map.reduce(&effective_loads(s, &frames, &linear_fst, &area_data, &cl));
-        let t_solve = Instant::now();
-        let x0 = factor.as_ref().map(|f| f.solve(&rhs0)).unwrap_or_default();
-        manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
-        let mut fst_case = linear_fst.clone();
-        let mut k_case = k.clone();
-        let mut rhs = rhs0;
-        let mut x = x0;
         let mut nonlinear_result: Option<NonlinearResult> = None;
+        let mut fiber_ends_for_response: Option<Vec<Option<[f64; 12]>>> = None;
+        let mut fst_case = linear_fst.clone();
+        let residual: f64;
+        let mut u: Vec<f64>;
+        let mut work_override: Option<f64> = None;
+        let material_path = matches!(nonlinear_opts, Some((GeometricNonlinearity::None, _, _, _))) && has_fibers;
 
-        if let Some((geometric, max_iterations, tolerance)) = nonlinear_opts {
-            match geometric {
-                GeometricNonlinearity::None => {
-                    nonlinear_result = Some(NonlinearResult {
-                        geometric: "none".into(),
-                        iterations: 1,
-                        relative_change: 0.0,
-                        converged: true,
-                    });
+        if material_path {
+            let (_, max_iterations, tolerance, steps) = nonlinear_opts.expect("nonlinear options");
+            if frames.iter().any(|fd| fd.fiber.is_some() && fd.release.is_some()) {
+                out.push(failed_case(
+                    name,
+                    kind,
+                    Completion::Error,
+                    PhysicalStatus::Indeterminate,
+                    vec!["nonlinear static (material): fiber sections with end releases are not supported yet".into()],
+                ));
+                continue;
+            }
+            if cl.imposed.iter().any(|&v| v != 0.0) {
+                out.push(failed_case(
+                    name,
+                    kind,
+                    Completion::Error,
+                    PhysicalStatus::Indeterminate,
+                    vec!["nonlinear static (material): imposed joint displacements are not supported yet".into()],
+                ));
+                continue;
+            }
+            let outcome = match run_material_case(
+                s,
+                &map,
+                &frames,
+                &linear_fst,
+                &area_data,
+                &cl,
+                opts,
+                name,
+                max_iterations,
+                tolerance,
+                steps,
+                &mut manifest,
+            ) {
+                Ok(o) => o,
+                Err(cr) => {
+                    out.push(cr);
+                    continue;
                 }
-                GeometricNonlinearity::PDelta => {
-                    if !m.areas.is_empty() {
-                        out.push(failed_case(
-                            name,
-                            "nonlinear_static",
-                            Completion::Error,
-                            PhysicalStatus::Indeterminate,
-                            vec![
-                                "P-Delta with area elements is not supported yet: geometric stiffness is implemented for frames only"
-                                    .into(),
-                            ],
-                        ));
-                        continue;
+            };
+            u = outcome.u;
+            residual = outcome.residual_relative;
+            nonlinear_result = Some(NonlinearResult {
+                geometric: "none".into(),
+                iterations: outcome.iterations,
+                relative_change: residual,
+                converged: true,
+                steps,
+            });
+            messages.push(format!(
+                "nonlinear static (material): {steps} load step(s), {} Newton iteration(s), final relative residual {:e}",
+                outcome.iterations, residual
+            ));
+            work_override = Some(outcome.external_work);
+            fiber_ends_for_response = Some(outcome.fiber_ends);
+        } else {
+            let rhs0 = map.reduce(&effective_loads(s, &frames, &linear_fst, &area_data, &cl));
+            let t_solve = Instant::now();
+            let x0 = factor.as_ref().map(|f| f.solve(&rhs0)).unwrap_or_default();
+            manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
+            let mut k_case = k.clone();
+            let mut rhs = rhs0;
+            let mut x = x0;
+
+            if let Some((geometric, max_iterations, tolerance, _steps)) = nonlinear_opts {
+                match geometric {
+                    GeometricNonlinearity::None => {
+                        nonlinear_result = Some(NonlinearResult {
+                            geometric: "none".into(),
+                            iterations: 1,
+                            relative_change: 0.0,
+                            converged: true,
+                            steps: 1,
+                        });
                     }
-                    let mut u = map.expand(&x);
-                    for (j, joint) in m.joints.iter().enumerate() {
-                        for d in (0..6).filter(|&d| joint.restraint[d]) {
-                            u[6 * j + d] = cl.imposed[6 * j + d];
+                    GeometricNonlinearity::PDelta => {
+                        if has_fibers {
+                            out.push(failed_case(
+                                name,
+                                kind,
+                                Completion::Error,
+                                PhysicalStatus::Indeterminate,
+                                vec!["P-Delta with fiber sections is not supported yet".into()],
+                            ));
+                            continue;
                         }
-                    }
-                    let mut iters = 0u32;
-                    let mut last_change = f64::INFINITY;
-                    let mut ok = false;
-                    let mut failure: Option<CaseResult> = None;
-                    let mut case_fst = linear_fst.clone();
-                    let mut case_k = k.clone();
-                    let mut case_rhs = rhs.clone();
-                    let mut case_x = x;
-                    for it in 1..=max_iterations {
-                        iters = it;
-                        let axial = axial_forces(&frames, &case_fst, &cl, &u);
-                        let new_fst: Result<Vec<FrameStiffness>, String> = frames
-                            .iter()
-                            .zip(&axial)
-                            .map(|(fd, &n)| FrameStiffness::with_geometric(fd, n, &fd.name))
-                            .collect();
-                        let new_fst = match new_fst {
-                            Ok(v) => v,
-                            Err(msg) => {
-                                failure = Some(failed_case(
-                                    name,
-                                    "nonlinear_static",
-                                    Completion::Partial,
-                                    PhysicalStatus::PhysicalLimit,
-                                    vec![format!(
-                                        "P-Delta: stiffness lost positive definiteness at iteration {it}: {msg}; \
-                                         the load reaches the buckling limit or the structure becomes unstable"
-                                    )],
-                                ));
-                                break;
-                            }
-                        };
-                        cl.f_full = case_nodal_loads(&frames, &new_fst, &area_data, &cl);
-                        let new_rhs = map.reduce(&effective_loads(s, &frames, &new_fst, &area_data, &cl));
-                        let t_asm = Instant::now();
-                        let new_k = match assemble_stiffness(s, &map, &frames, &new_fst, &area_data) {
-                            Ok(k) => k,
-                            Err(msg) => {
-                                failure = Some(failed_case(
-                                    name,
-                                    "nonlinear_static",
-                                    Completion::Error,
-                                    PhysicalStatus::Indeterminate,
-                                    vec![msg],
-                                ));
-                                break;
-                            }
-                        };
-                        manifest.timings.assembly_s += t_asm.elapsed().as_secs_f64();
-                        if n == 0 {
-                            case_fst = new_fst;
-                            case_k = new_k;
-                            case_rhs = new_rhs;
-                            last_change = 0.0;
-                            ok = true;
-                            break;
-                        }
-                        let t_fact = Instant::now();
-                        let fres = struktal_math::factorize(opts.backend, &new_k, MatrixClass::Spd, opts.memory_budget);
-                        manifest.timings.factorization_s += t_fact.elapsed().as_secs_f64();
-                        let new_factor = match fres {
-                            Ok(f) => f,
-                            Err(err) => {
-                                let (c, p, msg) = match &err {
-                                    SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. } => (
-                                        Completion::Partial,
-                                        PhysicalStatus::PhysicalLimit,
-                                        format!(
-                                            "P-Delta: stiffness is no longer positive definite at iteration {it} \
-                                             ({err}); the load reaches the buckling limit or the structure becomes unstable"
-                                        ),
-                                    ),
-                                    other => (
-                                        Completion::Error,
-                                        PhysicalStatus::Indeterminate,
-                                        format!("P-Delta: factorization failed at iteration {it}: {other}"),
-                                    ),
-                                };
-                                failure = Some(failed_case(name, "nonlinear_static", c, p, vec![msg]));
-                                break;
-                            }
-                        };
-                        let t_solve = Instant::now();
-                        let new_x = new_factor.solve(&new_rhs);
-                        manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
-                        if new_x.iter().any(|v| !v.is_finite()) {
-                            failure = Some(failed_case(
+                        if !m.areas.is_empty() {
+                            out.push(failed_case(
                                 name,
                                 "nonlinear_static",
                                 Completion::Error,
-                                PhysicalStatus::NumericalNonConvergence,
-                                vec![format!("P-Delta: non-finite displacements at iteration {it}")],
+                                PhysicalStatus::Indeterminate,
+                                vec![
+                                    "P-Delta with area elements is not supported yet: geometric stiffness is implemented for frames only"
+                                        .into(),
+                                ],
                             ));
-                            break;
+                            continue;
                         }
-                        let change = relative_change_norm(&case_x, &new_x);
-                        case_x = new_x;
-                        case_fst = new_fst;
-                        case_k = new_k;
-                        case_rhs = new_rhs;
-                        u = map.expand(&case_x);
+                        u = map.expand(&x);
                         for (j, joint) in m.joints.iter().enumerate() {
                             for d in (0..6).filter(|&d| joint.restraint[d]) {
                                 u[6 * j + d] = cl.imposed[6 * j + d];
                             }
                         }
-                        last_change = change;
-                        if change <= tolerance {
-                            ok = true;
-                            break;
+                        let mut iters = 0u32;
+                        let mut last_change = f64::INFINITY;
+                        let mut ok = false;
+                        let mut failure: Option<CaseResult> = None;
+                        let mut case_fst = linear_fst.clone();
+                        let mut case_k = k.clone();
+                        let mut case_rhs = rhs.clone();
+                        let mut case_x = x;
+                        for it in 1..=max_iterations {
+                            iters = it;
+                            let axial = axial_forces(&frames, &case_fst, &cl, &u);
+                            let new_fst: Result<Vec<FrameStiffness>, String> = frames
+                                .iter()
+                                .zip(&axial)
+                                .map(|(fd, &n)| FrameStiffness::with_geometric(fd, n, &fd.name))
+                                .collect();
+                            let new_fst = match new_fst {
+                                Ok(v) => v,
+                                Err(msg) => {
+                                    failure = Some(failed_case(
+                                        name,
+                                        "nonlinear_static",
+                                        Completion::Partial,
+                                        PhysicalStatus::PhysicalLimit,
+                                        vec![format!(
+                                            "P-Delta: stiffness lost positive definiteness at iteration {it}: {msg}; \
+                                             the load reaches the buckling limit or the structure becomes unstable"
+                                        )],
+                                    ));
+                                    break;
+                                }
+                            };
+                            cl.f_full = case_nodal_loads(&frames, &new_fst, &area_data, &cl);
+                            let new_rhs = map.reduce(&effective_loads(s, &frames, &new_fst, &area_data, &cl));
+                            let t_asm = Instant::now();
+                            let new_k = match assemble_stiffness(s, &map, &frames, &new_fst, &area_data) {
+                                Ok(k) => k,
+                                Err(msg) => {
+                                    failure = Some(failed_case(
+                                        name,
+                                        "nonlinear_static",
+                                        Completion::Error,
+                                        PhysicalStatus::Indeterminate,
+                                        vec![msg],
+                                    ));
+                                    break;
+                                }
+                            };
+                            manifest.timings.assembly_s += t_asm.elapsed().as_secs_f64();
+                            if n == 0 {
+                                case_fst = new_fst;
+                                case_k = new_k;
+                                case_rhs = new_rhs;
+                                last_change = 0.0;
+                                ok = true;
+                                break;
+                            }
+                            let t_fact = Instant::now();
+                            let fres =
+                                struktal_math::factorize(opts.backend, &new_k, MatrixClass::Spd, opts.memory_budget);
+                            manifest.timings.factorization_s += t_fact.elapsed().as_secs_f64();
+                            let new_factor = match fres {
+                                Ok(f) => f,
+                                Err(err) => {
+                                    let (c, p, msg) = match &err {
+                                        SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. } => (
+                                            Completion::Partial,
+                                            PhysicalStatus::PhysicalLimit,
+                                            format!(
+                                                "P-Delta: stiffness is no longer positive definite at iteration {it} \
+                                                 ({err}); the load reaches the buckling limit or the structure becomes unstable"
+                                            ),
+                                        ),
+                                        other => (
+                                            Completion::Error,
+                                            PhysicalStatus::Indeterminate,
+                                            format!("P-Delta: factorization failed at iteration {it}: {other}"),
+                                        ),
+                                    };
+                                    failure = Some(failed_case(name, "nonlinear_static", c, p, vec![msg]));
+                                    break;
+                                }
+                            };
+                            let t_solve = Instant::now();
+                            let new_x = new_factor.solve(&new_rhs);
+                            manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
+                            if new_x.iter().any(|v| !v.is_finite()) {
+                                failure = Some(failed_case(
+                                    name,
+                                    "nonlinear_static",
+                                    Completion::Error,
+                                    PhysicalStatus::NumericalNonConvergence,
+                                    vec![format!("P-Delta: non-finite displacements at iteration {it}")],
+                                ));
+                                break;
+                            }
+                            let change = relative_change_norm(&case_x, &new_x);
+                            case_x = new_x;
+                            case_fst = new_fst;
+                            case_k = new_k;
+                            case_rhs = new_rhs;
+                            u = map.expand(&case_x);
+                            for (j, joint) in m.joints.iter().enumerate() {
+                                for d in (0..6).filter(|&d| joint.restraint[d]) {
+                                    u[6 * j + d] = cl.imposed[6 * j + d];
+                                }
+                            }
+                            last_change = change;
+                            if change <= tolerance {
+                                ok = true;
+                                break;
+                            }
                         }
+                        if let Some(cr) = failure {
+                            out.push(cr);
+                            continue;
+                        }
+                        if !ok {
+                            out.push(failed_case(
+                                name,
+                                "nonlinear_static",
+                                Completion::Error,
+                                PhysicalStatus::NumericalNonConvergence,
+                                vec![format!(
+                                    "P-Delta did not converge in {iters} iteration(s): last relative displacement change \
+                                     {last_change:e}, tolerance {tolerance:e}"
+                                )],
+                            ));
+                            continue;
+                        }
+                        fst_case = case_fst;
+                        k_case = case_k;
+                        rhs = case_rhs;
+                        x = case_x;
+                        nonlinear_result = Some(NonlinearResult {
+                            geometric: "p_delta".into(),
+                            iterations: iters,
+                            relative_change: last_change,
+                            converged: true,
+                            steps: 1,
+                        });
                     }
-                    if let Some(cr) = failure {
-                        out.push(cr);
-                        continue;
-                    }
-                    if !ok {
-                        out.push(failed_case(
-                            name,
-                            "nonlinear_static",
-                            Completion::Error,
-                            PhysicalStatus::NumericalNonConvergence,
-                            vec![format!(
-                                "P-Delta did not converge in {iters} iteration(s): last relative displacement change \
-                                 {last_change:e}, tolerance {tolerance:e}"
-                            )],
-                        ));
-                        continue;
-                    }
-                    fst_case = case_fst;
-                    k_case = case_k;
-                    rhs = case_rhs;
-                    x = case_x;
-                    nonlinear_result = Some(NonlinearResult {
-                        geometric: "p_delta".into(),
-                        iterations: iters,
-                        relative_change: last_change,
-                        converged: true,
-                    });
                 }
             }
-        }
-
-        let residual = if n == 0 { 0.0 } else { relative_residual(&k_case, &x, &rhs) };
-        let mut u = map.expand(&x);
-        for (j, joint) in m.joints.iter().enumerate() {
-            for d in (0..6).filter(|&d| joint.restraint[d]) {
-                u[6 * j + d] = cl.imposed[6 * j + d];
+            residual = if n == 0 { 0.0 } else { relative_residual(&k_case, &x, &rhs) };
+            let mut u_common = map.expand(&x);
+            for (j, joint) in m.joints.iter().enumerate() {
+                for d in (0..6).filter(|&d| joint.restraint[d]) {
+                    u_common[6 * j + d] = cl.imposed[6 * j + d];
+                }
             }
+            u = u_common;
         }
-        let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work } =
-            respond(&fst_case, &cl, &u);
 
-        let applied_resultant = if nonlinear_opts.is_some_and(|(g, _, _)| g == GeometricNonlinearity::PDelta) {
+        let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work } =
+            respond(&fst_case, fiber_ends_for_response.as_deref(), &cl, &u);
+
+        let applied_resultant = if nonlinear_opts.is_some_and(|(g, _, _, _)| g == GeometricNonlinearity::PDelta) {
             let geom = geometric_resultant(s, &frames, &linear_fst, &fst_case, &cl, &u);
             std::array::from_fn(|k| cl.resultant[k] - geom[k])
         } else {
             cl.resultant
         };
-        if let Some(nr) = &nonlinear_result {
+        if let Some(nr) = &nonlinear_result
+            && fiber_ends_for_response.is_none()
+        {
             messages.push(format!(
                 "nonlinear static ({}): {} iteration(s), last relative displacement change {:e}",
                 nr.geometric, nr.iterations, nr.relative_change
@@ -1452,7 +1806,8 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             reaction_resultant: reaction_res,
             equilibrium_force_error: if fmag > 0.0 { ferr / fmag } else { ferr },
             equilibrium_moment_error: if mmag > 0.0 { merr / mmag } else { merr },
-            external_work: 0.5 * (u.iter().zip(&cl.f_full).map(|(a, b)| a * b).sum::<f64>() + reaction_work),
+            external_work: work_override
+                .unwrap_or_else(|| 0.5 * (u.iter().zip(&cl.f_full).map(|(a, b)| a * b).sum::<f64>() + reaction_work)),
         };
         let unbalanced = !restrained_joint.iter().any(|&r| r) && n > 0;
         if unbalanced {
@@ -1779,5 +2134,89 @@ mod tests {
         let c = &r.cases[0];
         assert_eq!(c.status.completion(), Completion::Error);
         assert!(c.messages.iter().any(|m| m.contains("area elements")), "{:?}", c.messages);
+    }
+
+    fn fiber_column(cases: serde_json::Value, nonlinear: Option<serde_json::Value>) -> serde_json::Value {
+        let mut material = serde_json::json!({"name": "S", "e": 2e11, "nu": 0.3});
+        if let Some(law) = nonlinear {
+            material["nonlinear"] = law;
+        }
+        serde_json::json!({
+            "schema_version": 10,
+            "materials": [material],
+            "sections": [{
+                "name": "B", "material": "S", "j": 1e-6,
+                "fibers": [
+                    {"area": 0.0025, "y": -0.02, "z": -0.02},
+                    {"area": 0.0025, "y": 0.02, "z": -0.02},
+                    {"area": 0.0025, "y": -0.02, "z": 0.02},
+                    {"area": 0.0025, "y": 0.02, "z": 0.02}
+                ]
+            }],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "T", "x": 0.0, "y": 0.0, "z": 5.0}
+            ],
+            "frames": [{"name": "COL", "i": "A", "j": "T", "section": "B"}],
+            "load_patterns": [{"name": "L"}],
+            "joint_loads": [{"pattern": "L", "joint": "T", "values": [1000.0, 0.0, -1e5, 0.0, 0.0, 0.0]}],
+            "load_cases": cases
+        })
+    }
+
+    #[test]
+    fn elastic_fiber_case_matches_linear_static() {
+        let lin = run_model(fiber_column(
+            serde_json::json!([
+                {"type": "LinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}]}
+            ]),
+            None,
+        ));
+        let nonlin = run_model(fiber_column(
+            serde_json::json!([
+                {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}],
+                 "geometric": "None", "steps": 3, "max_iterations": 50, "tolerance": 1e-12}
+            ]),
+            None,
+        ));
+        let (a, b) = (&lin.cases[0], &nonlin.cases[0]);
+        assert_eq!(a.status.completion(), Completion::Complete);
+        assert_eq!(b.status.completion(), Completion::Complete, "{:?}", b.messages);
+        for d in 0..6 {
+            assert!((a.joints[1].displacement[d] - b.joints[1].displacement[d]).abs() < 1e-12);
+        }
+        let n = b.nonlinear.as_ref().expect("nonlinear info");
+        assert_eq!(n.steps, 3);
+        assert!(n.converged);
+    }
+
+    #[test]
+    fn material_nonlinearity_rejects_unsupported_combinations() {
+        let law = serde_json::json!({"kind": "ElasticPerfectlyPlastic", "yield_stress": 250e6});
+        // P-Delta with fiber sections is refused with a reason.
+        let pdelta = run_model(fiber_column(
+            serde_json::json!([
+                {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"}
+            ]),
+            Some(law.clone()),
+        ));
+        assert_eq!(pdelta.cases[0].status.completion(), Completion::Error);
+        assert!(
+            pdelta.cases[0].messages.iter().any(|m| m.contains("P-Delta with fiber sections")),
+            "{:?}",
+            pdelta.cases[0].messages
+        );
+
+        // A fiber frame with end releases is refused in the material path.
+        let mut rel = fiber_column(
+            serde_json::json!([
+                {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "None"}
+            ]),
+            Some(law.clone()),
+        );
+        rel["frames"][0]["releases"] = serde_json::json!({"j": [false, false, false, true, false, false]});
+        let r = run_model(rel);
+        assert_eq!(r.cases[0].status.completion(), Completion::Error);
+        assert!(r.cases[0].messages.iter().any(|m| m.contains("end releases")), "{:?}", r.cases[0].messages);
     }
 }

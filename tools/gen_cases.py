@@ -2311,4 +2311,88 @@ write("V-PD-002", "P-Delta beyond the Euler load: the geometric stiffness loses 
     exp("joint_displacement", "LIN", "T", "UZ", -P_over * Lp / (E * SEC["area"]), "m"),
 ], expected_status=[{"case": "PD", "completion": "partial", "physical_status": "physical_limit", "message_contains": "positive definite"}])
 
+# ---------------------------------------------------------------- material nonlinearity (fiber sections)
+Anl, Lnl, fynl, bnl = 1e-3, 2.0, 250e6, 0.01
+a_nl = 0.02
+fib_bar = [{"area": Anl / 4.0, "y": y, "z": z} for y in (-a_nl, a_nl) for z in (-a_nl, a_nl)]
+Fy_nl = fynl * Anl
+Pnl = 400_000.0
+uy_nl = fynl / E * Lnl
+kpost_nl = bnl * E * Anl / Lnl
+u_nl = uy_nl + (Pnl - Fy_nl) / kpost_nl
+u_lin_nl = Pnl * Lnl / (E * Anl)
+write("V-NL-001", "Bilinear uniaxial material in a fiber bar: elastic, yield and hardening against the closed form", ["F12-001", "F12-002"], model(
+    "V-NL-001 bilinear fiber bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lnl, 0, 0)],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_bar}], [{"name": "L"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "L", "joint": "2", "values": [Pnl, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "L", "scale": 1.0}],
+         "geometric": "None", "steps": 8, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=10,
+), {"kind": "analytical", "source": "Bilinear kinematic-hardening uniaxial bar under constant axial force, closed form",
+    "derivation": ["yield strain ey = fy/E and yield force Fy = fy A",
+                   "for P > Fy: u = ey L + (P - Fy)/(b E A / L)",
+                   "linear case: u = P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "2", "UX", u_lin_nl, "m"),
+    exp("joint_reaction", "LIN", "1", "FX", -Pnl, "N"),
+    exp("joint_displacement", "NL", "2", "UX", u_nl, "m"),
+    exp("joint_reaction", "NL", "1", "FX", -Pnl, "N"),
+])
+
+depth_nl, width_nl, Lb = 0.3, 0.2, 2.0
+ny_nl, nz_nl = 20, 4
+dy_nl, dz_nl = depth_nl / ny_nl, width_nl / nz_nl
+fib_bend = []
+for iy in range(ny_nl):
+    y = -depth_nl / 2 + (iy + 0.5) * dy_nl
+    for iz in range(nz_nl):
+        z = -width_nl / 2 + (iz + 0.5) * dz_nl
+        fib_bend.append({"area": dy_nl * dz_nl, "y": y, "z": z})
+kappa_nl = 0.02
+
+
+def stress_nl(eps):
+    ey = fynl / E
+    if abs(eps) <= ey:
+        return E * eps
+    return math.copysign(fynl + bnl * E * (abs(eps) - ey), eps)
+
+
+M3_nl = sum(-f["y"] * stress_nl(-f["y"] * kappa_nl) * f["area"] for f in fib_bend)
+I33_nl = sum(f["area"] * f["y"] ** 2 for f in fib_bend)
+kappa_lin_nl = M3_nl / (E * I33_nl)
+uz_nl = kappa_nl * Lb**2 / 2
+ry_nl = -kappa_nl * Lb
+write("V-NL-002", "Fiber section under a constant end moment: distributed plasticity against the fiber sum", ["F12-001", "F12-002"], model(
+    "V-NL-002 fiber cantilever pure bending",
+    [J("1", 0, 0, 0, FIX), J("2", Lb, 0, 0)],
+    [{"name": "BEAM", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-4, "fibers": fib_bend}], [{"name": "L"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "L", "joint": "2", "values": [0.0, 0.0, 0.0, 0.0, -M3_nl, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "L", "scale": 1.0}],
+         "geometric": "None", "steps": 10, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=10,
+), {"kind": "analytical", "source": "Fiber section under constant end moment: independent fiber sum in tools/gen_cases.py, constant curvature Euler-Bernoulli",
+    "derivation": ["fiber strain eps = -y kappa3; bilinear stress from fy, E, b",
+                   "M3 = sum(-y sigma A); a cantilever under a constant moment has constant curvature",
+                   "tip UZ = kappa L^2/2 and RY = -kappa L; linear case kappa = M3/(E I33)"]}, [
+    exp("joint_displacement", "LIN", "2", "UZ", kappa_lin_nl * Lb**2 / 2, "m"),
+    exp("joint_displacement", "LIN", "2", "RY", -kappa_lin_nl * Lb, "rad"),
+    exp("joint_reaction", "LIN", "1", "MY", M3_nl, "N*m"),
+    exp("joint_displacement", "NL", "2", "UZ", uz_nl, "m"),
+    exp("joint_displacement", "NL", "2", "RY", ry_nl, "rad"),
+    exp("joint_reaction", "NL", "1", "MY", M3_nl, "N*m"),
+])
+
 print("cases written to", ROOT)
