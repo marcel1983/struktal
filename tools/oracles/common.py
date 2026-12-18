@@ -457,6 +457,7 @@ def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None):
                 results[case["name"]] = {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
             continue
         try:
+            m["_pdelta"] = case.get("type") == "NonlinearStatic" and case.get("geometric") == "PDelta"
             joints = solve_case(m, case_loads(m, case))
             results[case["name"]] = {"status": "ok", "joints": joints}
         except Unsupported as e:

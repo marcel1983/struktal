@@ -2252,4 +2252,63 @@ write("V-SEIS-003", "Auto seismic load with no mass above the base: an error tha
     exp("joint_displacement", "S", "B", "UX", 1000.0 * Hc**3 / (3 * E * EI_c["i33"]), "m"),
 ], expected_status=[{"case": "SX", "completion": "error", "physical_status": "indeterminate", "message_contains": "no mass along X"}])
 
+# ---------------------------------------------------------------- P-Delta
+Lp, Hp, Pp = 5.0, 1000.0, 500_000.0
+EI_p = E * I
+kp = math.sqrt(Pp / EI_p)
+w_pd = Hp / (Pp * kp) * (math.tan(kp * Lp) - kp * Lp)
+rot_pd = Hp / Pp * (1.0 / math.cos(kp * Lp) - 1.0)
+M0_pd = Hp * math.tan(kp * Lp) / kp
+w_lin = Hp * Lp**3 / (3 * EI_p)
+rot_lin = Hp * Lp**2 / (2 * EI_p)
+uz_ax = -Pp * Lp / (E * SEC["area"])
+write("V-PD-001", "P-Delta cantilever column: axial compression plus lateral load against the beam-column solution", ["F08-005", "F08-001", "F18"], model(
+    "V-PD-001 P-Delta cantilever",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lp)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 32}}],
+    [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [Hp, 0.0, -Pp, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"},
+    ],
+    schema=9,
+), {"kind": "analytical", "source": "Beam-column with constant axial compression and a tip lateral load (Euler-Bernoulli, no shear), exact stability functions",
+    "derivation": ["EI w'''' + P w'' = 0, k^2 = P/(EI)",
+                   "tip deflection H (tan(kL) - kL)/(P k), tip rotation H (sec(kL) - 1)/P",
+                   "base moment -H tan(kL)/k = -(H L + P w(L)); reactions FX = -H, FZ = P",
+                   "linear case: H L^3/(3 EI), H L^2/(2 EI), axial shortening -P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "T", "UX", w_lin, "m"),
+    exp("joint_displacement", "LIN", "T", "UZ", uz_ax, "m"),
+    exp("joint_displacement", "LIN", "T", "RY", rot_lin, "rad"),
+    exp("joint_reaction", "LIN", "A", "FX", -Hp, "N"),
+    exp("joint_reaction", "LIN", "A", "FZ", Pp, "N"),
+    exp("joint_reaction", "LIN", "A", "MY", -Hp * Lp, "N*m"),
+    exp("joint_displacement", "PD", "T", "UX", w_pd, "m"),
+    exp("joint_displacement", "PD", "T", "UZ", uz_ax, "m"),
+    exp("joint_displacement", "PD", "T", "RY", rot_pd, "rad"),
+    exp("joint_reaction", "PD", "A", "FX", -Hp, "N"),
+    exp("joint_reaction", "PD", "A", "FZ", Pp, "N"),
+    exp("joint_reaction", "PD", "A", "MY", -M0_pd, "N*m"),
+])
+
+Pcr_p = math.pi**2 * EI_p / (4 * Lp**2)
+P_over = 1.5 * Pcr_p
+write("V-PD-002", "P-Delta beyond the Euler load: the geometric stiffness loses positive definiteness", ["F08-005"], model(
+    "V-PD-002 P-Delta buckling limit",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lp)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 16}}],
+    [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [0.0, 0.0, -P_over, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"},
+    ],
+    schema=9,
+), {"kind": "analytical", "source": "Euler buckling load of a fixed-free column P_cr = pi^2 EI/(4 L^2); a load above it makes the tangent stiffness indefinite",
+    "derivation": ["P = 1.5 P_cr > P_cr: the P-Delta stiffness K_e + K_g is not positive definite",
+                   "the linear case still solves: UZ = -P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "T", "UZ", -P_over * Lp / (E * SEC["area"]), "m"),
+], expected_status=[{"case": "PD", "completion": "partial", "physical_status": "physical_limit", "message_contains": "positive definite"}])
+
 print("cases written to", ROOT)

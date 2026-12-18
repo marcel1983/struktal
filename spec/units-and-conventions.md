@@ -61,3 +61,12 @@ Estado: convenciones de struktal definidas y verificadas analíticamente. La cor
 - Momento concentrado: alrededor de `direction`, regla de la mano derecha. Como las cargas puntuales, uno situado exactamente en una estación no cuenta en ella.
 - Las cargas en ejes globales se proyectan a ejes locales con la matriz de ejes de la barra.
 - Cargas nodales equivalentes = −(reacciones de empotramiento exactas), con o sin deformación por cortante; los desplazamientos nodales son exactos para cargas uniformes y puntuales.
+
+## Análisis no lineal: P-Delta (decisión 0028)
+
+- Caso `NonlinearStatic` con `geometric: "PDelta"` (o `"None"`), `max_iterations` (por defecto 50) y `tolerance` (por defecto 1e-10). Esquema v9; los archivos anteriores con este tipo se rechazan.
+- Solo barras: un caso P-Delta con áreas se rechaza. No entra en combinaciones todavía.
+- Rigidez geométrica consistente de Hermite con el axil medio de cada barra (tracción positiva); se rearma y factoriza en cada iteración hasta que el cambio relativo L2 de los desplazamientos libres es `<= tolerance`.
+- Si la rigidez deja de ser definida positiva (pandeo o inestabilidad), el caso termina en `partial / physical_limit`; si no converge en `max_iterations`, en `error / numerical_non_convergence`. No se regulariza.
+- Las acciones de estación y las fuerzas de extremo usan la rigidez total; el equilibrio se comprueba corrigiendo la resultante aplicada con la diferencia entre fuerzas internas totales y elásticas.
+- Sin grandes desplazamientos, sin P-Delta en láminas y sin materiales no lineales: ver `docs/plan-no-lineal.md`.

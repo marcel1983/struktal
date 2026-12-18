@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use std::time::Instant;
-use struktal_core::{Combination, FrameLoadKind, LoadCase, LoadDirection, Snapshot};
+use struktal_core::{Combination, FrameLoadKind, GeometricNonlinearity, LoadCase, LoadDirection, Snapshot};
 use struktal_elements::frame3d::{self, LinearSegment, LocalSpanLoads, Mat12, SectionProps, Vec3};
 use struktal_elements::release::Condensation;
 
@@ -42,19 +42,59 @@ pub(crate) struct Response {
 }
 
 pub(crate) struct FrameData {
+    name: String,
     pub(crate) length: f64,
     axes: [Vec3; 3],
+    /// Elastic local stiffness, without geometric terms.
     k_local: Mat12,
-    /// End-release condensation; `None` for a fully connected member.
-    cond: Option<Condensation>,
-    /// Stiffness acting on joint DOFs (local axes): condensed or `k_local`.
-    k_node: Mat12,
+    /// Release flags and partial-fixity springs of the 12 local DOFs, if any,
+    /// to rebuild the condensation when the stiffness changes (P-Delta).
+    release: Option<([bool; 12], [f64; 12])>,
     /// From global joint DOFs to local element-end DOFs, offsets included.
     t: Mat12,
     pub(crate) dofs: [usize; 12],
     /// Position of element end I (joint plus offset).
     xi: Vec3,
     props: SectionProps,
+}
+
+/// Local stiffness and condensation of a frame for one stiffness state:
+/// elastic for linear cases, elastic plus geometric for P-Delta.
+#[derive(Clone)]
+pub(crate) struct FrameStiffness {
+    k_local: Mat12,
+    /// End-release condensation; `None` for a fully connected member.
+    cond: Option<Condensation>,
+    /// Stiffness acting on joint DOFs (local axes): condensed or `k_local`.
+    k_node: Mat12,
+}
+
+impl FrameStiffness {
+    fn elastic(fd: &FrameData, name: &str) -> Result<Self, String> {
+        Self::from_local(fd, fd.k_local, name)
+    }
+
+    fn from_local(fd: &FrameData, k_local: Mat12, name: &str) -> Result<Self, String> {
+        let cond = match &fd.release {
+            Some((released, springs)) => {
+                Some(Condensation::new(&k_local, *released, *springs).map_err(|e| format!("frame {name}: {e}"))?)
+            }
+            None => None,
+        };
+        let k_node = cond.as_ref().map_or(k_local, |c| c.k_c);
+        Ok(Self { k_local, cond, k_node })
+    }
+
+    fn with_geometric(fd: &FrameData, axial: f64, name: &str) -> Result<Self, String> {
+        let kg = frame3d::geometric_stiffness(fd.length, axial);
+        let mut k = fd.k_local;
+        for i in 0..12 {
+            for j in 0..12 {
+                k[i][j] += kg[i][j];
+            }
+        }
+        Self::from_local(fd, k, name)
+    }
 }
 
 pub fn engine_version() -> String {
@@ -119,18 +159,24 @@ struct CaseLoads {
 /// Load vector of the free system: applied loads, minus the elastic forces of
 /// the support movements (−K u_p), plus the forces of the grounded spring ends
 /// that move (k u_g).
-fn effective_loads(s: &Snapshot, frames: &[FrameData], area_data: &[AreaData], cl: &CaseLoads) -> Vec<f64> {
+fn effective_loads(
+    s: &Snapshot,
+    frames: &[FrameData],
+    fst: &[FrameStiffness],
+    area_data: &[AreaData],
+    cl: &CaseLoads,
+) -> Vec<f64> {
     let mut f = cl.f_full.clone();
     if cl.imposed.iter().all(|&v| v == 0.0) {
         return f;
     }
     let held = |g: usize| s.model.joints[g / 6].restraint[g % 6];
-    for fd in frames {
+    for (fi, fd) in frames.iter().enumerate() {
         let up = fd.dofs.map(|d| if held(d) { cl.imposed[d] } else { 0.0 });
         if up.iter().all(|&v| v == 0.0) {
             continue;
         }
-        let ku = frame3d::mat_vec(&fd.k_node, &frame3d::mat_vec(&fd.t, &up));
+        let ku = frame3d::mat_vec(&fst[fi].k_node, &frame3d::mat_vec(&fd.t, &up));
         let fg = frame3d::mat_t_vec(&fd.t, &ku);
         for (k, &d) in fd.dofs.iter().enumerate() {
             f[d] -= fg[k];
@@ -161,10 +207,31 @@ fn add_resultant(res: &mut [f64; 6], at: Vec3, force: Vec3) {
     }
 }
 
+/// Nodal loads of a case with the equivalent loads of its frames condensed
+/// with the given stiffness state (elastic, or elastic plus geometric).
+fn case_nodal_loads(frames: &[FrameData], fst: &[FrameStiffness], area_data: &[AreaData], cl: &CaseLoads) -> Vec<f64> {
+    let mut f_full = cl.joint_loads.clone();
+    for (f, fd) in frames.iter().enumerate() {
+        let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl.span[f]);
+        let fnode = fst[f].cond.as_ref().map_or(feq, |c| c.condense_loads(&feq));
+        let fg = frame3d::mat_t_vec(&fd.t, &fnode);
+        for (k, &d) in fd.dofs.iter().enumerate() {
+            f_full[d] += fg[k];
+        }
+    }
+    for (k, a) in area_data.iter().enumerate() {
+        for (kk, &d) in a.dofs.iter().enumerate() {
+            f_full[d] += cl.area_nodal[k][kk];
+        }
+    }
+    f_full
+}
+
 /// `auto`: joint forces of automatic patterns for a unit scale, by pattern.
 fn build_case_loads(
     s: &Snapshot,
     frames: &[FrameData],
+    fst: &[FrameStiffness],
     area_data: &[AreaData],
     loads: &[(usize, f64)],
     auto: &HashMap<usize, Vec<f64>>,
@@ -192,8 +259,7 @@ fn build_case_loads(
         for d in 0..6 {
             joint_loads[6 * j + d] += sc * jl.values[d];
         }
-        let at = s.joint_xyz(j);
-        add_resultant(&mut resultant, at, [0, 1, 2].map(|k| sc * jl.values[k]));
+        add_resultant(&mut resultant, s.joint_xyz(j), [0, 1, 2].map(|k| sc * jl.values[k]));
         for k in 0..3 {
             resultant[3 + k] += sc * jl.values[3 + k];
         }
@@ -262,7 +328,8 @@ fn build_case_loads(
                 let seg = segment(fd, d, rel_start, rel_end, value_start * sc, value_end * sc);
                 for (x, w) in seg.gauss(seg.a, seg.b) {
                     let at = [0, 1, 2].map(|k| fd.xi[k] + x * fd.axes[0][k]);
-                    add_resultant(&mut resultant, at, to_global(w, &fd.axes));
+                    let g = to_global(w, &fd.axes);
+                    add_resultant(&mut resultant, at, g);
                 }
                 span[f].segments.push(seg);
             }
@@ -288,15 +355,6 @@ fn build_case_loads(
             }
         }
     }
-    let mut f_full = joint_loads.clone();
-    for (f, fd) in frames.iter().enumerate() {
-        let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &span[f]);
-        let fnode = fd.cond.as_ref().map_or(feq, |c| c.condense_loads(&feq));
-        let fg = frame3d::mat_t_vec(&fd.t, &fnode);
-        for (k, &d) in fd.dofs.iter().enumerate() {
-            f_full[d] += fg[k];
-        }
-    }
     // Areas: self-weight and uniform loads, as consistent nodal forces.
     let mut intensity: Vec<Vec3> = vec![[0.0; 3]; area_data.len()];
     for p in &m.load_patterns {
@@ -320,16 +378,156 @@ fn build_case_loads(
     let mut area_nodal = Vec::with_capacity(area_data.len());
     for (a, &w) in area_data.iter().zip(&intensity) {
         let f = a.uniform_load(w);
-        for (k, &d) in a.dofs.iter().enumerate() {
-            f_full[d] += f[k];
-        }
         // Σ xᵢ ∫Nᵢ dA = ∫x dA, so the nodal forces carry the exact moment too.
         for (n, corner) in a.corners.iter().enumerate() {
             add_resultant(&mut resultant, *corner, [f[6 * n], f[6 * n + 1], f[6 * n + 2]]);
         }
         area_nodal.push(f);
     }
-    CaseLoads { f_full, joint_loads, span, resultant, imposed, area_nodal }
+    let mut cl = CaseLoads { f_full: Vec::new(), joint_loads, span, resultant, imposed, area_nodal };
+    cl.f_full = case_nodal_loads(frames, fst, area_data, &cl);
+    cl
+}
+
+/// Net force and moment about the origin of the difference between the
+/// internal nodal forces of the total stiffness (elastic plus geometric) and
+/// the elastic stiffness, for the P-Delta equilibrium check. Elastic end
+/// forces are in equilibrium with the applied loads; the difference is the
+/// second-order contribution that moves the equilibrium resultant.
+fn geometric_resultant(
+    s: &Snapshot,
+    frames: &[FrameData],
+    linear_fst: &[FrameStiffness],
+    fst: &[FrameStiffness],
+    cl: &CaseLoads,
+    u: &[f64],
+) -> [f64; 6] {
+    let mut internal = vec![0.0; 6 * s.model.joints.len()];
+    for (f, fd) in frames.iter().enumerate() {
+        let ue: [f64; 12] = fd.dofs.map(|d| u[d]);
+        let ul = frame3d::mat_vec(&fd.t, &ue);
+        let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl.span[f]);
+        let nodal = |fs: &FrameStiffness| -> [f64; 12] {
+            let fnode = fs.cond.as_ref().map_or(feq, |c| c.condense_loads(&feq));
+            let ku = frame3d::mat_vec(&fs.k_node, &ul);
+            std::array::from_fn(|k| ku[k] - fnode[k])
+        };
+        let total = nodal(&fst[f]);
+        let elastic = nodal(&linear_fst[f]);
+        let diff: [f64; 12] = std::array::from_fn(|k| total[k] - elastic[k]);
+        let dg = frame3d::mat_t_vec(&fd.t, &diff);
+        for (k, &d) in fd.dofs.iter().enumerate() {
+            internal[d] += dg[k];
+        }
+    }
+    let mut res = [0.0; 6];
+    for (j, _) in s.model.joints.iter().enumerate() {
+        let force = [internal[6 * j], internal[6 * j + 1], internal[6 * j + 2]];
+        add_resultant(&mut res, s.joint_xyz(j), force);
+        for k in 0..3 {
+            res[3 + k] += internal[6 * j + 3 + k];
+        }
+    }
+    res
+}
+
+/// Relative L2 change between two free-displacement vectors.
+fn relative_change_norm(previous: &[f64], next: &[f64]) -> f64 {
+    let diff = previous.iter().zip(next).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+    let norm = next.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if norm > 0.0 { diff / norm } else { diff }
+}
+
+/// Axial force of each frame (tension positive), averaged at its two ends,
+/// from the end forces of the given stiffness state and displacement field.
+fn axial_forces(frames: &[FrameData], fst: &[FrameStiffness], cl: &CaseLoads, u: &[f64]) -> Vec<f64> {
+    frames
+        .iter()
+        .enumerate()
+        .map(|(f, fd)| {
+            let fs = &fst[f];
+            let ue: [f64; 12] = fd.dofs.map(|d| u[d]);
+            let ul = frame3d::mat_vec(&fd.t, &ue);
+            let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl.span[f]);
+            let w = match &fs.cond {
+                None => ul,
+                Some(c) => c.end_displacements(&ul, &feq),
+            };
+            let kw = frame3d::mat_vec(&fs.k_local, &w);
+            let fl: [f64; 12] = std::array::from_fn(|k| kw[k] - feq[k]);
+            0.5 * (fl[6] - fl[0])
+        })
+        .collect()
+}
+
+/// Assembles the reduced stiffness Cᵀ K C from the frames in the given
+/// stiffness state, the areas and the joint springs.
+fn assemble_stiffness(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    fst: &[FrameStiffness],
+    area_data: &[AreaData],
+) -> Result<struktal_math::Csc, String> {
+    let mut tb = TripletBuilder::new(map.n).map_err(|e| e.to_string())?;
+    for (fd, fs) in frames.iter().zip(fst) {
+        let kg = frame3d::to_global(&fs.k_node, &fd.t);
+        if map.has_tied_dof(&fd.dofs) {
+            let r = map.reduced_element(&fd.dofs, &kg);
+            let size = r.eqs.len();
+            for (a, &ea) in r.eqs.iter().enumerate() {
+                for (b, &eb) in r.eqs.iter().enumerate() {
+                    tb.add(ea, eb, r.k[a * size + b]).map_err(|e| e.to_string())?;
+                }
+            }
+            continue;
+        }
+        for (row, &da) in kg.iter().zip(&fd.dofs) {
+            for &(ea, ca) in map.terms(da) {
+                for (&kab, &db) in row.iter().zip(&fd.dofs) {
+                    for &(eb, cb) in map.terms(db) {
+                        tb.add(ea, eb, ca * cb * kab).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    for a in area_data {
+        // Through the same elimination as frames, including the noise filter
+        // when the element's corners are tied.
+        if map.has_tied_dof(&a.dofs) {
+            let r = map.reduced_element(&a.dofs, &a.k_global);
+            let size = r.eqs.len();
+            for (i, &ea) in r.eqs.iter().enumerate() {
+                for (q, &eb) in r.eqs.iter().enumerate() {
+                    tb.add(ea, eb, r.k[i * size + q]).map_err(|e| e.to_string())?;
+                }
+            }
+            continue;
+        }
+        for (row, &da) in a.k_global.iter().zip(&a.dofs) {
+            for &(ea, ca) in map.terms(da) {
+                for (&kab, &db) in row.iter().zip(&a.dofs) {
+                    for &(eb, cb) in map.terms(db) {
+                        tb.add(ea, eb, ca * cb * kab).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    for (j, joint) in s.model.joints.iter().enumerate() {
+        for (d, &kd) in joint.springs.iter().enumerate() {
+            if kd == 0.0 {
+                continue;
+            }
+            for &(ea, ca) in map.terms(6 * j + d) {
+                for &(eb, cb) in map.terms(6 * j + d) {
+                    tb.add(ea, eb, ca * cb * kd).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(tb.to_csc())
 }
 
 /// Null-space analysis after a failed SPD factorization (decision 0006).
@@ -431,7 +629,7 @@ fn rounding_only(
     areas: &[AreaData],
     k: &struktal_math::Csc,
 ) -> Vec<usize> {
-    if frames.iter().all(|f| f.cond.is_none()) {
+    if frames.iter().all(|f| f.release.is_none()) {
         return Vec::new();
     }
     let mut full = vec![0.0; 6 * s.model.joints.len()];
@@ -563,6 +761,7 @@ fn failed_case(name: &str, kind: &str, c: Completion, p: PhysicalStatus, message
         areas: vec![],
         modal: None,
         envelope: None,
+        nonlinear: None,
     }
 }
 
@@ -656,7 +855,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 as3: sc.as3,
             };
             let k_local = frame3d::local_stiffness(length, &props);
-            let cond = match &fr.releases {
+            let release = match &fr.releases {
                 Some(r) if r.i.iter().chain(&r.j).any(|&x| x) => {
                     let mut released = [false; 12];
                     let mut springs = [0.0; 12];
@@ -664,14 +863,10 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                     released[6..].copy_from_slice(&r.j);
                     springs[..6].copy_from_slice(&r.i_springs);
                     springs[6..].copy_from_slice(&r.j_springs);
-                    Some(
-                        Condensation::new(&k_local, released, springs)
-                            .map_err(|e| format!("frame {}: {e}", fr.name))?,
-                    )
+                    Some((released, springs))
                 }
                 _ => None,
             };
-            let k_node = cond.as_ref().map_or(k_local, |c| c.k_c);
             let t = frame3d::transformation(&axes);
             let t = fr.offsets.map_or(t, |o| frame3d::offset_transformation(&t, o.i, o.j));
             let mut dofs = [0usize; 12];
@@ -679,7 +874,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 dofs[d] = 6 * i + d;
                 dofs[6 + d] = 6 * j + d;
             }
-            Ok(FrameData { length, axes, k_local, cond, k_node, t, dofs, xi, props })
+            Ok(FrameData { name: fr.name.clone(), length, axes, k_local, release, t, dofs, xi, props })
         })
         .collect::<Result<_, String>>();
     let frames: Vec<FrameData> = match frames {
@@ -704,89 +899,40 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             return RunResult { manifest, cases };
         }
     };
+    let linear_fst: Result<Vec<FrameStiffness>, String> =
+        frames.iter().map(|fd| FrameStiffness::elastic(fd, &fd.name)).collect();
+    let linear_fst: Vec<FrameStiffness> = match linear_fst {
+        Ok(f) => f,
+        Err(msg) => {
+            manifest.messages.push(msg.clone());
+            let cases = m
+                .load_cases
+                .iter()
+                .map(|c| c.name())
+                .chain(m.combinations.iter().map(|c| c.name()))
+                .map(|name| {
+                    failed_case(
+                        name,
+                        "linear_static",
+                        Completion::Error,
+                        PhysicalStatus::Indeterminate,
+                        vec![msg.clone()],
+                    )
+                })
+                .collect();
+            return RunResult { manifest, cases };
+        }
+    };
+    let area_data = areas::build(s);
 
     let t_asm = Instant::now();
-    let mut tb = match TripletBuilder::new(n) {
-        Ok(t) => t,
-        Err(e) => {
-            manifest.messages.push(e.to_string());
+    let k = match assemble_stiffness(s, &map, &frames, &linear_fst, &area_data) {
+        Ok(k) => k,
+        Err(msg) => {
+            manifest.messages.push(msg);
             return RunResult { manifest, cases: vec![] };
         }
     };
-    for fd in &frames {
-        let kg = frame3d::to_global(&fd.k_node, &fd.t);
-        if map.has_tied_dof(&fd.dofs) {
-            let r = map.reduced_element(&fd.dofs, &kg);
-            let size = r.eqs.len();
-            for (a, &ea) in r.eqs.iter().enumerate() {
-                for (b, &eb) in r.eqs.iter().enumerate() {
-                    if let Err(e) = tb.add(ea, eb, r.k[a * size + b]) {
-                        manifest.messages.push(e.to_string());
-                        return RunResult { manifest, cases: vec![] };
-                    }
-                }
-            }
-            continue;
-        }
-        for (row, &da) in kg.iter().zip(&fd.dofs) {
-            for &(ea, ca) in map.terms(da) {
-                for (&kab, &db) in row.iter().zip(&fd.dofs) {
-                    for &(eb, cb) in map.terms(db) {
-                        if let Err(e) = tb.add(ea, eb, ca * cb * kab) {
-                            manifest.messages.push(e.to_string());
-                            return RunResult { manifest, cases: vec![] };
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let area_data = areas::build(s);
-    for a in &area_data {
-        // Through the same elimination as frames, including the noise filter
-        // when the element's corners are tied.
-        if map.has_tied_dof(&a.dofs) {
-            let r = map.reduced_element(&a.dofs, &a.k_global);
-            let size = r.eqs.len();
-            for (i, &ea) in r.eqs.iter().enumerate() {
-                for (q, &eb) in r.eqs.iter().enumerate() {
-                    if let Err(e) = tb.add(ea, eb, r.k[i * size + q]) {
-                        manifest.messages.push(e.to_string());
-                        return RunResult { manifest, cases: vec![] };
-                    }
-                }
-            }
-            continue;
-        }
-        for (row, &da) in a.k_global.iter().zip(&a.dofs) {
-            for &(ea, ca) in map.terms(da) {
-                for (&kab, &db) in row.iter().zip(&a.dofs) {
-                    for &(eb, cb) in map.terms(db) {
-                        if let Err(e) = tb.add(ea, eb, ca * cb * kab) {
-                            manifest.messages.push(e.to_string());
-                            return RunResult { manifest, cases: vec![] };
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (j, joint) in m.joints.iter().enumerate() {
-        for (d, &kd) in joint.springs.iter().enumerate() {
-            if kd == 0.0 {
-                continue;
-            }
-            for &(ea, ca) in map.terms(6 * j + d) {
-                for &(eb, cb) in map.terms(6 * j + d) {
-                    if let Err(e) = tb.add(ea, eb, ca * cb * kd) {
-                        manifest.messages.push(e.to_string());
-                        return RunResult { manifest, cases: vec![] };
-                    }
-                }
-            }
-        }
-    }
-    let k = tb.to_csc();
     manifest.timings.assembly_s = t_asm.elapsed().as_secs_f64();
 
     let bare = rounding_only(s, &map, &frames, &area_data, &k);
@@ -896,25 +1042,26 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
 
     // What a displacement field gives: joint results with reactions, frame and
     // area results. Used by static cases and, mode by mode, by spectra.
-    let respond = |cl: &CaseLoads, u: &[f64]| -> Response {
+    let respond = |fst: &[FrameStiffness], cl: &CaseLoads, u: &[f64]| -> Response {
         // Internal nodal forces from element end forces.
         let mut internal = vec![0.0; 6 * nj];
         let mut piece_ends = Vec::with_capacity(frames.len());
         for (f, fd) in frames.iter().enumerate() {
+            let fs = &fst[f];
             let ue: [f64; 12] = fd.dofs.map(|d| u[d]);
             let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl.span[f]);
             let ul = frame3d::mat_vec(&fd.t, &ue);
             // Forces on joints: condensed stiffness and loads.
-            let fnode = fd.cond.as_ref().map_or(feq, |c| c.condense_loads(&feq));
-            let ku = frame3d::mat_vec(&fd.k_node, &ul);
+            let fnode = fs.cond.as_ref().map_or(feq, |c| c.condense_loads(&feq));
+            let ku = frame3d::mat_vec(&fs.k_node, &ul);
             let nodal: [f64; 12] = std::array::from_fn(|k| ku[k] - fnode[k]);
             let fg = frame3d::mat_t_vec(&fd.t, &nodal);
             // Forces on the element ends, from the element-end displacements.
-            let fl = match &fd.cond {
+            let fl = match &fs.cond {
                 None => nodal,
                 Some(c) => {
                     let w = c.end_displacements(&ul, &feq);
-                    let kw = frame3d::mat_vec(&fd.k_local, &w);
+                    let kw = frame3d::mat_vec(&fs.k_local, &w);
                     std::array::from_fn(|k| kw[k] - feq[k])
                 }
             };
@@ -1002,14 +1149,15 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work }
     };
 
-    let dynamic = m.load_cases.iter().any(|c| !matches!(c, LoadCase::LinearStatic { .. }));
+    let dynamic =
+        m.load_cases.iter().any(|c| !matches!(c, LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. }));
     let seismic = m.load_patterns.iter().any(|p| p.auto_seismic.is_some());
     let no_auto = HashMap::new();
     let lumped = (dynamic || seismic).then(|| {
         // Validation keeps automatic patterns out of the mass source.
         let forces = m.mass_source.as_ref().filter(|x| !x.patterns.is_empty()).map(|x| {
             let pats: Vec<(usize, f64)> = x.patterns.iter().map(|p| (s.pattern_index[&p.pattern], p.scale)).collect();
-            build_case_loads(s, &frames, &area_data, &pats, &no_auto).f_full
+            build_case_loads(s, &frames, &linear_fst, &area_data, &pats, &no_auto).f_full
         });
         dynamics::lumped_mass(s, &frames, &area_data, forces.as_deref())
     });
@@ -1026,12 +1174,15 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         .collect();
     let auto_forces: HashMap<usize, Vec<f64>> =
         auto.iter().filter_map(|(&p, r)| r.as_ref().ok().map(|(f, _)| (p, f.clone()))).collect();
-    let no_loads = build_case_loads(s, &frames, &area_data, &[], &no_auto);
+    let no_loads = build_case_loads(s, &frames, &linear_fst, &area_data, &[], &no_auto);
     let mut modal_cache: HashMap<&str, dynamics::Solved> = HashMap::new();
 
     for case in &m.load_cases {
-        let (name, loads) = match case {
-            LoadCase::LinearStatic { name, loads } => (name, loads),
+        let (name, loads, nonlinear_opts) = match case {
+            LoadCase::LinearStatic { name, loads } => (name, loads, None),
+            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance } => {
+                (name, loads, Some((*geometric, *max_iterations, *tolerance)))
+            }
             LoadCase::Modal { name, modes } => {
                 let cr = dynamics::modal_case(name, *modes as usize, s, &map, &k, factor.as_ref(), mass.as_ref());
                 if let Ok(solved) = &cr.1 {
@@ -1059,7 +1210,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                             damping: *damping,
                         };
                         let (per_mode, used, cover) =
-                            dynamics::modal_responses(solved, &set, &map, |u| respond(&no_loads, u));
+                            dynamics::modal_responses(solved, &set, &map, |u| respond(&linear_fst, &no_loads, u));
                         dynamics::combine_response(name, &per_mode, &used, cover, &set)
                     }
                 };
@@ -1067,6 +1218,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 continue;
             }
         };
+        let kind = if nonlinear_opts.is_some() { "nonlinear_static" } else { "linear_static" };
         let pats: Vec<(usize, f64)> = loads.iter().map(|sp| (s.pattern_index[&sp.pattern], sp.scale)).collect();
         let mut messages = Vec::new();
         let mut refused = Vec::new();
@@ -1078,15 +1230,194 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             }
         }
         if !refused.is_empty() {
-            out.push(failed_case(name, "linear_static", Completion::Error, PhysicalStatus::Indeterminate, refused));
+            out.push(failed_case(name, kind, Completion::Error, PhysicalStatus::Indeterminate, refused));
             continue;
         }
-        let cl = build_case_loads(s, &frames, &area_data, &pats, &auto_forces);
-        let rhs = map.reduce(&effective_loads(s, &frames, &area_data, &cl));
+        let mut cl = build_case_loads(s, &frames, &linear_fst, &area_data, &pats, &auto_forces);
+        let rhs0 = map.reduce(&effective_loads(s, &frames, &linear_fst, &area_data, &cl));
         let t_solve = Instant::now();
-        let x = factor.as_ref().map(|f| f.solve(&rhs)).unwrap_or_default();
+        let x0 = factor.as_ref().map(|f| f.solve(&rhs0)).unwrap_or_default();
         manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
-        let residual = if n == 0 { 0.0 } else { relative_residual(&k, &x, &rhs) };
+        let mut fst_case = linear_fst.clone();
+        let mut k_case = k.clone();
+        let mut rhs = rhs0;
+        let mut x = x0;
+        let mut nonlinear_result: Option<NonlinearResult> = None;
+
+        if let Some((geometric, max_iterations, tolerance)) = nonlinear_opts {
+            match geometric {
+                GeometricNonlinearity::None => {
+                    nonlinear_result = Some(NonlinearResult {
+                        geometric: "none".into(),
+                        iterations: 1,
+                        relative_change: 0.0,
+                        converged: true,
+                    });
+                }
+                GeometricNonlinearity::PDelta => {
+                    if !m.areas.is_empty() {
+                        out.push(failed_case(
+                            name,
+                            "nonlinear_static",
+                            Completion::Error,
+                            PhysicalStatus::Indeterminate,
+                            vec![
+                                "P-Delta with area elements is not supported yet: geometric stiffness is implemented for frames only"
+                                    .into(),
+                            ],
+                        ));
+                        continue;
+                    }
+                    let mut u = map.expand(&x);
+                    for (j, joint) in m.joints.iter().enumerate() {
+                        for d in (0..6).filter(|&d| joint.restraint[d]) {
+                            u[6 * j + d] = cl.imposed[6 * j + d];
+                        }
+                    }
+                    let mut iters = 0u32;
+                    let mut last_change = f64::INFINITY;
+                    let mut ok = false;
+                    let mut failure: Option<CaseResult> = None;
+                    let mut case_fst = linear_fst.clone();
+                    let mut case_k = k.clone();
+                    let mut case_rhs = rhs.clone();
+                    let mut case_x = x;
+                    for it in 1..=max_iterations {
+                        iters = it;
+                        let axial = axial_forces(&frames, &case_fst, &cl, &u);
+                        let new_fst: Result<Vec<FrameStiffness>, String> = frames
+                            .iter()
+                            .zip(&axial)
+                            .map(|(fd, &n)| FrameStiffness::with_geometric(fd, n, &fd.name))
+                            .collect();
+                        let new_fst = match new_fst {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                failure = Some(failed_case(
+                                    name,
+                                    "nonlinear_static",
+                                    Completion::Partial,
+                                    PhysicalStatus::PhysicalLimit,
+                                    vec![format!(
+                                        "P-Delta: stiffness lost positive definiteness at iteration {it}: {msg}; \
+                                         the load reaches the buckling limit or the structure becomes unstable"
+                                    )],
+                                ));
+                                break;
+                            }
+                        };
+                        cl.f_full = case_nodal_loads(&frames, &new_fst, &area_data, &cl);
+                        let new_rhs = map.reduce(&effective_loads(s, &frames, &new_fst, &area_data, &cl));
+                        let t_asm = Instant::now();
+                        let new_k = match assemble_stiffness(s, &map, &frames, &new_fst, &area_data) {
+                            Ok(k) => k,
+                            Err(msg) => {
+                                failure = Some(failed_case(
+                                    name,
+                                    "nonlinear_static",
+                                    Completion::Error,
+                                    PhysicalStatus::Indeterminate,
+                                    vec![msg],
+                                ));
+                                break;
+                            }
+                        };
+                        manifest.timings.assembly_s += t_asm.elapsed().as_secs_f64();
+                        if n == 0 {
+                            case_fst = new_fst;
+                            case_k = new_k;
+                            case_rhs = new_rhs;
+                            last_change = 0.0;
+                            ok = true;
+                            break;
+                        }
+                        let t_fact = Instant::now();
+                        let fres = struktal_math::factorize(opts.backend, &new_k, MatrixClass::Spd, opts.memory_budget);
+                        manifest.timings.factorization_s += t_fact.elapsed().as_secs_f64();
+                        let new_factor = match fres {
+                            Ok(f) => f,
+                            Err(err) => {
+                                let (c, p, msg) = match &err {
+                                    SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. } => (
+                                        Completion::Partial,
+                                        PhysicalStatus::PhysicalLimit,
+                                        format!(
+                                            "P-Delta: stiffness is no longer positive definite at iteration {it} \
+                                             ({err}); the load reaches the buckling limit or the structure becomes unstable"
+                                        ),
+                                    ),
+                                    other => (
+                                        Completion::Error,
+                                        PhysicalStatus::Indeterminate,
+                                        format!("P-Delta: factorization failed at iteration {it}: {other}"),
+                                    ),
+                                };
+                                failure = Some(failed_case(name, "nonlinear_static", c, p, vec![msg]));
+                                break;
+                            }
+                        };
+                        let t_solve = Instant::now();
+                        let new_x = new_factor.solve(&new_rhs);
+                        manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
+                        if new_x.iter().any(|v| !v.is_finite()) {
+                            failure = Some(failed_case(
+                                name,
+                                "nonlinear_static",
+                                Completion::Error,
+                                PhysicalStatus::NumericalNonConvergence,
+                                vec![format!("P-Delta: non-finite displacements at iteration {it}")],
+                            ));
+                            break;
+                        }
+                        let change = relative_change_norm(&case_x, &new_x);
+                        case_x = new_x;
+                        case_fst = new_fst;
+                        case_k = new_k;
+                        case_rhs = new_rhs;
+                        u = map.expand(&case_x);
+                        for (j, joint) in m.joints.iter().enumerate() {
+                            for d in (0..6).filter(|&d| joint.restraint[d]) {
+                                u[6 * j + d] = cl.imposed[6 * j + d];
+                            }
+                        }
+                        last_change = change;
+                        if change <= tolerance {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if let Some(cr) = failure {
+                        out.push(cr);
+                        continue;
+                    }
+                    if !ok {
+                        out.push(failed_case(
+                            name,
+                            "nonlinear_static",
+                            Completion::Error,
+                            PhysicalStatus::NumericalNonConvergence,
+                            vec![format!(
+                                "P-Delta did not converge in {iters} iteration(s): last relative displacement change \
+                                 {last_change:e}, tolerance {tolerance:e}"
+                            )],
+                        ));
+                        continue;
+                    }
+                    fst_case = case_fst;
+                    k_case = case_k;
+                    rhs = case_rhs;
+                    x = case_x;
+                    nonlinear_result = Some(NonlinearResult {
+                        geometric: "p_delta".into(),
+                        iterations: iters,
+                        relative_change: last_change,
+                        converged: true,
+                    });
+                }
+            }
+        }
+
+        let residual = if n == 0 { 0.0 } else { relative_residual(&k_case, &x, &rhs) };
         let mut u = map.expand(&x);
         for (j, joint) in m.joints.iter().enumerate() {
             for d in (0..6).filter(|&d| joint.restraint[d]) {
@@ -1094,18 +1425,30 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             }
         }
         let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work } =
-            respond(&cl, &u);
+            respond(&fst_case, &cl, &u);
 
-        let fmag = cl.resultant[..3].iter().chain(&reaction_res[..3]).fold(gross[0], |a, v| a.max(v.abs()));
-        let mmag = cl.resultant[3..].iter().chain(&reaction_res[3..]).fold(gross[1], |a, v| a.max(v.abs()));
+        let applied_resultant = if nonlinear_opts.is_some_and(|(g, _, _)| g == GeometricNonlinearity::PDelta) {
+            let geom = geometric_resultant(s, &frames, &linear_fst, &fst_case, &cl, &u);
+            std::array::from_fn(|k| cl.resultant[k] - geom[k])
+        } else {
+            cl.resultant
+        };
+        if let Some(nr) = &nonlinear_result {
+            messages.push(format!(
+                "nonlinear static ({}): {} iteration(s), last relative displacement change {:e}",
+                nr.geometric, nr.iterations, nr.relative_change
+            ));
+        }
+        let fmag = applied_resultant[..3].iter().chain(&reaction_res[..3]).fold(gross[0], |a, v| a.max(v.abs()));
+        let mmag = applied_resultant[3..].iter().chain(&reaction_res[3..]).fold(gross[1], |a, v| a.max(v.abs()));
         // Forces and moments set each other's scale through the model size: under
         // moments alone, every force is rounding noise and must not be its own scale.
         let (fmag, mmag) = (fmag.max(mmag / model_size), mmag.max(fmag * model_size));
-        let ferr = (0..3).map(|k| (cl.resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
-        let merr = (3..6).map(|k| (cl.resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
+        let ferr = (0..3).map(|k| (applied_resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
+        let merr = (3..6).map(|k| (applied_resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
         let checks = Checks {
             residual_relative: residual,
-            applied_resultant: cl.resultant,
+            applied_resultant,
             reaction_resultant: reaction_res,
             equilibrium_force_error: if fmag > 0.0 { ferr / fmag } else { ferr },
             equilibrium_moment_error: if mmag > 0.0 { merr / mmag } else { merr },
@@ -1117,7 +1460,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         }
         let cr = CaseResult {
             name: name.clone(),
-            kind: "linear_static".into(),
+            kind: kind.into(),
             status: CaseStatus::engine(Completion::Complete, PhysicalStatus::ResponseComputed),
             messages,
             joints,
@@ -1126,6 +1469,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             areas: area_results,
             modal: None,
             envelope: None,
+            nonlinear: nonlinear_result,
         };
         by_name.insert(name.clone(), cr.clone());
         out.push(cr);
@@ -1244,6 +1588,7 @@ fn combine(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         areas,
         modal: None,
         envelope: None,
+        nonlinear: None,
     }
 }
 
@@ -1334,5 +1679,105 @@ fn envelope(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         areas: vec![],
         modal: None,
         envelope: Some(Envelope { joints, frames }),
+        nonlinear: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use struktal_core::validate;
+
+    fn snapshot(model: serde_json::Value) -> Snapshot {
+        validate(&struktal_core::model_from_json(&model.to_string()).expect("parse")).expect("valid")
+    }
+
+    fn column_model(cases: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 9,
+            "materials": [{"name": "S", "e": 2e11, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 2e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "T", "x": 0.0, "y": 0.0, "z": 5.0}
+            ],
+            "frames": [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 16}}],
+            "load_patterns": [{"name": "L"}],
+            "joint_loads": [{"pattern": "L", "joint": "T", "values": [1000.0, 0.0, -5e5, 0.0, 0.0, 0.0]}],
+            "load_cases": cases
+        })
+    }
+
+    fn run_model(model: serde_json::Value) -> RunResult {
+        let s = snapshot(model);
+        run(&s, &Options { stations: 3, ..Default::default() })
+    }
+
+    #[test]
+    fn nonlinear_without_geometric_equals_linear() {
+        let lin = run_model(column_model(serde_json::json!([
+            {"type": "LinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}]}
+        ])));
+        let nonlin = run_model(column_model(serde_json::json!([
+            {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "None"}
+        ])));
+        let (a, b) = (&lin.cases[0], &nonlin.cases[0]);
+        assert_eq!(a.status.completion(), Completion::Complete);
+        assert_eq!(b.status.completion(), Completion::Complete);
+        assert_eq!(b.kind, "nonlinear_static");
+        assert_eq!(a.joints[1].displacement, b.joints[1].displacement);
+        assert_eq!(a.joints[0].reaction, b.joints[0].reaction);
+        assert_eq!(b.nonlinear.as_ref().expect("nonlinear info").iterations, 1);
+    }
+
+    #[test]
+    fn pdelta_nonconvergence_is_reported() {
+        let r = run_model(column_model(serde_json::json!([
+            {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}],
+             "geometric": "PDelta", "max_iterations": 1, "tolerance": 1e-12}
+        ])));
+        let c = &r.cases[0];
+        assert_eq!(c.status.completion(), Completion::Error);
+        assert_eq!(c.status.physical_status(), PhysicalStatus::NumericalNonConvergence);
+        assert!(c.messages.iter().any(|m| m.contains("did not converge")), "{:?}", c.messages);
+    }
+
+    #[test]
+    fn pdelta_with_areas_is_refused() {
+        let mut model = column_model(serde_json::json!([
+            {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"}
+        ]));
+        let m = model.as_object_mut().expect("object");
+        m.insert(
+            "materials".into(),
+            serde_json::json!([
+                {"name": "S", "e": 2e11, "nu": 0.3},
+                {"name": "C", "e": 2e10, "nu": 0.2}
+            ]),
+        );
+        m.insert(
+            "joints".into(),
+            serde_json::json!([
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "T", "x": 0.0, "y": 0.0, "z": 5.0},
+                {"name": "P", "x": 1.0, "y": 0.0, "z": 5.0, "restraint": [true, true, true, true, true, true]}
+            ]),
+        );
+        m.insert(
+            "area_sections".into(),
+            serde_json::json!([
+                {"name": "SH", "material": "C", "thickness": 0.1}
+            ]),
+        );
+        m.insert(
+            "areas".into(),
+            serde_json::json!([
+                {"name": "W", "joints": ["A", "P", "T"], "section": "SH"}
+            ]),
+        );
+        let r = run_model(model);
+        let c = &r.cases[0];
+        assert_eq!(c.status.completion(), Completion::Error);
+        assert!(c.messages.iter().any(|m| m.contains("area elements")), "{:?}", c.messages);
     }
 }

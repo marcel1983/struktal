@@ -105,6 +105,13 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
     if ver < 8 && has_auto_seismic {
         return Err(LoadError::UnsupportedSchema { found: ver });
     }
+    let has_nonlinear = raw
+        .get("load_cases")
+        .and_then(|v| v.as_array())
+        .is_some_and(|cases| cases.iter().any(|c| c.get("type").and_then(|t| t.as_str()) == Some("NonlinearStatic")));
+    if ver < 9 && has_nonlinear {
+        return Err(LoadError::UnsupportedSchema { found: ver });
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -307,7 +314,7 @@ fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
     }
     for c in &m.load_cases {
         match c {
-            LoadCase::LinearStatic { .. } => {}
+            LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. } => {}
             LoadCase::Modal { name, modes } => {
                 if *modes == 0 {
                     issues.push(issue(format!("load case {name}"), "modes", "must be at least 1"));
@@ -329,14 +336,22 @@ fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
         }
     }
     // Neither modes nor a spectrum, which has no sign, can enter a combination.
+    // Nonlinear static cases are not combined yet (decision 0028).
     for combo in &m.combinations {
         for t in combo.terms() {
-            if m.load_cases.iter().any(|c| c.name() == t.case && !matches!(c, LoadCase::LinearStatic { .. })) {
-                issues.push(issue(
+            let Some(c) = m.load_cases.iter().find(|c| c.name() == t.case) else { continue };
+            match c {
+                LoadCase::LinearStatic { .. } => {}
+                LoadCase::NonlinearStatic { .. } => issues.push(issue(
+                    format!("combination {}", combo.name()),
+                    "cases",
+                    format!("'{}' is a nonlinear static case: combining it is not supported yet", t.case),
+                )),
+                _ => issues.push(issue(
                     format!("combination {}", combo.name()),
                     "cases",
                     format!("'{}' is not a static case: combining it is not supported yet", t.case),
-                ));
+                )),
             }
         }
     }
@@ -726,7 +741,20 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
     }
     check_mass_and_spectra(&m, &mut issues);
     for c in &m.load_cases {
-        let LoadCase::LinearStatic { name, loads } = c else { continue };
+        let (name, loads) = match c {
+            LoadCase::LinearStatic { name, loads } => (name, loads),
+            LoadCase::NonlinearStatic { name, loads, max_iterations, tolerance, .. } => {
+                let e = format!("load case {name}");
+                if *max_iterations == 0 {
+                    issues.push(issue(&e, "max_iterations", "must be at least 1"));
+                }
+                if !tolerance.is_finite() || *tolerance <= 0.0 {
+                    issues.push(issue(&e, "tolerance", format!("must be finite and > 0, got {tolerance}")));
+                }
+                (name, loads)
+            }
+            _ => continue,
+        };
         for sp in loads {
             if !pattern_index.contains_key(&sp.pattern) {
                 issues.push(issue(
@@ -1594,6 +1622,61 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
         v["schema_version"] = 4.into();
         assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 4 })));
+    }
+
+    #[test]
+    fn nonlinear_static_validation_and_schema() {
+        let with_case = |geometric, max_iterations, tolerance, pattern: &str| {
+            let mut m = cantilever();
+            m.load_cases.push(LoadCase::NonlinearStatic {
+                name: "PD".into(),
+                loads: vec![ScaledPattern { pattern: pattern.into(), scale: 1.0 }],
+                geometric,
+                max_iterations,
+                tolerance,
+            });
+            m
+        };
+        let m = with_case(GeometricNonlinearity::PDelta, 20, 1e-9, "P");
+        let s = validate(&m).expect("ok");
+        assert!(matches!(s.model.load_cases[1], LoadCase::NonlinearStatic { .. }));
+
+        // Fields that are omitted take their defaults; geometric defaults to None.
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        let case = v["load_cases"][1].as_object_mut().expect("case");
+        case.remove("geometric");
+        case.remove("max_iterations");
+        case.remove("tolerance");
+        let back = model_from_json(&v.to_string()).expect("parse defaults");
+        let LoadCase::NonlinearStatic { geometric, max_iterations, tolerance, .. } = &back.load_cases[1] else {
+            panic!("nonlinear case")
+        };
+        assert_eq!(*geometric, GeometricNonlinearity::None);
+        assert_eq!(*max_iterations, 50);
+        assert_eq!(*tolerance, 1e-10);
+
+        let zero_iters = with_case(GeometricNonlinearity::PDelta, 0, 1e-9, "P");
+        assert!(validate(&zero_iters).expect_err("fail").iter().any(|i| i.field == "max_iterations"));
+        for bad in [0.0, -1.0, f64::NAN] {
+            let bad_tol = with_case(GeometricNonlinearity::PDelta, 20, bad, "P");
+            assert!(validate(&bad_tol).expect_err("fail").iter().any(|i| i.field == "tolerance"), "{bad}");
+        }
+        let unknown = with_case(GeometricNonlinearity::PDelta, 20, 1e-9, "nope");
+        assert!(validate(&unknown).expect_err("fail").iter().any(|i| i.field == "loads"));
+
+        // A nonlinear static case cannot enter a combination yet.
+        let mut combo = m.clone();
+        combo.combinations = vec![Combination::LinearAdd {
+            name: "C".into(),
+            cases: vec![ScaledCase { case: "PD".into(), scale: 1.0 }],
+        }];
+        let errs = validate(&combo).expect_err("fail");
+        assert!(errs.iter().any(|i| i.cause.contains("nonlinear static case")), "{errs:?}");
+
+        // Files before schema v9 did not have this case type.
+        let mut old: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        old["schema_version"] = 8.into();
+        assert!(matches!(model_from_json(&old.to_string()), Err(LoadError::UnsupportedSchema { found: 8 })));
     }
 
     #[test]

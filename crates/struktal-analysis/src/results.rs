@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 1;
+pub const RESULTS_SCHEMA_VERSION: u32 = 2;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
@@ -133,6 +133,22 @@ pub struct CaseResult {
     /// Present in envelopes, which have no `joints` or `frames` of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<Envelope>,
+    /// Present in nonlinear static cases (decision 0028).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<NonlinearResult>,
+}
+
+/// Convergence record of a nonlinear static case (decision 0028).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NonlinearResult {
+    /// "none" or "p_delta".
+    pub geometric: String,
+    /// Iterations performed, including the initial elastic solve (1 when
+    /// there is no geometric nonlinearity).
+    pub iterations: u32,
+    /// Relative L2 change of the free displacements in the last iteration.
+    pub relative_change: f64,
+    pub converged: bool,
 }
 
 /// Natural modes (decision 0020). Components [X, Y, Z] are the global directions.

@@ -154,10 +154,11 @@ def solve_case(m, loads):
         next_ele += 1
 
     ele_of = {}
+    transform = "PDelta" if m.get("_pdelta") else "Linear"
     for k, fr in enumerate(m["frames"]):
         s, mat = fr["sec"], fr["mat"]
         # OpenSees local z is the vecxz direction, so its y and z are Struktal's 2 and 3.
-        ops.geomTransf("Linear", k + 1, *fr["axes"][2], "-jntOffset", *fr["off_i"], *fr["off_j"])
+        ops.geomTransf(transform, k + 1, *fr["axes"][2], "-jntOffset", *fr["off_i"], *fr["off_j"])
         i, j = tags[fr["i"]], tags[fr["j"]]
         if is_link(fr):
             ops.uniaxialMaterial("Elastic", next_mat, mat["e"])
@@ -228,10 +229,14 @@ def solve_case(m, loads):
     ops.numberer("RCM")
     ops.constraints("Transformation")
     ops.integrator("LoadControl", 1.0)
-    ops.algorithm("Linear")
+    if m.get("_pdelta"):
+        ops.algorithm("Newton")
+        ops.test("NormDispIncr", 1e-10, 100)
+    else:
+        ops.algorithm("Linear")
     ops.analysis("Static")
     if ops.analyze(1) != 0:
-        raise RuntimeError("analysis failed: singular system")
+        raise RuntimeError("analysis failed: singular system or no convergence")
     ops.reactions()
 
     out = {}

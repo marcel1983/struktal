@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v1.
+//! Canonical physical model, schema v9.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -20,7 +20,9 @@ use crate::units::{Dim, UnitSystem};
 /// v7 (2026-11-06): mass_source. Older files have none (decision 0022).
 /// v8 (2026-11-09): auto_seismic on load patterns. Older files have none
 /// (decision 0024).
-pub const SCHEMA_VERSION: u32 = 8;
+/// v9 (2026-12-17): nonlinear static load cases with P-Delta. Older files
+/// have none and migrate unchanged (decision 0028).
+pub const SCHEMA_VERSION: u32 = 9;
 
 pub type Name = String;
 
@@ -534,12 +536,37 @@ pub enum ModalCombination {
     Srss,
 }
 
+/// Geometric nonlinearity of a nonlinear static case (decision 0028).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeometricNonlinearity {
+    /// No geometric nonlinearity: the case solves as linear static. Reserved
+    /// for material nonlinearity, which is not implemented yet.
+    #[default]
+    None,
+    /// Iterative P-Delta on frames: geometric stiffness from each frame's
+    /// axial force, updated until displacements converge.
+    PDelta,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum LoadCase {
     LinearStatic {
         name: Name,
         loads: Vec<ScaledPattern>,
+    },
+    /// Nonlinear static case (decision 0028). With `geometric: PDelta` the
+    /// frames get geometric stiffness from their axial force, iterated until
+    /// the displacements converge.
+    NonlinearStatic {
+        name: Name,
+        loads: Vec<ScaledPattern>,
+        #[serde(default)]
+        geometric: GeometricNonlinearity,
+        #[serde(default = "LoadCase::default_max_iterations")]
+        max_iterations: u32,
+        #[serde(default = "LoadCase::default_tolerance")]
+        tolerance: f64,
     },
     /// Natural modes (decision 0020).
     Modal {
@@ -567,9 +594,18 @@ impl LoadCase {
         0.05
     }
 
+    fn default_max_iterations() -> u32 {
+        50
+    }
+
+    fn default_tolerance() -> f64 {
+        1e-10
+    }
+
     pub fn name(&self) -> &str {
         match self {
             LoadCase::LinearStatic { name, .. }
+            | LoadCase::NonlinearStatic { name, .. }
             | LoadCase::Modal { name, .. }
             | LoadCase::ResponseSpectrum { name, .. } => name,
         }
