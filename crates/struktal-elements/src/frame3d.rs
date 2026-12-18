@@ -328,6 +328,13 @@ struct PlaneLoads<'a> {
 /// Euler–Bernoulli members).
 fn fixed_end_plane(l: f64, pl: Plane, loads: &PlaneLoads) -> [f64; 4] {
     let (ei, cs) = (pl.ei, pl.shear_flex());
+    if ei == 0.0 {
+        // No bending stiffness in this plane (e.g. I22 = 0 in a 2D frame):
+        // fixed-end reactions are undefined and the transverse DOFs are
+        // restrained or reported as a mechanism elsewhere. Return zero instead
+        // of dividing by zero when there are no loads in the plane.
+        return [0.0; 4];
+    }
     // Tip deflection and rotation of the cantilever under the span loads.
     let q = loads.q;
     let mut v = q * l.powi(4) / (8.0 * ei) + q * l * l / 2.0 * cs;
@@ -866,6 +873,15 @@ mod tests {
         let ei = P.e * P.i33;
         assert!(flex(0.1 * ei / (l * l)) < zero);
         assert!(flex(-0.1 * ei / (l * l)) > zero);
+    }
+
+    #[test]
+    fn zero_bending_stiffness_has_finite_zero_fixed_end_loads() {
+        // A 2D-frame section with I22 = 0 and no shear area: the out-of-plane
+        // plane has no stiffness and no loads, and must not divide by zero.
+        let p = SectionProps { i22: 0.0, as3: 0.0, ..P };
+        let f = equivalent_nodal_loads(4.0, &p, &LocalSpanLoads::default());
+        assert!(f.iter().all(|v| v.is_finite() && *v == 0.0), "{f:?}");
     }
 
     #[test]

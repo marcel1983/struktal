@@ -33,7 +33,8 @@ Cobertura verificada independientemente: 37/125 (30 %). Cobertura contrastada co
 - Materiales uniaxiales no lineales (bilineal con endurecimiento cinemático y elastoplástico perfecto) en secciones de fibra homogéneas, con elemento de barra Euler–Bernoulli en desplazamientos, Newton con pasos de carga y estado confirmado por fibra (decisión 0029, fase 2 parcial del plan no lineal). Faltan hormigón, leyes histéricas, control por desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales, secciones mixtas, grandes desplazamientos, historia temporal, enlaces no lineales y láminas/sólidos no lineales.
 - Barras solo tracción / solo compresión (F04-009, decisión 0031, portado de PyNiteFEA MIT): conjunto activo iterativo en estática no lineal y P-Delta, con V-TC-001 y coincidencia exacta con PyNiteFEA 3.3.0.
 - Ley uniaxial asimétrica elástica portada de OOFEM `isoasymm1d` (F12-001 parcial, decisión 0032): V-MAT-001 con fórmula cerrada y bisección independiente.
-- Banco de 72 casos, 71 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
+- Secciones generales con `i33`, `i22` o `j` nulos (decisión 0033): V-ZERO-001 con un pórtico 2D de I22 = J = 0 y grados fuera del plano restringidos; cargas de vano en un plano sin rigidez devuelven reacciones nulas sin NaN.
+- Banco de 73 casos, 72 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
 
 ## Discrepancias y riesgos conocidos frente a SAP2000
 

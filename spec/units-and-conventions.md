@@ -60,7 +60,8 @@ Estado: convenciones de struktal definidas y verificadas analíticamente. La cor
 - Trapezoidal y momento repartido: por unidad de longitud real, lineales entre `rel_start` y `rel_end` de la longitud flexible (decisión 0014). Unidades: fuerza/longitud y fuerza·longitud/longitud.
 - Momento concentrado: alrededor de `direction`, regla de la mano derecha. Como las cargas puntuales, uno situado exactamente en una estación no cuenta en ella.
 - Las cargas en ejes globales se proyectan a ejes locales con la matriz de ejes de la barra.
-- Cargas nodales equivalentes = −(reacciones de empotramiento exactas), con o sin deformación por cortante; los desplazamientos nodales son exactos para cargas uniformes y puntuales.
+- Cargas nodales equivalentes = −(reacciones de empotramiento exactas), con o sin deformación por cortante; los desplazamientos nodales son exactos para cargas uniformes y puntuales. En un plano con rigidez a flexión nula (`i22` o `i33` = 0) las reacciones de empotramiento de ese plano son nulas.
+- Una sección general admite `i33`, `i22` o `j` nulos (p. ej. pórtico 2D con `i22 = j = 0`); si los grados correspondientes no están restringidos o ligados, el diagnóstico de mecanismos lo informa.
 
 ## Análisis no lineal: P-Delta (decisión 0028)
 

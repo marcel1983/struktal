@@ -1,0 +1,58 @@
+{
+  "case_id": "V-ZERO-001",
+  "title": "Section with zero I22 and J in a 2D frame: out-of-plane DOFs restrained, in-plane cantilever response",
+  "feature_ids": [
+    "F02-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "ac0c65b466e146aa0eb7a751f86142ffe62c0d9c0af39748df735c1d1c6f60f2",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Euler-Bernoulli cantilever in the 1-2 plane with I22 = J = 0 and out-of-plane DOFs restrained",
+    "derivation": [
+      "I22 and J only affect out-of-plane bending and torsion, both restrained",
+      "UZ = -P L^3/(3 E I33), RY = P L^2/(2 E I33), base FZ = P, MY = -P L"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "LC1",
+      "entity": "B",
+      "component": "UZ",
+      "value": -0.010666666666666666,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "LC1",
+      "entity": "B",
+      "component": "RY",
+      "value": 0.004,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LC1",
+      "entity": "A",
+      "component": "FZ",
+      "value": 10000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LC1",
+      "entity": "A",
+      "component": "MY",
+      "value": -40000.0,
+      "unit": "N*m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

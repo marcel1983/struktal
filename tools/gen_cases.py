@@ -2480,4 +2480,23 @@ write("V-MAT-001", "OOFEM isoasymm1d asymmetric elastic material in a fiber bar:
     exp("joint_reaction", "C", "1", "FX", Pmat, "N"),
 ])
 
+# ---------------------------------------------------------------- zero I22 and J section (2D frame)
+Lz0, Pz0 = 4.0, 10_000.0
+Z2D = {"name": "B", "material": "STEEL", "area": 0.01, "i33": 1e-4, "i22": 0.0, "j": 0.0}
+write("V-ZERO-001", "Section with zero I22 and J in a 2D frame: out-of-plane DOFs restrained, in-plane cantilever response", ["F02-001"], model(
+    "V-ZERO-001 zero I22 and J",
+    [J("A", 0, 0, 0, FIX), J("B", Lz0, 0, 0, [False, True, False, True, False, True])],
+    [{"name": "BEAM", "i": "A", "j": "B", "section": "B"}],
+    [Z2D], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "B", "values": [0.0, 0.0, -Pz0, 0.0, 0.0, 0.0]}],
+    schema=11,
+), {"kind": "analytical", "source": "Euler-Bernoulli cantilever in the 1-2 plane with I22 = J = 0 and out-of-plane DOFs restrained",
+    "derivation": ["I22 and J only affect out-of-plane bending and torsion, both restrained",
+                   "UZ = -P L^3/(3 E I33), RY = P L^2/(2 E I33), base FZ = P, MY = -P L"]}, [
+    exp("joint_displacement", "LC1", "B", "UZ", -Pz0 * Lz0**3 / (3 * E * Z2D["i33"]), "m"),
+    exp("joint_displacement", "LC1", "B", "RY", Pz0 * Lz0**2 / (2 * E * Z2D["i33"]), "rad"),
+    exp("joint_reaction", "LC1", "A", "FZ", Pz0, "N"),
+    exp("joint_reaction", "LC1", "A", "MY", -Pz0 * Lz0, "N*m"),
+])
+
 print("cases written to", ROOT)

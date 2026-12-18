@@ -8,6 +8,7 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 2 | Materiales bilineal / elastoplástico perfecto y secciones de fibra (F12-001, F12-002 parcial) | F2 | Propia, decisión 0029 | Hecho |
 | 3 | Barras solo tracción / solo compresión (F04-009) | F3 | PyNiteFEA 3.3.0 MIT, decisión 0031 | Hecho |
 | 4 | Ley uniaxial asimétrica elástica (F12-001 parcial) | F2 | OOFEM `isoasymm1d.C` LGPL-2.1-or-later, decisión 0032 | Hecho |
+| 4b | Secciones con I33/I22/J nulos (pórticos 2D) y guarda de cargas de vano sin rigidez | F0/F2 | Propia, decisión 0033 | Hecho |
 | 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Pendiente (siguiente) |
 | 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Pendiente |
 | 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Pendiente |

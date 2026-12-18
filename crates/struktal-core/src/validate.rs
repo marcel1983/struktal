@@ -622,9 +622,11 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
     for s in &m.sections {
         let e = format!("section {}", s.name);
         check_positive(s.area, &e, "area", &mut issues);
-        check_positive(s.i33, &e, "i33", &mut issues);
-        check_positive(s.i22, &e, "i22", &mut issues);
-        check_positive(s.j, &e, "j", &mut issues);
+        for (v, f) in [(s.i33, "i33"), (s.i22, "i22"), (s.j, "j")] {
+            if !v.is_finite() || v < 0.0 {
+                issues.push(issue(&e, f, format!("must be finite and >= 0 (0 = no stiffness in that mode), got {v}")));
+            }
+        }
         for (v, f) in [(s.as2, "as2"), (s.as3, "as3")] {
             if !v.is_finite() || v < 0.0 {
                 issues.push(issue(&e, f, format!("must be finite and >= 0 (0 = no shear deformation), got {v}")));
@@ -2100,6 +2102,20 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&tc_model())).expect("json");
         v["schema_version"] = 10.into();
         assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 10 })));
+    }
+
+    #[test]
+    fn zero_inertia_and_torsion_are_valid_sections() {
+        let mut m = cantilever();
+        m.sections[0].i22 = 0.0;
+        m.sections[0].j = 0.0;
+        assert!(validate(&m).is_ok());
+        m.sections[0].i33 = 0.0;
+        assert!(validate(&m).is_ok());
+        m.sections[0].i33 = -1.0;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "i33"));
+        m.sections[0].i33 = f64::NAN;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "i33"));
     }
 
     #[test]
