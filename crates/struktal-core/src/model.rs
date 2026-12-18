@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v1.
+//! Canonical physical model, schema v11.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -15,7 +15,20 @@ use crate::units::{Dim, UnitSystem};
 /// none of them (decisions 0010, 0011 and 0012).
 /// v4 (2026-11-05): linearly varying and partial span loads, span moments.
 /// Older files have no such loads, so they migrate unchanged (decision 0014).
-pub const SCHEMA_VERSION: u32 = 4;
+/// v5 (2026-11-05): automatic subdivision of frames. Older files have none
+/// (decision 0015).
+/// v7 (2026-11-06): mass_source. Older files have none (decision 0022).
+/// v8 (2026-11-09): auto_seismic on load patterns. Older files have none
+/// (decision 0024).
+/// v9 (2026-12-17): nonlinear static load cases with P-Delta. Older files
+/// have none and migrate unchanged (decision 0028).
+/// v10 (2026-12-17): nonlinear uniaxial material laws, fiber sections and
+/// load steps in nonlinear static cases. Older files have none and migrate
+/// unchanged; files with these fields are rejected (decision 0029).
+/// v11 (2026-12-17): tension-only and compression-only frames and the OOFEM
+/// asymmetric elastic uniaxial law (decisions 0031 and 0032). Older files
+/// have none and migrate unchanged; files with these fields are rejected.
+pub const SCHEMA_VERSION: u32 = 11;
 
 pub type Name = String;
 
@@ -32,6 +45,10 @@ pub struct Model {
     pub joints: Vec<Joint>,
     #[serde(default)]
     pub frames: Vec<Frame>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_sections: Vec<AreaSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<Area>,
     #[serde(default)]
     pub constraints: Vec<Constraint>,
     #[serde(default)]
@@ -42,6 +59,13 @@ pub struct Model {
     pub joint_displacements: Vec<JointDisplacement>,
     #[serde(default)]
     pub frame_loads: Vec<FrameLoad>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_loads: Vec<AreaLoad>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_spectra: Vec<SpectrumFunction>,
+    /// Without one, modal cases use the elements and the added masses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_source: Option<MassSource>,
     #[serde(default)]
     pub load_cases: Vec<LoadCase>,
     #[serde(default)]
@@ -62,6 +86,62 @@ pub struct Material {
     /// Weight per unit volume [force/length³], used by self-weight.
     #[serde(default)]
     pub unit_weight: f64,
+    /// Mass per unit volume [force·s²/length⁴], used by modal analysis.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mass_density: f64,
+    /// Nonlinear uniaxial stress-strain law for fiber sections (decision 0029).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<UniaxialLaw>,
+}
+
+/// Uniaxial material law for fiber sections (decision 0029). The initial
+/// modulus is the `e` of the material; stresses are in the model's stress
+/// units and the hardening ratio is dimensionless.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum UniaxialLaw {
+    /// Bilinear kinematic hardening (Steel01-like): initial modulus E, yield
+    /// stress and post-yield tangent ratio b = Et/E in [0, 1).
+    Bilinear { yield_stress: f64, hardening: f64 },
+    /// Elastic-perfectly plastic: yields at `yield_stress` and keeps the
+    /// stress there under further strain in the same direction.
+    ElasticPerfectlyPlastic { yield_stress: f64 },
+    /// OOFEM `isoasymm1d` (LGPL-2.1-or-later, decision 0032): smooth transition
+    /// between `tension_modulus` (Et) and the material `e` (Ec) with
+    /// `0.5*(Et-Ec)*ln(cosh(m eps))/m + 0.5*(Ec+Et)*eps`. Optional failure
+    /// strains set the stress and tangent to zero outside the interval.
+    AsymmetricElastic {
+        tension_modulus: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tension_failure_strain: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compression_failure_strain: Option<f64>,
+        #[serde(default = "UniaxialLaw::default_smoothing")]
+        smoothing: f64,
+    },
+}
+
+impl UniaxialLaw {
+    fn default_smoothing() -> f64 {
+        15.0
+    }
+
+    pub fn scale_stress(&mut self, factor: f64) {
+        match self {
+            UniaxialLaw::Bilinear { yield_stress, .. } | UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
+                *yield_stress *= factor
+            }
+            UniaxialLaw::AsymmetricElastic { tension_modulus, .. } => *tension_modulus *= factor,
+        }
+    }
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn all_zero(v: &[f64; 6]) -> bool {
+    v.iter().all(|c| *c == 0.0)
 }
 
 /// General frame section. Axis naming follows SAP2000: I33 is the inertia
@@ -71,10 +151,21 @@ pub struct Material {
 pub struct FrameSection {
     pub name: Name,
     pub material: Name,
+    /// Parametric shape: validation derives every property below from it, so
+    /// they must not be given as well (decision 0017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<SectionShape>,
+    /// With a shape: drop its automatic shear areas (Euler–Bernoulli).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neglect_shear: bool,
+    #[serde(default)]
     pub area: f64,
+    #[serde(default)]
     pub i33: f64,
+    #[serde(default)]
     pub i22: f64,
     /// Torsional constant, independent from the inertias.
+    #[serde(default)]
     pub j: f64,
     /// Shear area for shear force V2 (bending in the 1-2 plane, with I33).
     /// 0 neglects shear deformation in that plane (decision 0007).
@@ -83,6 +174,53 @@ pub struct FrameSection {
     /// Shear area for V3 (bending in the 1-3 plane, with I22); 0 neglects it.
     #[serde(default)]
     pub as3: f64,
+    /// Fiber layout: validation derives area, i33 and i22 from it; the
+    /// nonlinear static case integrates the fibers with the material law
+    /// (decision 0029). Not with a parametric shape; shear areas must be 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fibers: Option<Vec<Fiber>>,
+}
+
+/// One fiber of a frame section. `y` is along local axis 2 and `z` along
+/// local axis 3; the area and coordinates are in the model's length units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fiber {
+    pub area: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Parametric section. `depth` is along local axis 2 and `width` along local
+/// axis 3, so I33 is the strong-axis inertia of a section deeper than wide.
+/// Dimensions in the model's length unit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum SectionShape {
+    Rectangle {
+        depth: f64,
+        width: f64,
+    },
+    Circle {
+        diameter: f64,
+    },
+    Pipe {
+        diameter: f64,
+        wall: f64,
+    },
+    Box {
+        depth: f64,
+        width: f64,
+        flange_t: f64,
+        web_t: f64,
+    },
+    /// Doubly symmetric I section.
+    ISection {
+        depth: f64,
+        width: f64,
+        flange_t: f64,
+        web_t: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,6 +237,10 @@ pub struct Joint {
     /// Units: force/length for translations, force·length/rad for rotations.
     #[serde(default)]
     pub springs: [f64; 6],
+    /// Lumped mass [MX, MY, MZ, MMIX, MMIY, MMIZ] in global axes. Units:
+    /// force·s²/length for translations, force·length·s² for rotations.
+    #[serde(default, skip_serializing_if = "all_zero")]
+    pub added_mass: [f64; 6],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +259,79 @@ pub struct Frame {
     /// Rigid end offsets (decision 0010).
     #[serde(default)]
     pub offsets: Option<EndOffsets>,
+    /// Automatic subdivision for analysis (decision 0015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_mesh: Option<AutoMesh>,
+    /// Tension-only member: active only while its axial force is tension
+    /// (decision 0031, ported from PyNiteFEA).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tension_only: bool,
+    /// Compression-only member: active only while its axial force is
+    /// compression (decision 0031, ported from PyNiteFEA).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compression_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AreaBehavior {
+    /// Membrane and plate.
+    #[default]
+    Shell,
+    Membrane,
+    Plate,
+}
+
+/// Homogeneous isotropic area section (decision 0019).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AreaSection {
+    pub name: Name,
+    pub material: Name,
+    pub thickness: f64,
+    /// Thickness for bending and transverse shear, if different.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bending_thickness: Option<f64>,
+    #[serde(default)]
+    pub behavior: AreaBehavior,
+}
+
+/// Flat four-node area, its joints counterclockwise seen from local axis 3.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Area {
+    pub name: Name,
+    /// Three or four, in order around the area.
+    pub joints: Vec<Name>,
+    pub section: Name,
+}
+
+/// Uniform force per unit area. Local 3 is the normal; Gravity is global −Z.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AreaLoad {
+    pub pattern: Name,
+    pub area: Name,
+    pub direction: LoadDirection,
+    pub value: f64,
+}
+
+/// The frame stays one object in the model and in its results; the analysis
+/// uses its pieces.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoMesh {
+    /// Equal divisions of the flexible length.
+    #[serde(default = "AutoMesh::one")]
+    pub segments: u32,
+    /// Also split at every joint on the flexible axis, connecting the frame there.
+    #[serde(default)]
+    pub at_joints: bool,
+}
+
+impl AutoMesh {
+    fn one() -> u32 {
+        1
+    }
 }
 
 /// Vectors in global axes [length] from joints I and J to the corresponding
@@ -285,6 +500,21 @@ pub struct LoadPattern {
     /// Multiplier on material unit weight × area, acting in global −Z.
     #[serde(default)]
     pub self_weight_multiplier: f64,
+    /// Lateral load computed from the mass of the model (decision 0024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_seismic: Option<AutoSeismic>,
+}
+
+/// Base shear V = C W, with W the weight of the mass along `direction`, shared
+/// among the joints as F = V m h^k / Σ m h^k, h measured from the lowest joint.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoSeismic {
+    /// X or Y.
+    pub direction: GlobalAxis,
+    pub coefficient: f64,
+    /// k: 1 gives a linear distribution with height.
+    pub exponent: f64,
 }
 
 /// Concentrated joint load in global axes: [FX, FY, FZ, MX, MY, MZ].
@@ -351,16 +581,115 @@ pub struct ScaledPattern {
     pub scale: f64,
 }
 
+/// What gives mass to the modal cases (decision 0022).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MassSource {
+    /// Mass of frames and areas, from the density of their materials.
+    pub elements: bool,
+    /// `added_mass` of the joints.
+    pub added_masses: bool,
+    /// Patterns whose downward load, over standard gravity, is mass.
+    #[serde(default)]
+    pub patterns: Vec<ScaledPattern>,
+}
+
+/// Spectral acceleration against period [s], with periods strictly increasing.
+/// Accelerations are multiplied by the `scale` of the case that uses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpectrumFunction {
+    pub name: Name,
+    pub points: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModalCombination {
+    #[default]
+    Cqc,
+    Srss,
+}
+
+/// Geometric nonlinearity of a nonlinear static case (decision 0028).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeometricNonlinearity {
+    /// No geometric nonlinearity: the case solves as linear static. Reserved
+    /// for material nonlinearity, which is not implemented yet.
+    #[default]
+    None,
+    /// Iterative P-Delta on frames: geometric stiffness from each frame's
+    /// axial force, updated until displacements converge.
+    PDelta,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum LoadCase {
-    LinearStatic { name: Name, loads: Vec<ScaledPattern> },
+    LinearStatic {
+        name: Name,
+        loads: Vec<ScaledPattern>,
+    },
+    /// Nonlinear static case (decision 0028). With `geometric: PDelta` the
+    /// frames get geometric stiffness from their axial force, iterated until
+    /// the displacements converge.
+    NonlinearStatic {
+        name: Name,
+        loads: Vec<ScaledPattern>,
+        #[serde(default)]
+        geometric: GeometricNonlinearity,
+        #[serde(default = "LoadCase::default_max_iterations")]
+        max_iterations: u32,
+        #[serde(default = "LoadCase::default_tolerance")]
+        tolerance: f64,
+        /// Equal load increments for material nonlinearity with fiber
+        /// sections (decision 0029); 1 applies the full load in one step.
+        #[serde(default = "LoadCase::one_step")]
+        steps: u32,
+    },
+    /// Natural modes (decision 0020).
+    Modal {
+        name: Name,
+        modes: u32,
+    },
+    /// Base acceleration along a global axis, on the modes of a modal case.
+    /// `scale` turns the function values into length/s² in the model's units.
+    ResponseSpectrum {
+        name: Name,
+        modal_case: Name,
+        function: Name,
+        direction: GlobalAxis,
+        scale: f64,
+        #[serde(default)]
+        combination: ModalCombination,
+        /// Modal damping ratio, used by CQC.
+        #[serde(default = "LoadCase::default_damping")]
+        damping: f64,
+    },
 }
 
 impl LoadCase {
+    fn default_damping() -> f64 {
+        0.05
+    }
+
+    fn default_max_iterations() -> u32 {
+        50
+    }
+
+    fn default_tolerance() -> f64 {
+        1e-10
+    }
+
+    fn one_step() -> u32 {
+        1
+    }
+
     pub fn name(&self) -> &str {
         match self {
-            LoadCase::LinearStatic { name, .. } => name,
+            LoadCase::LinearStatic { name, .. }
+            | LoadCase::NonlinearStatic { name, .. }
+            | LoadCase::Modal { name, .. }
+            | LoadCase::ResponseSpectrum { name, .. } => name,
         }
     }
 }
@@ -372,18 +701,33 @@ pub struct ScaledCase {
     pub scale: f64,
 }
 
-/// Only linear addition is supported in v1; envelopes, SRSS, absolute and
-/// range combinations are pending (features F16-*).
+/// SRSS, absolute and range combinations are pending (features F16-*).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Combination {
-    LinearAdd { name: Name, cases: Vec<ScaledCase> },
+    LinearAdd {
+        name: Name,
+        cases: Vec<ScaledCase>,
+    },
+    /// Maximum and minimum of each result among its scaled terms, with the
+    /// term that governs each one (decision 0016). Not a state of the structure,
+    /// so it cannot be a term of another combination.
+    Envelope {
+        name: Name,
+        cases: Vec<ScaledCase>,
+    },
 }
 
 impl Combination {
     pub fn name(&self) -> &str {
         match self {
-            Combination::LinearAdd { name, .. } => name,
+            Combination::LinearAdd { name, .. } | Combination::Envelope { name, .. } => name,
+        }
+    }
+
+    pub fn terms(&self) -> &[ScaledCase] {
+        match self {
+            Combination::LinearAdd { cases, .. } | Combination::Envelope { cases, .. } => cases,
         }
     }
 }
@@ -400,6 +744,16 @@ impl Model {
             mat.e *= u.factor(Dim::STRESS);
             mat.g = mat.g.map(|g| g * u.factor(Dim::STRESS));
             mat.unit_weight *= u.factor(Dim::FORCE_PER_VOLUME);
+            // F s²/L⁴: the second is not converted.
+            mat.mass_density *= u.factor(Dim::FORCE_PER_VOLUME) / l;
+            if let Some(law) = &mut mat.nonlinear {
+                law.scale_stress(u.factor(Dim::STRESS));
+            }
+        }
+        for c in &mut m.load_cases {
+            if let LoadCase::ResponseSpectrum { scale, .. } = c {
+                *scale *= l;
+            }
         }
         for s in &mut m.sections {
             s.area *= u.factor(Dim::AREA);
@@ -408,6 +762,23 @@ impl Model {
             s.j *= u.factor(Dim::INERTIA);
             s.as2 *= u.factor(Dim::AREA);
             s.as3 *= u.factor(Dim::AREA);
+            if let Some(shape) = &mut s.shape {
+                shape.scale(l);
+            }
+            if let Some(fibers) = &mut s.fibers {
+                for fiber in fibers {
+                    fiber.area *= u.factor(Dim::AREA);
+                    fiber.y *= l;
+                    fiber.z *= l;
+                }
+            }
+        }
+        for s in &mut m.area_sections {
+            s.thickness *= l;
+            s.bending_thickness = s.bending_thickness.map(|t| t * l);
+        }
+        for a in &mut m.area_loads {
+            a.value *= u.factor(Dim::STRESS);
         }
         for j in &mut m.joints {
             j.x *= l;
@@ -416,6 +787,9 @@ impl Model {
             for k in 0..3 {
                 j.springs[k] *= u.factor(Dim::FORCE_PER_LENGTH);
                 j.springs[k + 3] *= u.factor(Dim::MOMENT);
+                // F s²/L and F L s².
+                j.added_mass[k] *= u.factor(Dim::FORCE_PER_LENGTH);
+                j.added_mass[k + 3] *= u.factor(Dim::MOMENT);
             }
         }
         for f in &mut m.frames {

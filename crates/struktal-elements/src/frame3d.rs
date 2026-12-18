@@ -144,6 +144,40 @@ pub fn local_stiffness(l: f64, p: &SectionProps) -> Mat12 {
     k
 }
 
+/// Consistent geometric stiffness in local axes for axial force `n` (tension
+/// positive): N ∫ N_i' N_j' dx with the cubic Hermite shape functions of the
+/// bending modes, in both bending planes; axial and torsion have no geometric
+/// stiffness. It is zero for `n = 0`, stiffens tension and softens
+/// compression, and becomes singular at the Euler buckling load. The same
+/// geometric stiffness is used with shear-deformable sections (decision 0028).
+pub fn geometric_stiffness(l: f64, n: f64) -> Mat12 {
+    let mut k = [[0.0; 12]; 12];
+    if n == 0.0 {
+        return k;
+    }
+    let place = |k: &mut Mat12, idx: [usize; 4], sgn: f64| {
+        let f = n / (30.0 * l);
+        let l2 = l * l;
+        let m = [
+            [36.0, 3.0 * l, -36.0, 3.0 * l],
+            [3.0 * l, 4.0 * l2, -3.0 * l, -l2],
+            [-36.0, -3.0 * l, 36.0, -3.0 * l],
+            [3.0 * l, -l2, -3.0 * l, 4.0 * l2],
+        ];
+        // Plane 1-2 uses (u2, r3); plane 1-3 uses (u3, r2) with primed
+        // rotation -r2, the same sign mapping as `local_stiffness`.
+        let s = [1.0, sgn, 1.0, sgn];
+        for r in 0..4 {
+            for c in 0..4 {
+                k[idx[r]][idx[c]] = f * s[r] * s[c] * m[r][c];
+            }
+        }
+    };
+    place(&mut k, [1, 5, 7, 11], 1.0);
+    place(&mut k, [2, 4, 8, 10], -1.0);
+    k
+}
+
 /// 12×12 block-diagonal transformation T with u_local = T u_global.
 pub fn transformation(axes: &[Vec3; 3]) -> Mat12 {
     let mut t = [[0.0; 12]; 12];
@@ -294,6 +328,13 @@ struct PlaneLoads<'a> {
 /// Euler–Bernoulli members).
 fn fixed_end_plane(l: f64, pl: Plane, loads: &PlaneLoads) -> [f64; 4] {
     let (ei, cs) = (pl.ei, pl.shear_flex());
+    if ei == 0.0 {
+        // No bending stiffness in this plane (e.g. I22 = 0 in a 2D frame):
+        // fixed-end reactions are undefined and the transverse DOFs are
+        // restrained or reported as a mechanism elsewhere. Return zero instead
+        // of dividing by zero when there are no loads in the plane.
+        return [0.0; 4];
+    }
     // Tip deflection and rotation of the cantilever under the span loads.
     let q = loads.q;
     let mut v = q * l.powi(4) / (8.0 * ei) + q * l * l / 2.0 * cs;
@@ -757,6 +798,90 @@ mod tests {
         for v in station_actions(&end, &loads, 3.5) {
             assert!(v.abs() < 1e-11, "{v}");
         }
+    }
+
+    #[test]
+    fn geometric_stiffness_is_zero_without_axial_force_and_symmetric() {
+        assert_eq!(geometric_stiffness(4.0, 0.0), [[0.0; 12]; 12]);
+        let kg = geometric_stiffness(4.0, -1000.0);
+        let scale = kg.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(scale > 0.0);
+        for i in 0..12 {
+            for j in 0..12 {
+                assert_close(kg[i][j], kg[j][i], 1e-14 * scale);
+            }
+        }
+    }
+
+    #[test]
+    fn geometric_stiffness_quadratic_form_is_axial_force_times_slope_energy() {
+        // Independent reference: N * ∫ v'(x)² dx for the cubic Hermite field
+        // of each bending plane, integrated with 4-point Gauss on [0, L].
+        let l = 3.7;
+        let n = 1234.5;
+        let kg = geometric_stiffness(l, n);
+        let d = [0.3, -0.2, 0.4, 0.1, -0.5, 0.6, 0.25, -0.15, 0.35, 0.2, -0.45, 0.12];
+        let mut quad = 0.0;
+        for i in 0..12 {
+            for j in 0..12 {
+                quad += d[i] * kg[i][j] * d[j];
+            }
+        }
+        // Hermite shape derivatives for [v_I, theta_I, v_J, theta_J] at x.
+        let slope = |x: f64, v: [f64; 4]| -> f64 {
+            let xi = x / l;
+            let n1 = -6.0 * xi + 6.0 * xi * xi;
+            let n2 = l * (1.0 - 4.0 * xi + 3.0 * xi * xi);
+            let n3 = 6.0 * xi - 6.0 * xi * xi;
+            let n4 = l * (-2.0 * xi + 3.0 * xi * xi);
+            (n1 * v[0] + n2 * v[1] + n3 * v[2] + n4 * v[3]) / l
+        };
+        // Plane 1-2: (u2, r3) = DOFs [1, 5, 7, 11].
+        // Plane 1-3: (u3, -r2) = DOFs [2, -4, 8, -10].
+        let p12 = [d[1], d[5], d[7], d[11]];
+        let p13 = [d[2], -d[4], d[8], -d[10]];
+        let nodes =
+            [-0.861_136_311_594_052_6, -0.339_981_043_584_856_3, 0.339_981_043_584_856_3, 0.861_136_311_594_052_6];
+        let weights =
+            [0.347_854_845_137_453_8, 0.652_145_154_862_546_1, 0.652_145_154_862_546_1, 0.347_854_845_137_453_8];
+        let mut energy = 0.0;
+        for (&g, &w) in nodes.iter().zip(&weights) {
+            let x = 0.5 * l * (1.0 + g);
+            let (s12, s13) = (slope(x, p12), slope(x, p13));
+            energy += 0.5 * l * w * (s12 * s12 + s13 * s13);
+        }
+        assert_close(quad, n * energy, 1e-11 * (n.abs() * energy).max(1.0));
+    }
+
+    #[test]
+    fn tension_stiffens_and_compression_softens_lateral_stiffness() {
+        // Tip flexibility of a single-element cantilever in plane 1-2.
+        let l = 2.0;
+        let ke = local_stiffness(l, &P);
+        let flex = |n: f64| -> f64 {
+            let kg = geometric_stiffness(l, n);
+            let mut k = [[0.0; 12]; 12];
+            for i in 0..12 {
+                for j in 0..12 {
+                    k[i][j] = ke[i][j] + kg[i][j];
+                }
+            }
+            let (a, b, d) = (k[7][7], k[7][11], k[11][11]);
+            d / (a * d - b * b)
+        };
+        let zero = flex(0.0);
+        let ei = P.e * P.i33;
+        assert!(flex(0.1 * ei / (l * l)) < zero);
+        assert!(flex(-0.1 * ei / (l * l)) > zero);
+    }
+
+    #[test]
+    fn zero_bending_stiffness_has_finite_zero_fixed_end_loads() {
+        // A 2D-frame section with I22 = 0 and no shear area: the out-of-plane
+        // plane has no stiffness and no loads, and must not divide by zero.
+        let p = SectionProps { i22: 0.0, as3: 0.0, ..P };
+        let f = equivalent_nodal_loads(4.0, &p, &LocalSpanLoads::default());
+        assert!(f.iter().all(|v| v.is_finite() && *v == 0.0), "{f:?}");
     }
 
     #[test]

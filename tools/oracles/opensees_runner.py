@@ -1,6 +1,7 @@
 """Solves a Struktal model with OpenSeesPy. External reference only: no OpenSees code
 is used by the engine. Needs Python 3.12 with openseespy 3.8 (decision 0013)."""
 import importlib.metadata
+import math
 import sys
 from pathlib import Path
 
@@ -8,11 +9,42 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import openseespy.opensees as ops  # noqa: E402
 
-from common import Unsupported, dot, main  # noqa: E402
+from common import Unsupported, combine_modes, dot, empty_loads, lumped_mass, main, spectrum_acceleration  # noqa: E402
+
+
+def is_link(fr):
+    """Both ends pinned in bending and torsion released at one: only axial force,
+    exactly a truss, whatever its shear areas (its span loads go to the ends)."""
+    ri, rj = fr["rel_i"], fr["rel_j"]
+    return (all(ri[4:]) and all(rj[4:]) and (ri[3] or rj[3]) and not any(ri[:3]) and not any(rj[:3])
+            and not fr["rel_has_springs"])
+
+
+def to_ends(fr, span):
+    """Span loads of a pinned bar as simple-span reactions at its ends, global."""
+    if span["segments"] or span["moments"] or span["moment_segments"]:
+        raise Unsupported(f"frame {fr['orig']}: only uniform and point loads on a pinned bar")
+    ends = [[0.0] * 3, [0.0] * 3]
+    for k in range(3):
+        ends[0][k] += span["uniform"][k] * fr["length"] / 2
+        ends[1][k] += span["uniform"][k] * fr["length"] / 2
+        for rel, g in span["points"]:
+            ends[0][k] += g[k] * (1 - rel)
+            ends[1][k] += g[k] * rel
+    return ends
 
 
 def check_supported(m):
+    for mat in m["materials"]:
+        if mat.get("nonlinear", {}).get("kind") == "AsymmetricElastic":
+            raise Unsupported(f"material {mat['name']}: OOFEM isoasymm1d asymmetric elastic is not translated to OpenSees")
     for fr in m["frames"]:
+        if fr.get("tension_only") or fr.get("compression_only"):
+            raise Unsupported(f"frame {fr['orig']}: tension/compression-only is compared with Pynite, not translated to OpenSees")
+        if is_link(fr):
+            if any(fr["off_i"]) or any(fr["off_j"]):
+                raise Unsupported(f"frame {fr['orig']}: a pinned bar with offsets")
+            continue
         moment_only = not any(fr["rel_i"][:4]) and not any(fr["rel_j"][:4])
         if fr["rel_has_springs"] or not moment_only:
             raise Unsupported(f"frame {fr['name']}: only full M2/M3 releases map to elasticBeamColumn")
@@ -27,10 +59,59 @@ def check_supported(m):
             raise Unsupported(f"frame {fr['name']}: ElasticTimoshenkoBeam ignores the arm of joint offsets")
 
 
+def eigen(m, modes):
+    """Eigenvalues and joint vectors with the lumped masses of common.lumped_mass."""
+    lumped = lumped_mass(m)
+    solve_case(m, empty_loads(m))
+    tags = {j["name"]: k + 1 for k, j in enumerate(m["joints"])}
+    for name, mass in lumped.items():
+        if any(mass):
+            ops.mass(tags[name], *mass)
+    with_mass = sum(1 for j in m["joints"] for d in range(6) if lumped[j["name"]][d] > 0 and not j["restraint"][d])
+    values = ops.eigen("-fullGenLapack", min(modes, with_mass))
+    vectors = [{j["name"]: list(ops.nodeEigenvector(tags[j["name"]], k + 1)) for j in m["joints"]} for k in range(len(values))]
+    return values, vectors
+
+
+def solve_modes(m, modes):
+    return [2 * math.pi / math.sqrt(v) for v in eigen(m, modes)[0]]
+
+
+def solve_spectrum(m, case):
+    """Each mode as the static response to its inertia forces M phi Gamma Sa, which
+    gives phi Gamma Sa / w^2 and its reactions; then SRSS or CQC."""
+    modal = next(c for c in m["load_cases"] if c["name"] == case["modal_case"])
+    function = next(f for f in m["response_spectra"] if f["name"] == case["function"])
+    values, vectors = eigen(m, modal["modes"])
+    lumped = lumped_mass(m)
+    d = "XYZ".index(case["direction"])
+    per_mode, omegas = [], []
+    for value, phi in zip(values, vectors):
+        w = math.sqrt(value)
+        omegas.append(w)
+        norm = sum(lumped[n][k] * phi[n][k] ** 2 for n in phi for k in range(6))
+        gamma = sum(lumped[n][d] * phi[n][d] for n in phi) / norm
+        sa = spectrum_acceleration(function["points"], 2 * math.pi / w) * case["scale"]
+        loads = empty_loads(m)
+        for n in phi:
+            free = [not r for r in m["by_joint"][n]["restraint"]]
+            f = [lumped[n][k] * phi[n][k] * gamma * sa if free[k] else 0.0 for k in range(6)]
+            if any(f):
+                loads["joints"][n] = f
+        per_mode.append(solve_case(m, loads))
+    return combine_modes(per_mode, omegas, case)
+
+
 def solve_case(m, loads):
     check_supported(m)
+    joint_loads = {name: list(v) for name, v in loads["joints"].items()}
     for fr in m["frames"]:
         span = loads["frames"][fr["name"]]
+        if is_link(fr):
+            for end, f in zip((fr["i"], fr["j"]), to_ends(fr, span)):
+                t = joint_loads.setdefault(end, [0.0] * 6)
+                joint_loads[end] = [t[k] + (f[k] if k < 3 else 0.0) for k in range(6)]
+            continue
         if fr["sec"]["as2"] > 0 and (span["points"] or span["segments"]):
             # Uniform loads work. Any other span load only prints "load type unknown"
             # and the analysis goes on without it, returning success.
@@ -78,12 +159,45 @@ def solve_case(m, loads):
         next_ele += 1
 
     ele_of = {}
+    transform = "PDelta" if m.get("_pdelta") else "Linear"
+    fiber_mat_tags = {}
+    fiber_sec_info = {}
+    next_section = 1000
+    next_integ = 1000
     for k, fr in enumerate(m["frames"]):
         s, mat = fr["sec"], fr["mat"]
         # OpenSees local z is the vecxz direction, so its y and z are Struktal's 2 and 3.
-        ops.geomTransf("Linear", k + 1, *fr["axes"][2], "-jntOffset", *fr["off_i"], *fr["off_j"])
+        ops.geomTransf(transform, k + 1, *fr["axes"][2], "-jntOffset", *fr["off_i"], *fr["off_j"])
         i, j = tags[fr["i"]], tags[fr["j"]]
-        if s["as2"] > 0:
+        nonlinear_fiber = bool(m.get("_material")) and s.get("fibers") is not None
+        if nonlinear_fiber:
+            if fr["section"] not in fiber_sec_info:
+                if mat["name"] not in fiber_mat_tags:
+                    if mat.get("nonlinear") is not None:
+                        law = mat["nonlinear"]
+                        hardening = law.get("hardening", 0.0)
+                        ops.uniaxialMaterial("Steel01", next_mat, law["yield_stress"], mat["e"], hardening)
+                    else:
+                        ops.uniaxialMaterial("Elastic", next_mat, mat["e"])
+                    fiber_mat_tags[mat["name"]] = next_mat
+                    next_mat += 1
+                mat_tag = fiber_mat_tags[mat["name"]]
+                sec_tag = next_section
+                next_section += 1
+                ops.section("Fiber", sec_tag, "-GJ", mat["g"] * s["j"])
+                for fb in s["fibers"]:
+                    ops.fiber(fb["y"], fb["z"], fb["area"], mat_tag)
+                integ_tag = next_integ
+                next_integ += 1
+                ops.beamIntegration("Legendre", integ_tag, sec_tag, 5)
+                fiber_sec_info[fr["section"]] = (sec_tag, integ_tag)
+            integ_tag = fiber_sec_info[fr["section"]][1]
+            ops.element("dispBeamColumn", next_ele, i, j, k + 1, integ_tag)
+        elif is_link(fr):
+            ops.uniaxialMaterial("Elastic", next_mat, mat["e"])
+            ops.element("Truss", next_ele, i, j, s["area"], next_mat)
+            next_mat += 1
+        elif s["as2"] > 0:
             ops.element("ElasticTimoshenkoBeam", next_ele, i, j, mat["e"], mat["g"], s["area"], s["j"], s["i22"], s["i33"],
                         s["as2"], s["as3"], k + 1)
         else:
@@ -96,6 +210,16 @@ def solve_case(m, loads):
                 args += ["-releasey", rel_y]
             ops.element("elasticBeamColumn", next_ele, i, j, s["area"], mat["e"], mat["g"], s["j"], s["i22"], s["i33"], k + 1, *args)
         ele_of[fr["name"]] = next_ele
+        next_ele += 1
+
+    for k, s in enumerate(m.get("area_sections", [])):
+        if s.get("bending_thickness") is not None:
+            raise Unsupported(f"area section {s['name']}: a separate bending thickness")
+        s["tag"] = 1000 + k
+        ops.section("ElasticMembranePlateSection", s["tag"], s["mat"]["e"], s["mat"]["nu"], s["thickness"], 0.0)
+    for a in m.get("areas", []):
+        kind = "ASDShellT3" if len(a["joints"]) == 3 else "ShellMITC4"
+        ops.element(kind, next_ele, *[tags[n] for n in a["joints"]], a["sec"]["tag"])
         next_ele += 1
 
     for c in m.get("constraints", []):
@@ -113,7 +237,7 @@ def solve_case(m, loads):
 
     ops.timeSeries("Constant", 1)
     ops.pattern("Plain", 1, 1)
-    for name, vals in loads["joints"].items():
+    for name, vals in joint_loads.items():
         ops.load(tags[name], *vals)
     for name, vals in loads["imposed"].items():
         j = m["by_joint"][name]
@@ -122,6 +246,8 @@ def solve_case(m, loads):
                 target = tags[name] if j["restraint"][d] else ground_of[name]
                 ops.sp(target, d + 1, v)
     for fr in m["frames"]:
+        if is_link(fr):
+            continue
         span = loads["frames"][fr["name"]]
         e1, e2, e3 = fr["axes"]
         if any(v != 0.0 for v in span["uniform"]):
@@ -135,11 +261,24 @@ def solve_case(m, loads):
     ops.system("UmfPack")
     ops.numberer("RCM")
     ops.constraints("Transformation")
-    ops.integrator("LoadControl", 1.0)
-    ops.algorithm("Linear")
+    if m.get("_pdelta"):
+        ops.integrator("LoadControl", 1.0)
+        ops.algorithm("Newton")
+        ops.test("NormDispIncr", 1e-10, 100)
+        nsteps = 1
+    elif m.get("_material"):
+        steps = max(1, int(m.get("_steps", 1)))
+        ops.integrator("LoadControl", 1.0 / steps)
+        ops.algorithm("Newton")
+        ops.test("NormDispIncr", 1e-10, 100)
+        nsteps = steps
+    else:
+        ops.integrator("LoadControl", 1.0)
+        ops.algorithm("Linear")
+        nsteps = 1
     ops.analysis("Static")
-    if ops.analyze(1) != 0:
-        raise RuntimeError("analysis failed: singular system")
+    if ops.analyze(nsteps) != 0:
+        raise RuntimeError("analysis failed: singular system or no convergence")
     ops.reactions()
 
     out = {}
@@ -156,4 +295,4 @@ def solve_case(m, loads):
 
 
 if __name__ == "__main__":
-    main("OpenSeesPy", importlib.metadata.version("openseespy"), solve_case)
+    main("OpenSeesPy", importlib.metadata.version("openseespy"), solve_case, solve_modes, solve_spectrum)

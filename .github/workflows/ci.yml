@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v7
       # Installs the channel and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -47,7 +47,7 @@ jobs:
           cargo build -p struktal-cli --locked
           ./target/debug/struktal verify --backend faer verification/cases/*/case.json --report verify-faer.json
           ./target/debug/struktal verify --backend skyline verification/cases/*/case.json --report verify-skyline.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: verification-${{ matrix.os }}
@@ -67,8 +67,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: python tools/gen_cases.py
-      - run: git diff --exit-code -- verification
+      - run: python tools/check_cases.py

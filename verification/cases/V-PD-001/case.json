@@ -1,0 +1,126 @@
+{
+  "case_id": "V-PD-001",
+  "title": "P-Delta cantilever column: axial compression plus lateral load against the beam-column solution",
+  "feature_ids": [
+    "F08-005",
+    "F08-001",
+    "F18"
+  ],
+  "model": "model.json",
+  "model_sha256": "435cec4b72c76564fd878db1343ea92dd0085a57502719ae7cd92f909d726ee8",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Beam-column with constant axial compression and a tip lateral load (Euler-Bernoulli, no shear), exact stability functions",
+    "derivation": [
+      "EI w'''' + P w'' = 0, k^2 = P/(EI)",
+      "tip deflection H (tan(kL) - kL)/(P k), tip rotation H (sec(kL) - 1)/P",
+      "base moment -H tan(kL)/k = -(H L + P w(L)); reactions FX = -H, FZ = P",
+      "linear case: H L^3/(3 EI), H L^2/(2 EI), axial shortening -P L/(E A)"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "LIN",
+      "entity": "T",
+      "component": "UX",
+      "value": 0.0020833333333333333,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "LIN",
+      "entity": "T",
+      "component": "UZ",
+      "value": -0.00125,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "LIN",
+      "entity": "T",
+      "component": "RY",
+      "value": 0.000625,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LIN",
+      "entity": "A",
+      "component": "FX",
+      "value": -1000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LIN",
+      "entity": "A",
+      "component": "FZ",
+      "value": 500000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LIN",
+      "entity": "A",
+      "component": "MY",
+      "value": -5000.0,
+      "unit": "N*m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "PD",
+      "entity": "T",
+      "component": "UX",
+      "value": 0.0027806153251250542,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "PD",
+      "entity": "T",
+      "component": "UZ",
+      "value": -0.00125,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "PD",
+      "entity": "T",
+      "component": "RY",
+      "value": 0.0008431678111255647,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "PD",
+      "entity": "A",
+      "component": "FX",
+      "value": -1000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "PD",
+      "entity": "A",
+      "component": "FZ",
+      "value": 500000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "PD",
+      "entity": "A",
+      "component": "MY",
+      "value": -6390.307662562527,
+      "unit": "N*m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

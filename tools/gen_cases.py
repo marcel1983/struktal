@@ -21,12 +21,19 @@ E, NU = 200e9, 0.3
 
 
 def model(title, joints, frames, sections, patterns, joint_loads=(), frame_loads=(), cases=None,
-          combos=(), units=None, materials=None, schema=1, constraints=(), imposed=()):
+          combos=(), units=None, materials=None, schema=1, constraints=(), imposed=(),
+          area_sections=(), areas=(), area_loads=(), spectra=(), mass_source=None):
     # Cases created before schema v2 stay at v1 on purpose: they exercise the
     # v1 -> v2 migration end to end (decision 0007).
     extra = {"constraints": list(constraints)} if constraints else {}
     if imposed:
         extra["joint_displacements"] = list(imposed)
+    if areas:
+        extra.update(area_sections=list(area_sections), areas=list(areas), area_loads=list(area_loads))
+    if spectra:
+        extra["response_spectra"] = list(spectra)
+    if mass_source:
+        extra["mass_source"] = mass_source
     return {
         **extra,
         "schema_version": schema,
@@ -59,7 +66,8 @@ def exp(result, case, entity, component, value, unit, rel=None):
     return d
 
 
-def write(case_id, title, features, mdl, reference, expected=(), expected_status=(), tol="linear-closed-form-v1"):
+def write(case_id, title, features, mdl, reference, expected=(), expected_status=(), tol="linear-closed-form-v1",
+          oracle=ORACLE_PENDING):
     d = ROOT / case_id
     d.mkdir(parents=True, exist_ok=True)
     text = json.dumps(mdl, indent=2) + "\n"
@@ -75,7 +83,7 @@ def write(case_id, title, features, mdl, reference, expected=(), expected_status
         "reference": reference,
         "expected_status": list(expected_status),
         "expected": list(expected),
-        "oracle": ORACLE_PENDING,
+        "oracle": oracle,
     }
     (d / "case.json").write_text(json.dumps(case, indent=2) + "\n", encoding="utf-8", newline="\n")
 
@@ -515,9 +523,11 @@ ux = (N1 * n1x + N2 * n2x) * L13 / (E * At)
 uz = (N1 * n1z + N2 * n2z) * L13 / (E * At)
 ST = {"name": "TR", "material": "STEEL", "area": At, "i33": 1e-6, "i22": 1e-6, "j": 1e-6}
 truss_rel = {"i": [False, False, False, True, True, True], "j": [False, False, False, False, True, True]}
+# Two pinned bars give C no stiffness out of their plane, so UY is restrained
+# there; without it, the model is a mechanism (V-MECH-011, decision 0025).
 write("V-REL-002", "Two-bar truss built from frame members with releases", ["F04-003", "F08"], model(
     "V-REL-002 released truss",
-    [J("A", 0, 0, 0, FIX), J("B", 4, 0, 0, FIX), J("C", *Ct, [False, False, False, True, True, True])],
+    [J("A", 0, 0, 0, FIX), J("B", 4, 0, 0, FIX), J("C", *Ct, [False, True, False, True, True, True])],
     [{"name": "T1", "i": "A", "j": "C", "section": "TR", "releases": truss_rel},
      {"name": "T2", "i": "B", "j": "C", "section": "TR", "releases": truss_rel}],
     [ST], [{"name": "F"}],
@@ -1273,6 +1283,1220 @@ write("V-MOM-002", "Distributed span moments: uniform bending and linear torque"
     exp("joint_displacement", "LC1", "E1", "RX", t0 * Lm3**2 / (3 * GJm), "rad"),
     exp("joint_reaction", "LC1", "E0", "MX", -t0 * Lm3 / 2, "N*m"),
     exp("frame_station", "LC1", "FE", "T", 3 * t0 * Lm3 / 8, "N*m", 0.5),
+])
+
+# ---------------------------------------------------------------- subdivision
+Lz, qz = 5.0, 8_000.0
+
+
+def udl(frame, q=qz):
+    return {"pattern": "L", "frame": frame, "load": {"kind": "Uniform", "direction": "Gravity", "value": q}}
+
+
+def ss_defl(q, L_, x):
+    return q * x * (L_**3 - 2 * L_ * x**2 + x**3) / (24 * E * I)
+
+
+# FA runs through joint M, a support: two-span continuous beam from one frame.
+# FB in 4 pieces: generated joints report the deflection inside the frame.
+# FC: 3 pieces, with offsets and end releases only at the outer ends.
+# FD: 5 pieces, a concentrated force exactly on a cut and a moment inside a piece.
+ac3, Lc3, qc3 = 0.4, 6.0, 7_000.0
+Ld3, Mz3, Pz3 = 5.0, 12_000.0, 9_000.0
+sP = 0.6 * Ld3
+aM = 0.5 * Ld3
+thD = Pz3 * sP**2 / (2 * E * I) + Mz3 * aM / (E * I)
+uD = Pz3 * sP**2 * (3 * Ld3 - sP) / (6 * E * I) + Mz3 * aM**2 / (2 * E * I) + Mz3 * aM * (Ld3 - aM) / (E * I)
+RMb = Pz3 * sP + Mz3
+write("V-MESH-001", "Frames subdivided: through a support, evenly, with offsets and releases, loads on cuts", ["F01-006", "F06-003", "F06-006", "F06-007"], model(
+    "V-MESH-001 automatic subdivision",
+    [J("A", 0, 0, 0, PIN), J("M", Lz, 0, 0, [False, False, True, False, False, False]), J("B", 2 * Lz, 0, 0, ROL),
+     J("C", 0, 3, 0, PIN), J("D", Lz, 3, 0, ROL),
+     J("E", 0, 6, 0, FIX), J("F", Lc3 + 2 * ac3, 6, 0, FIX),
+     J("G", 0, 9, 0, FIX), J("H", Ld3, 9, 0)],
+    [{"name": "FA", "i": "A", "j": "B", "section": "B", "auto_mesh": {"at_joints": True}},
+     {"name": "FB", "i": "C", "j": "D", "section": "B", "auto_mesh": {"segments": 4}},
+     {"name": "FC", "i": "E", "j": "F", "section": "B", "auto_mesh": {"segments": 3},
+      "offsets": {"i": [ac3, 0, 0], "j": [-ac3, 0, 0]},
+      "releases": {"i": [False, False, False, False, False, True], "j": [False, False, False, False, False, True]}},
+     {"name": "FD", "i": "G", "j": "H", "section": "B", "auto_mesh": {"segments": 5}}],
+    [SEC], [{"name": "L"}],
+    frame_loads=[udl("FA"), udl("FB"), trap("FC", 0.0, qc3),
+                 {"pattern": "L", "frame": "FD", "load": {"kind": "Point", "direction": "Gravity", "rel": 0.6, "value": Pz3}},
+                 moment_load("FD", "GlobalY", Mz3, 0.5)],
+    schema=5,
+), {"kind": "analytical", "source": "Classic results: two-span beam, simply supported beam, triangular load, cantilever",
+    "derivation": ["two spans L: R_A = 3 q L/8, R_M = 5 q L/4, M_M = -q L^2/8", "delta(x) = q x (L^3 - 2 L x^2 + x^3)/(24 E I)",
+                   "released ends with arms a: M_support = R a", "cantilever: superposition of a force at s and a moment at a"]}, [
+    exp("joint_reaction", "LC1", "A", "FZ", 3 * qz * Lz / 8, "N"),
+    exp("joint_reaction", "LC1", "M", "FZ", 5 * qz * Lz / 4, "N"),
+    exp("joint_reaction", "LC1", "B", "FZ", 3 * qz * Lz / 8, "N"),
+    exp("frame_station", "LC1", "FA", "M3", -qz * Lz**2 / 8, "N*m", 0.5),
+    exp("frame_station", "LC1", "FA", "M3", qz * Lz**2 / 16, "N*m", 0.25),
+    exp("joint_displacement", "LC1", "FB~1", "UZ", -ss_defl(qz, Lz, Lz / 4), "m"),
+    exp("joint_displacement", "LC1", "FB~2", "UZ", -ss_defl(qz, Lz, Lz / 2), "m"),
+    exp("joint_displacement", "LC1", "FB~3", "UZ", -ss_defl(qz, Lz, 3 * Lz / 4), "m"),
+    exp("frame_station", "LC1", "FB", "M3", qz * Lz**2 / 8, "N*m", 0.5),
+    exp("frame_station", "LC1", "FB", "V2", qz * Lz / 2 * -1, "N", 0.0),
+    exp("joint_reaction", "LC1", "E", "FZ", qc3 * Lc3 / 6, "N"),
+    exp("joint_reaction", "LC1", "E", "MY", -qc3 * Lc3 / 6 * ac3, "N*m"),
+    exp("joint_reaction", "LC1", "F", "MY", qc3 * Lc3 / 3 * ac3, "N*m"),
+    exp("frame_station", "LC1", "FC", "M3", qc3 * Lc3 * (Lc3 / 2) / 6 - qc3 * (Lc3 / 2)**3 / (6 * Lc3), "N*m", 0.5),
+    exp("frame_station", "LC1", "FC", "M3", 0.0, "N*m", 0.0),
+    exp("frame_station", "LC1", "FC", "M3", 0.0, "N*m", 1.0),
+    exp("joint_displacement", "LC1", "H", "UZ", -uD, "m"),
+    exp("joint_displacement", "LC1", "H", "RY", thD, "rad"),
+    exp("joint_reaction", "LC1", "G", "FZ", Pz3, "N"),
+    exp("joint_reaction", "LC1", "G", "MY", -RMb, "N*m"),
+    exp("frame_station", "LC1", "FD", "M3", 0.0, "N*m", 1.0),
+])
+
+# Two bars crossing at C: one runs through C and is cut there; the other arrives
+# at C, pinned so it only gives a transverse spring. Two springs in parallel.
+Lg, Pg = 6.0, 30_000.0
+k1g, k2g = 48 * E * I / Lg**3, 3 * E * I / (Lg / 2)**3
+dg = Pg / (k1g + k2g)
+write("V-MESH-002", "Crossing bars connected by subdivision at a joint", ["F01-006", "F04-003"], model(
+    "V-MESH-002 crossing bars",
+    [J("P", 0, 0, 0, PIN), J("Q", Lg, 0, 0, ROL), J("C", Lg / 2, 0, 0), J("R", Lg / 2, Lg / 2, 0, FIX)],
+    [{"name": "F1", "i": "P", "j": "Q", "section": "B", "auto_mesh": {"at_joints": True}},
+     {"name": "F2", "i": "R", "j": "C", "section": "B", "releases": {"j": [False, False, False, True, True, True]}}],
+    [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "C", "values": [0, 0, -Pg, 0, 0, 0]}],
+    schema=5,
+), {"kind": "analytical", "source": "Simply supported beam with a central load and a cantilever, as springs in parallel",
+    "derivation": ["k1 = 48 E I/L^3, k2 = 3 E I/(L/2)^3", "delta = P/(k1 + k2)", "V_R = k2 delta, M_R = V_R L/2"]}, [
+    exp("joint_displacement", "LC1", "C", "UZ", -dg, "m"),
+    exp("joint_reaction", "LC1", "P", "FZ", k1g * dg / 2, "N"),
+    exp("joint_reaction", "LC1", "R", "FZ", k2g * dg, "N"),
+    # The bar is pushed down at C, at r = (0, -L/2, 0) from R: r x F = +V L/2 about
+    # X, which the support balances.
+    exp("joint_reaction", "LC1", "R", "MX", -k2g * dg * Lg / 2, "N*m"),
+    exp("frame_station", "LC1", "F1", "M3", k1g * dg * Lg / 4, "N*m", 0.5),
+])
+
+# ---------------------------------------------------------------- envelopes
+
+
+def env(result, case, entity, component, bound, value, governing, unit, rel=None):
+    d = exp(result, case, entity, component, value, unit, rel)
+    d["bound"], d["governing"] = bound, governing
+    return d
+
+
+# Simply supported beam under down, heavier and upward uniform loads, and a
+# combination of them. Linear in the load, so each extreme has a known source.
+Le3, qD, qL3, qW = 6.0, 4_000.0, 6_000.0, -5_000.0
+qU = 1.2 * qD + 1.6 * qL3
+scale_w = 1.1
+
+
+def per_load(q):
+    return {"R": q * Le3 / 2, "M": q * Le3**2 / 8, "d": -5 * q * Le3**4 / (384 * E * I)}
+
+
+vals = {"DEAD": per_load(qD), "LIVE": per_load(qL3), "ULS": per_load(qU), "WIND": per_load(scale_w * qW)}
+write("V-ENV-001", "Envelope of cases and a combination, with the governing term", ["F16-002", "F16-001"], model(
+    "V-ENV-001 envelope",
+    [J("A", 0, 0, 0, PIN), J("M", Le3 / 2, 0, 0), J("B", Le3, 0, 0, ROL)],
+    [{"name": "F1", "i": "A", "j": "M", "section": "B"}, {"name": "F2", "i": "M", "j": "B", "section": "B"}],
+    [SEC], [{"name": "D"}, {"name": "L3"}, {"name": "W"}],
+    frame_loads=[{"pattern": p_, "frame": f_, "load": {"kind": "Uniform", "direction": "Gravity", "value": v_}}
+                 for p_, v_ in [("D", qD), ("L3", qL3), ("W", qW)] for f_ in ["F1", "F2"]],
+    cases=[{"type": "LinearStatic", "name": n_, "loads": [{"pattern": p_, "scale": 1.0}]}
+           for n_, p_ in [("DEAD", "D"), ("LIVE", "L3"), ("WIND", "W")]],
+    combos=[{"type": "LinearAdd", "name": "ULS", "cases": [{"case": "DEAD", "scale": 1.2}, {"case": "LIVE", "scale": 1.6}]},
+            {"type": "Envelope", "name": "ENV", "cases": [{"case": "DEAD", "scale": 1.0}, {"case": "ULS", "scale": 1.0},
+                                                          {"case": "WIND", "scale": scale_w}]}],
+    schema=5,
+), {"kind": "analytical", "source": "Simply supported beam under a uniform load, per term of the envelope",
+    "derivation": ["R = q L/2, M_mid = q L^2/8, delta_mid = 5 q L^4/(384 E I)", "the largest down load governs the max reaction; the scaled upward load governs the min"]}, [
+    env("envelope_joint_reaction", "ENV", "A", "FZ", "max", vals["ULS"]["R"], "ULS", "N"),
+    env("envelope_joint_reaction", "ENV", "A", "FZ", "min", vals["WIND"]["R"], "WIND", "N"),
+    env("envelope_joint_displacement", "ENV", "M", "UZ", "min", vals["ULS"]["d"], "ULS", "m"),
+    env("envelope_joint_displacement", "ENV", "M", "UZ", "max", vals["WIND"]["d"], "WIND", "m"),
+    env("envelope_frame_station", "ENV", "F1", "M3", "max", vals["ULS"]["M"], "ULS", "N*m", 1.0),
+    env("envelope_frame_station", "ENV", "F1", "M3", "min", vals["WIND"]["M"], "WIND", "N*m", 1.0),
+    exp("joint_reaction", "ULS", "A", "FZ", vals["ULS"]["R"], "N"),
+])
+
+# ---------------------------------------------------------------- shapes
+
+
+def rect_parts(parts):
+    """(h, b, y, z) rectangles: area and inertias by the parallel-axis theorem.
+    A different route from the outer-minus-inner formulas of the engine."""
+    area = sum(h * b for h, b, _, _ in parts)
+    i33 = sum(b * h**3 / 12 + h * b * y**2 for h, b, y, _ in parts)
+    i22 = sum(h * b**3 / 12 + h * b * z**2 for h, b, _, z in parts)
+    return area, i33, i22
+
+
+def disc(d):
+    """Area and inertia of a disc by quadrature, y = r sin t."""
+    r = d / 2
+    w = lambda t: 2 * r * math.cos(t)
+    area = simpson(lambda t: w(t) * r * math.cos(t), -math.pi / 2, math.pi / 2)
+    inertia = simpson(lambda t: (r * math.sin(t))**2 * w(t) * r * math.cos(t), -math.pi / 2, math.pi / 2)
+    return area, inertia
+
+
+def rect_torsion(a, b):
+    """Saint-Venant series, a >= b."""
+    s_ = sum(math.tanh((2 * k + 1) * math.pi * a / (2 * b)) / (2 * k + 1)**5 for k in range(100))
+    return a * b**3 / 3 * (1 - 192 / math.pi**5 * (b / a) * s_)
+
+
+h_, b_, tf_, tw_ = 0.5, 0.2, 0.02, 0.012
+hw_ = h_ - 2 * tf_
+d_ = (h_ - tf_) / 2
+w_ = (b_ - tw_) / 2
+ai, i33i, i22i = rect_parts([(tf_, b_, d_, 0.0), (tf_, b_, -d_, 0.0), (hw_, tw_, 0.0, 0.0)])
+ab, i33b, i22b = rect_parts([(tf_, b_, d_, 0.0), (tf_, b_, -d_, 0.0), (hw_, tw_, 0.0, w_), (hw_, tw_, 0.0, -w_)])
+ar, i33r, i22r = rect_parts([(h_, b_, 0.0, 0.0)])
+Dc, Dp, tp = 0.4, 0.5, 0.01
+ac, ic = disc(Dc)
+ao_, io_ = disc(Dp)
+ah_, ih_ = disc(Dp - 2 * tp)
+ap, ip = ao_ - ah_, io_ - ih_
+hm_, bm_ = h_ - tf_, b_ - tw_
+props_s = {
+    "RECT": ({"kind": "Rectangle", "depth": h_, "width": b_}, ar, i33r, i22r, rect_torsion(h_, b_), 5 / 6 * ar, 5 / 6 * ar),
+    "CIRC": ({"kind": "Circle", "diameter": Dc}, ac, ic, ic, 2 * ic, 0.9 * ac, 0.9 * ac),
+    "PIPE": ({"kind": "Pipe", "diameter": Dp, "wall": tp}, ap, ip, ip, 2 * ip, 0.5 * ap, 0.5 * ap),
+    "BOX": ({"kind": "Box", "depth": h_, "width": b_, "flange_t": tf_, "web_t": tw_}, ab, i33b, i22b,
+            2 * tf_ * tw_ * bm_**2 * hm_**2 / (bm_ * tw_ + hm_ * tf_), 2 * h_ * tw_, 2 * b_ * tf_),
+    "ISEC": ({"kind": "ISection", "depth": h_, "width": b_, "flange_t": tf_, "web_t": tw_}, ai, i33i, i22i,
+             (2 * b_ * tf_**3 + (h_ - tf_) * tw_**3) / 3, h_ * tw_, 5 / 3 * b_ * tf_),
+}
+Ls3, Pl3 = 4.0, 25_000.0
+jj_s, ff_s, jl_s, secs_s, exp_s = [], [], [], [], []
+for k_, (nm, (shape, A_, I3_, I2_, J_, As2_, As3_)) in enumerate(props_s.items()):
+    y0 = 3.0 * k_
+    secs_s.append({"name": nm, "material": "STEEL", "shape": shape})
+    jj_s += [J(nm + "0", 0, y0, 0, FIX), J(nm + "1", Ls3, y0, 0)]
+    ff_s.append({"name": "F" + nm, "i": nm + "0", "j": nm + "1", "section": nm})
+    for p_, vals_ in [("AX", [Pl3, 0, 0, 0, 0, 0]), ("Z", [0, 0, -Pl3, 0, 0, 0]), ("Y", [0, Pl3, 0, 0, 0, 0]), ("T", [0, 0, 0, Pl3, 0, 0])]:
+        jl_s.append({"pattern": p_, "joint": nm + "1", "values": vals_})
+    exp_s += [exp("joint_displacement", "AX", nm + "1", "UX", Pl3 * Ls3 / (E * A_), "m"),
+              exp("joint_displacement", "Z", nm + "1", "UZ", -(Pl3 * Ls3**3 / (3 * E * I3_) + Pl3 * Ls3 / (G * As2_)), "m"),
+              exp("joint_displacement", "Z", nm + "1", "RY", Pl3 * Ls3**2 / (2 * E * I3_), "rad"),
+              exp("joint_displacement", "Y", nm + "1", "UY", Pl3 * Ls3**3 / (3 * E * I2_) + Pl3 * Ls3 / (G * As3_), "m"),
+              exp("joint_displacement", "T", nm + "1", "RX", Pl3 * Ls3 / (G * J_), "rad")]
+# Section without its shear: the deflection is Euler-Bernoulli.
+secs_s.append({"name": "RECTEB", "material": "STEEL", "shape": props_s["RECT"][0], "neglect_shear": True})
+jj_s += [J("EB0", 0, 30, 0, FIX), J("EB1", Ls3, 30, 0)]
+ff_s.append({"name": "FEB", "i": "EB0", "j": "EB1", "section": "RECTEB"})
+jl_s.append({"pattern": "Z", "joint": "EB1", "values": [0, 0, -Pl3, 0, 0, 0]})
+exp_s.append(exp("joint_displacement", "Z", "EB1", "UZ", -Pl3 * Ls3**3 / (3 * E * i33r), "m"))
+write("V-SEC-001", "Parametric sections: axial, both bending planes with shear, and torsion", ["F02-002", "F02-003"], model(
+    "V-SEC-001 parametric sections",
+    jj_s, ff_s, secs_s, [{"name": n_} for n_ in ["AX", "Z", "Y", "T"]],
+    joint_loads=jl_s,
+    cases=[{"type": "LinearStatic", "name": n_, "loads": [{"pattern": n_, "scale": 1.0}]} for n_ in ["AX", "Z", "Y", "T"]],
+    schema=5,
+), {"kind": "analytical", "source": "Cantilever formulas, with properties computed in tools/gen_cases.py: rectangles by parallel axes, discs by quadrature",
+    "derivation": ["u = P L/(E A)", "delta = P L^3/(3 E I) + P L/(G As)", "theta_x = T L/(G J)",
+                   "As and thin-wall J follow the rules of decision 0017, which this case fixes but does not prove against SAP2000"]}, exp_s)
+
+# ---------------------------------------------------------------- areas
+CLOSED_AREA = "linear-closed-form-area-v1"
+MESH_TOL = "mesh-convergence-v1"
+
+
+def grid(prefix, nx, ny, x_of, y_of, z_of=lambda i, j: 0.0, restraint=lambda i, j: None):
+    joints = [J(f"{prefix}{i}_{j}", x_of(i, j), y_of(i, j), z_of(i, j), restraint(i, j)) for j in range(ny + 1) for i in range(nx + 1)]
+    areas = [{"name": f"{prefix}A{i}_{j}", "section": "SH", "joints": [f"{prefix}{i}_{j}", f"{prefix}{i + 1}_{j}",
+                                                                       f"{prefix}{i + 1}_{j + 1}", f"{prefix}{i}_{j + 1}"]}
+             for j in range(ny) for i in range(nx)]
+    return joints, areas
+
+
+# Exact states on a distorted mesh: uniaxial tension and pure bending of a strip,
+# held at one end. The inner joints are moved on purpose.
+Ls_, bs_, ts_ = 4.0, 1.0, 0.1
+Fs_, Ms_ = 300_000.0, 12_000.0
+Ess_ = dict(name="SH", material="STEEL", thickness=ts_)
+Is_ = bs_ * ts_**3 / 12
+As_ = bs_ * ts_
+EAs, EIs = E * As_, E * Is_
+xd = [0.0, 1.3, 2.4, Ls_]
+yd = lambda i, j: bs_ * j / 2 + (0.13 if j == 1 and 0 < i < 3 else 0.0) * (1 if i == 1 else -1)
+HOLD = [True, False, True, True, False, True]  # x and rotations that would make a uniaxial state impossible
+
+
+def held_end(i, j):
+    # Statically determinate hold of the strip's end: UX and rotations for
+    # bending; UY only at one corner, so Poisson contraction stays free.
+    if i != 0:
+        return None
+    r = [True, j == 0, True, True, True, True]
+    return r
+
+
+jt, at = grid("T", 3, 2, lambda i, j: xd[i], yd, restraint=held_end)
+
+
+
+def held_bending(i, j):
+    # Only what a free strip in pure bending allows: all sections keep RY = 0 at
+    # x = 0, and one point fixes the rest, so the anticlastic curvature is free.
+    # A clamped edge would forbid it, and then M22 is not zero.
+    return [True, True, j == 1, j == 1, True, True] if i == 0 else None
+
+
+jb, ab = grid("B", 3, 2, lambda i, j: xd[i], lambda i, j: yd(i, j) + 3.0, restraint=held_bending)
+# Consistent edge loads: tension in equal shares by tributary length; end moment
+# about Y per unit width, on the free edge.
+edge = [0.25, 0.5, 0.25]
+loads_t = [{"pattern": "TEN", "joint": f"T3_{j}", "values": [Fs_ * edge[j], 0, 0, 0, 0, 0]} for j in range(3)]
+loads_b = [{"pattern": "BEN", "joint": f"B3_{j}", "values": [0, 0, 0, 0, Ms_ * edge[j], 0]} for j in range(3)]
+sig_t = Fs_ / bs_
+write("V-SHELL-001", "Exact states on a distorted mesh: tension and pure bending", ["F03-001", "F03-002", "F18-009"], model(
+    "V-SHELL-001 exact shell states",
+    jt + jb, [], [SEC], [{"name": "TEN"}, {"name": "BEN"}],
+    joint_loads=loads_t + loads_b,
+    cases=[{"type": "LinearStatic", "name": n_, "loads": [{"pattern": n_, "scale": 1.0}]} for n_ in ["TEN", "BEN"]],
+    schema=5, area_sections=[Ess_], areas=at + ab,
+), {"kind": "analytical", "source": "Uniaxial tension and pure bending of a strip: constant strain and constant curvature, which the element must reproduce exactly",
+    "derivation": ["u = F L/(E t b), lateral contraction -nu u b/L", "F11 = F/b, F22 = F12 = 0",
+                   "theta = M L/(E I), w = -M L^2/(2 E I) for a moment about +Y", "M11 = -M/b on the local axes of the strip, with +3 = +Z"]}, [
+    exp("joint_displacement", "TEN", "T3_1", "UX", Fs_ * Ls_ / EAs, "m"),
+    exp("joint_displacement", "TEN", "T1_0", "UX", Fs_ * xd[1] / EAs, "m"),
+    exp("joint_displacement", "TEN", "T3_2", "UY", -NU * Fs_ / (E * ts_) * bs_ * 1 / bs_, "m"),
+    exp("joint_reaction", "TEN", "T0_1", "FX", -Fs_ * 0.5, "N"),
+    exp("area_center", "TEN", "TA1_0", "F11", sig_t, "N/m"),
+    exp("area_center", "TEN", "TA1_0", "F22", 0.0, "N/m"),
+    exp("area_center", "TEN", "TA1_0", "F12", 0.0, "N/m"),
+    exp("joint_displacement", "BEN", "B3_1", "RY", Ms_ * Ls_ / EIs, "rad"),
+    exp("joint_displacement", "BEN", "B3_1", "UZ", -Ms_ * Ls_**2 / (2 * EIs), "m"),
+    # Anticlastic: w = -k x^2/2 + nu k (y - y0)^2/2, with y0 at the mid joint held.
+    exp("joint_displacement", "BEN", "B1_0", "UZ", -Ms_ * xd[1]**2 / (2 * EIs) + NU * (Ms_ / EIs) * (bs_ / 2)**2 / 2, "m"),
+    exp("area_center", "BEN", "BA1_0", "M11", Ms_ / bs_, "N*m/m"),
+    exp("area_center", "BEN", "BA1_0", "M22", 0.0, "N*m/m"),
+    exp("area_center", "BEN", "BA1_0", "V13", 0.0, "N/m"),
+], tol=CLOSED_AREA)
+
+# Wall bending in its plane: one row of elements, exact with the incompatible
+# modes (a plain bilinear membrane locks here). Then a tip shear at a fine mesh.
+Lw, Hw, tw3, Mw = 6.0, 1.0, 0.2, 60_000.0
+Iw = tw3 * Hw**3 / 12
+Aw = tw3 * Hw
+wall = dict(name="SH", material="STEEL", thickness=tw3, behavior="Membrane")
+MEM = [False, False, True, True, True, False]
+
+
+def wall_grid(prefix, nx, ny, y0):
+    def rest(i, j):
+        if i == 0:
+            return [True, j == 0, True, True, True, False]
+        return MEM
+    return grid(prefix, nx, ny, lambda i, j: Lw * i / nx, lambda i, j: y0 + Hw * j / ny, restraint=rest)
+
+
+jwm, awm = wall_grid("M", 6, 1, 0.0)
+jws, aws = wall_grid("S", 24, 4, 3.0)
+loads_w = [{"pattern": "BM", "joint": "M6_0", "values": [Mw / Hw, 0, 0, 0, 0, 0]},
+           {"pattern": "BM", "joint": "M6_1", "values": [-Mw / Hw, 0, 0, 0, 0, 0]}]
+Vw = 40_000.0
+loads_w += [{"pattern": "TIP", "joint": f"S24_{j}", "values": [0, Vw * w_, 0, 0, 0, 0]}
+            for j, w_ in enumerate([0.125, 0.25, 0.25, 0.25, 0.125])]
+d_tim = Vw * Lw**3 / (3 * E * Iw) + 1.2 * Vw * Lw / (G * Aw)
+write("V-SHELL-002", "Wall in plane: pure bending, exact in one row of elements", ["F03-003"], model(
+    "V-SHELL-002 wall in pure bending",
+    jwm, [], [SEC], [{"name": "BM"}],
+    joint_loads=[l_ for l_ in loads_w if l_["pattern"] == "BM"], schema=5, area_sections=[wall], areas=awm,
+), {"kind": "analytical", "source": "Beam in pure bending: the incompatible modes reproduce it exactly on rectangles",
+    "derivation": ["M = +F H about +Z: forces +F at y = 0 and -F at y = H", "delta = M L^2/(2 E I), I = t H^3/12",
+                   "the bottom fiber stretches: u = M L/(E I) H/2", "within the small stiffening of the drilling term"]}, [
+    exp("joint_displacement", "LC1", "M6_0", "UY", Mw * Lw**2 / (2 * E * Iw), "m"),
+    exp("joint_displacement", "LC1", "M6_1", "UY", Mw * Lw**2 / (2 * E * Iw), "m"),
+    exp("joint_displacement", "LC1", "M6_0", "UX", Mw * Lw / (E * Iw) * (Hw / 2), "m"),
+], tol="drilling-penalty-v1")
+write("V-SHELL-003", "Wall in plane: tip shear against Timoshenko beam theory, mesh 24 x 4", ["F03-003", "F06-011"], model(
+    "V-SHELL-003 wall under tip shear",
+    jws, [], [SEC], [{"name": "TIP"}],
+    joint_loads=[l_ for l_ in loads_w if l_["pattern"] == "TIP"], schema=5, area_sections=[wall], areas=aws,
+), {"kind": "analytical", "source": "Timoshenko cantilever with k = 5/6; not exact for the wall, whose free-end and support effects decay locally",
+    "derivation": ["delta = V L^3/(3 E I) + 1.2 V L/(G A)", "1 % against this formula at this mesh: the tolerance is of the mesh"]}, [
+    exp("joint_displacement", "LC1", "S24_2", "UY", d_tim, "m"),
+], tol=MESH_TOL)
+
+
+def navier(a_, D_, q_, terms=99):
+    """Simply supported square plate, uniform load, center: Navier series."""
+    s_ = 0.0
+    for m_ in range(1, terms + 1, 2):
+        for n_ in range(1, terms + 1, 2):
+            sign = (-1) ** ((m_ + n_) // 2 - 1)
+            s_ += sign / (m_ * n_ * (m_**2 + n_**2)**2)
+    return 16 * q_ * a_**4 / (math.pi**6 * D_) * s_
+
+
+ap, tp_, qp = 4.0, 0.02, 3_000.0
+Dp_ = E * tp_**3 / (12 * (1 - NU**2))
+Np = 16
+
+
+def ss_rest(i, j):
+    edge_x, edge_y = i in (0, Np), j in (0, Np)
+    # Simple supports: UZ on every edge, in-plane held by the plate behavior.
+    return [True, True, edge_x or edge_y, not edge_y, not edge_x, True] if edge_x or edge_y else [True, True, False, False, False, True]
+
+
+def clamp_rest(i, j):
+    edge = i in (0, Np) or j in (0, Np)
+    return [True, True, edge, edge, edge, True]
+
+
+plate_sec = dict(name="SH", material="STEEL", thickness=tp_, behavior="Plate")
+jps, aps = grid("P", Np, Np, lambda i, j: ap * i / Np, lambda i, j: ap * j / Np, restraint=ss_rest)
+jpc, apc = grid("C", Np, Np, lambda i, j: 10 + ap * i / Np, lambda i, j: ap * j / Np, restraint=clamp_rest)
+Wss = navier(ap, Dp_, qp)
+write("V-SHELL-004", "Thin square plates under uniform load: simply supported and clamped, mesh 16 x 16", ["F03-002", "F06-011"], model(
+    "V-SHELL-004 square plates",
+    jps + jpc, [], [SEC], [{"name": "Q"}], schema=5, area_sections=[plate_sec], areas=aps + apc,
+    area_loads=[{"pattern": "Q", "area": a_["name"], "direction": "Gravity", "value": qp} for a_ in aps + apc],
+), {"kind": "analytical", "source": "Navier series for the simply supported plate; 0.00126 q a^4/D for the clamped one (Timoshenko and Woinowsky-Krieger)",
+    "derivation": ["D = E t^3/(12 (1 - nu^2)), a/t = 200", "tolerance of the mesh: 1 %"]}, [
+    exp("joint_displacement", "LC1", f"P{Np // 2}_{Np // 2}", "UZ", -Wss, "m"),
+    exp("joint_displacement", "LC1", f"C{Np // 2}_{Np // 2}", "UZ", -0.00126 * qp * ap**4 / Dp_, "m"),
+], tol=MESH_TOL)
+
+# A free shell element has its six rigid-body modes and no more: drilling included.
+write("V-MECH-009", "One shell element with no supports", ["F03-001", "F08", "stability"], model(
+    "V-MECH-009 free shell",
+    [J("A", 0, 0, 0), J("B", 2, 0, 0), J("C", 2, 2, 0), J("D", 0, 2, 0)], [], [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "C", "values": [0, 0, -P, 0, 0, 0]}], schema=5,
+    area_sections=[dict(name="SH", material="STEEL", thickness=0.2)],
+    areas=[{"name": "Q", "section": "SH", "joints": ["A", "B", "C", "D"]}],
+), {"kind": "analytical", "source": "A free body has six rigid-body modes; a spurious drilling mode would add more", "derivation": ["nullity(K) = 6"]},
+    expected_status=[{"case": "LC1", "completion": "error", "physical_status": "mechanism", "message_contains": "nullity = 6 (exact)"}])
+
+# Scordelis-Lo roof: a classic shell benchmark that mixes membrane and bending.
+Rr, Lr_, tr, phi, qr_ = 25.0, 50.0, 0.25, math.radians(40.0), 90.0
+Er, nur = 4.32e8, 0.0
+Nr = 16
+sec_r = dict(name="SH", material="ROOF", thickness=tr)
+mat_r = [{"name": "ROOF", "e": Er, "nu": nur, "unit_weight": 0.0}]
+x_r = lambda i, j: Lr_ / 2 * i / Nr
+ang = lambda j: phi * j / Nr
+
+
+def roof_rest(i, j):
+    # Quarter model: diaphragm at x = 0; symmetry at x = L/2 and at the crown.
+    r = [False] * 6
+    if i == 0:
+        r[1] = r[2] = True
+        r[3] = True
+    if i == Nr:
+        r[0] = True
+        r[4] = r[5] = True
+    if j == 0:
+        r[1] = True
+        r[3] = r[5] = True
+    return r
+
+
+jr, ar = grid("R", Nr, Nr, x_r, lambda i, j: Rr * math.sin(ang(j)), lambda i, j: Rr * math.cos(ang(j)) - Rr, roof_rest)
+write("V-SHELL-005", "Scordelis-Lo roof, quarter model, mesh 16 x 16", ["F03-001", "F03-002", "F06-011"], model(
+    "V-SHELL-005 Scordelis-Lo roof",
+    jr, [], [], [{"name": "G"}], materials=mat_r, schema=5, area_sections=[sec_r], areas=ar,
+    area_loads=[{"pattern": "G", "area": a_["name"], "direction": "Gravity", "value": qr_} for a_ in ar],
+), {"kind": "analytical", "source": "MacNeal and Harder (1985): vertical displacement at the midside of the free edge, 0.3024 in the model's units",
+    "derivation": ["reference from a converged solution, not a closed form", "tolerance of the mesh: 1 %"]}, [
+    exp("joint_displacement", "LC1", f"R{Nr}_{Nr}", "UZ", -0.3024, "m"),
+], tol=MESH_TOL)
+
+# ---------------------------------------------------------------- triangles
+NWT, NPT, NRT = (120, 20), 24, 40
+
+
+def split(areas, nx):
+    """Each quadrilateral into two triangles, with alternating diagonals so the mesh has no bias."""
+    out = []
+    for k, a_ in enumerate(areas):
+        n0, n1, n2, n3 = a_["joints"]
+        along = (k % nx + k // nx) % 2 == 0
+        pair = [[n0, n1, n2], [n0, n2, n3]] if along else [[n0, n1, n3], [n1, n2, n3]]
+        out += [{"name": a_["name"] + s_, "section": "SH", "joints": j_} for s_, j_ in zip("ab", pair)]
+    return out
+
+
+# The strips of V-SHELL-001, in triangles. A third strip mixes both shapes, and
+# two fixed triangles receive a load: each joint takes a third, in any plane.
+jx, ax = grid("X", 3, 2, lambda i, j: xd[i], lambda i, j: yd(i, j) + 6.0, restraint=held_end)
+amix = [a_ for k_, a_ in enumerate(ax) if k_ % 3 != 1] + split([a_ for k_, a_ in enumerate(ax) if k_ % 3 == 1], 1)
+loads_x = [{"pattern": "MIX", "joint": f"X3_{j}", "values": [Fs_ * edge[j], 0, 0, 0, 0, 0]} for j in range(3)]
+FIXED = [True] * 6
+jq = [J("HA", 0, 0, 20, FIXED), J("HB", 3, 0, 20, FIXED), J("HC", 0, 2, 20, FIXED),
+      J("IA", 0, 0, 30, FIXED), J("IB", 2, 0, 30, FIXED), J("IC", 0, 1, 31, FIXED)]
+aq = [{"name": "HT", "section": "SH", "joints": ["HA", "HB", "HC"]},
+      {"name": "IT", "section": "SH", "joints": ["IA", "IB", "IC"]}]
+qt = 1_200.0
+write("V-TRI-001", "Three-node shell: exact states on a distorted mesh, mixed with four-node elements, and load shares", ["F03-001", "F03-002", "F18-009"], model(
+    "V-TRI-001 exact triangle states",
+    jt + jb + jx + jq, [], [SEC], [{"name": n_} for n_ in ["TEN", "BEN", "MIX", "Q"]],
+    joint_loads=loads_t + loads_b + loads_x,
+    cases=[{"type": "LinearStatic", "name": n_, "loads": [{"pattern": n_, "scale": 1.0}]} for n_ in ["TEN", "BEN", "MIX", "Q"]],
+    schema=6, area_sections=[Ess_], areas=split(at, 3) + split(ab, 3) + amix + aq,
+    area_loads=[{"pattern": "Q", "area": "HT", "direction": "Gravity", "value": qt},
+                {"pattern": "Q", "area": "IT", "direction": "Local3", "value": qt}],
+), {"kind": "analytical", "source": "Same closed forms as V-SHELL-001: constant strain and constant curvature, which the element must reproduce exactly",
+    "derivation": ["u = F L/(E t b), F11 = F/b", "theta = M L/(E I), M11 = M/b", "the third strip has the same states across both shapes",
+                   "a uniform load gives each joint of a triangle q A/3", "inclined triangle: A = sqrt(2), normal (0, -1, 1)/sqrt(2), so the reaction per joint is q/3 in +Y and -Z"]}, [
+    exp("joint_displacement", "TEN", "T3_1", "UX", Fs_ * Ls_ / EAs, "m"),
+    exp("joint_displacement", "TEN", "T1_0", "UX", Fs_ * xd[1] / EAs, "m"),
+    exp("joint_displacement", "TEN", "T3_2", "UY", -NU * Fs_ / (E * ts_), "m"),
+    exp("joint_reaction", "TEN", "T0_1", "FX", -Fs_ * 0.5, "N"),
+    exp("area_center", "TEN", "TA1_0a", "F11", sig_t, "N/m"),
+    exp("area_center", "TEN", "TA1_0b", "F22", 0.0, "N/m"),
+    exp("area_center", "TEN", "TA1_0a", "F12", 0.0, "N/m"),
+    exp("joint_displacement", "BEN", "B3_1", "RY", Ms_ * Ls_ / EIs, "rad"),
+    exp("joint_displacement", "BEN", "B3_1", "UZ", -Ms_ * Ls_**2 / (2 * EIs), "m"),
+    exp("joint_displacement", "BEN", "B1_0", "UZ", -Ms_ * xd[1]**2 / (2 * EIs) + NU * (Ms_ / EIs) * (bs_ / 2)**2 / 2, "m"),
+    exp("area_center", "BEN", "BA1_0a", "M11", Ms_ / bs_, "N*m/m"),
+    exp("area_center", "BEN", "BA1_0b", "M22", 0.0, "N*m/m"),
+    exp("area_center", "BEN", "BA1_0a", "V13", 0.0, "N/m"),
+    exp("joint_displacement", "MIX", "X3_1", "UX", Fs_ * Ls_ / EAs, "m"),
+    exp("joint_displacement", "MIX", "X3_2", "UY", -NU * Fs_ / (E * ts_), "m"),
+    exp("area_center", "MIX", "XA0_0", "F11", sig_t, "N/m"),
+    exp("area_center", "MIX", "XA1_0a", "F11", sig_t, "N/m"),
+    exp("joint_reaction", "Q", "HB", "FZ", qt * 3.0 / 3, "N"),
+    exp("joint_reaction", "Q", "IC", "FY", qt / 3, "N"),
+    exp("joint_reaction", "Q", "IB", "FZ", -qt / 3, "N"),
+], tol=CLOSED_AREA)
+
+jwt, awt = wall_grid("S", NWT[0], NWT[1], 3.0)
+loads_wt = [{"pattern": "TIP", "joint": f"S{NWT[0]}_{j}", "values": [0, Vw * (0.5 if j in (0, NWT[1]) else 1.0) / NWT[1], 0, 0, 0, 0]}
+            for j in range(NWT[1] + 1)]
+write("V-TRI-002", f"Three-node shell, wall in plane: tip shear against Timoshenko beam theory, mesh {NWT[0]} x {NWT[1]}", ["F03-003", "F06-011"], model(
+    "V-TRI-002 triangular wall under tip shear",
+    jwt, [], [SEC], [{"name": "TIP"}],
+    joint_loads=loads_wt, schema=6, area_sections=[wall], areas=split(awt, NWT[0]),
+), {"kind": "analytical", "source": "Timoshenko cantilever with k = 5/6, as V-SHELL-003",
+    "derivation": ["delta = V L^3/(3 E I) + 1.2 V L/(G A)", "constant-strain membranes are stiff in bending: this mesh is what reaches the 1 % of the mesh tolerance"]}, [
+    exp("joint_displacement", "LC1", f"S{NWT[0]}_{NWT[1] // 2}", "UY", d_tim, "m"),
+], tol=MESH_TOL)
+
+
+def plates_of(n_):
+    # A quarter of each plate: symmetry at i, j = n_, where the center is.
+    def ss(i, j):
+        support = i == 0 or j == 0
+        return [True, True, support, (i == 0 and j != 0) or j == n_, (j == 0 and i != 0) or i == n_, True]
+
+    def cl(i, j):
+        support = i == 0 or j == 0
+        return [True, True, support, support or j == n_, support or i == n_, True]
+    js_, as_ = grid("P", n_, n_, lambda i, j: ap / 2 * i / n_, lambda i, j: ap / 2 * j / n_, restraint=ss)
+    jc_, ac_ = grid("C", n_, n_, lambda i, j: 10 + ap / 2 * i / n_, lambda i, j: ap / 2 * j / n_, restraint=cl)
+    return js_ + jc_, split(as_, n_) + split(ac_, n_)
+
+
+jpt, apt = plates_of(NPT)
+write("V-TRI-003", f"Three-node shell: thin square plates under uniform load, quarter model, mesh {NPT} x {NPT} x 2", ["F03-002", "F06-011"], model(
+    "V-TRI-003 triangular plates",
+    jpt, [], [SEC], [{"name": "Q"}], schema=6, area_sections=[plate_sec], areas=apt,
+    area_loads=[{"pattern": "Q", "area": a_["name"], "direction": "Gravity", "value": qp} for a_ in apt],
+), {"kind": "analytical", "source": "Navier series for the simply supported plate; 0.00126 q a^4/D for the clamped one (Timoshenko and Woinowsky-Krieger)",
+    "derivation": ["D = E t^3/(12 (1 - nu^2)), a/t = 200", "tolerance of the mesh: 1 %"]}, [
+    exp("joint_displacement", "LC1", f"P{NPT}_{NPT}", "UZ", -Wss, "m"),
+    exp("joint_displacement", "LC1", f"C{NPT}_{NPT}", "UZ", -0.00126 * qp * ap**4 / Dp_, "m"),
+], tol=MESH_TOL)
+
+
+def roof_of(n_):
+    def rest(i, j):
+        r = [False] * 6
+        if i == 0:
+            r[1] = r[2] = r[3] = True
+        if i == n_:
+            r[0] = r[4] = r[5] = True
+        if j == 0:
+            r[1] = r[3] = r[5] = True
+        return r
+    th = lambda j: phi * j / n_
+    js_, as_ = grid("R", n_, n_, lambda i, j: Lr_ / 2 * i / n_, lambda i, j: Rr * math.sin(th(j)), lambda i, j: Rr * math.cos(th(j)) - Rr, rest)
+    return js_, split(as_, n_)
+
+
+jrt, art = roof_of(NRT)
+write("V-TRI-004", f"Three-node shell: Scordelis-Lo roof, quarter model, mesh {NRT} x {NRT} x 2", ["F03-001", "F03-002", "F06-011"], model(
+    "V-TRI-004 triangular Scordelis-Lo roof",
+    jrt, [], [], [{"name": "G"}], materials=mat_r, schema=6, area_sections=[sec_r], areas=art,
+    area_loads=[{"pattern": "G", "area": a_["name"], "direction": "Gravity", "value": qr_} for a_ in art],
+), {"kind": "analytical", "source": "MacNeal and Harder (1985): vertical displacement at the midside of the free edge, 0.3024 in the model's units",
+    "derivation": ["reference from a converged solution, not a closed form", "tolerance of the mesh: 1 %"]}, [
+    exp("joint_displacement", "LC1", f"R{NRT}_{NRT}", "UZ", -0.3024, "m"),
+], tol=MESH_TOL)
+
+# A free triangle has its six rigid-body modes and no more.
+write("V-MECH-010", "One three-node shell element with no supports", ["F03-001", "F08", "stability"], model(
+    "V-MECH-010 free triangle",
+    [J("A", 0, 0, 0), J("B", 2, 0, 0), J("C", 0.5, 2, 0)], [], [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "C", "values": [0, 0, -P, 0, 0, 0]}], schema=6,
+    area_sections=[dict(name="SH", material="STEEL", thickness=0.2)],
+    areas=[{"name": "T", "section": "SH", "joints": ["A", "B", "C"]}],
+), {"kind": "analytical", "source": "A free body has six rigid-body modes; a spurious mode of the element would add more", "derivation": ["nullity(K) = 6"]},
+    expected_status=[{"case": "LC1", "completion": "error", "physical_status": "mechanism", "message_contains": "nullity = 6 (exact)"}])
+
+# Two pinned bars meeting at C, with C free out of their plane: after the
+# releases, its UY diagonal is only rounding, which a pivot test on the matrix
+# scaled by its own diagonal takes for a sound pivot (decision 0025).
+write("V-MECH-011", "Joint of two pinned bars, free out of their plane", ["F04-003", "F08", "stability"], model(
+    "V-MECH-011 pinned bars out of plane",
+    [J("A", 0, 0, 0, FIX), J("B", 4, 0, 0, FIX), J("C", *Ct, [False, False, False, True, True, True])],
+    [{"name": "T1", "i": "A", "j": "C", "section": "TR", "releases": truss_rel},
+     {"name": "T2", "i": "B", "j": "C", "section": "TR", "releases": truss_rel}],
+    [ST], [{"name": "F"}],
+    joint_loads=[{"pattern": "F", "joint": "C", "values": [Ft[0], 1000.0, Ft[2], 0, 0, 0]}], schema=2,
+), {"kind": "analytical", "source": "Bars pinned in bending at both ends carry only axial force: none out of their plane",
+    "derivation": ["the stiffness of C along Y is zero", "the model is a mechanism, whatever the load"]},
+    expected_status=[{"case": "LC1", "completion": "error", "physical_status": "mechanism", "message_contains": "joint C UY"}])
+
+# ---------------------------------------------------------------- modes
+MOD_TOL = "modes-closed-form-v1"
+
+# A triangle's mass goes in equal thirds: on three equal springs, the whole
+# element moves as one, whatever its stiffness.
+kt_, rhot_, Att_ = 1.0e6, 2500.0, 3.0
+held_z = [True, True, False, True, True, True]
+jmt = [dict(J(n_, x_, y_, 0, held_z), springs=[0, 0, kt_, 0, 0, 0]) for n_, x_, y_ in [("A", 0, 0), ("B", 3, 0), ("C", 0, 2)]]
+write("V-TRI-005", "Three-node shell: its mass in equal thirds, one rigid mode on springs", ["F03-001", "F09-001"], model(
+    "V-TRI-005 triangle on springs",
+    jmt, [], [], [{"name": "L"}], materials=[{"name": "M", "e": E, "nu": NU, "unit_weight": 0.0, "mass_density": rhot_}],
+    cases=[{"type": "Modal", "name": "M", "modes": 1}], schema=6,
+    area_sections=[dict(name="SH", material="M", thickness=0.2)],
+    areas=[{"name": "T", "section": "SH", "joints": ["A", "B", "C"]}],
+), {"kind": "analytical", "source": "One degree of freedom: T = 2 pi sqrt(m/k) with m = rho t A/3 per joint",
+    "derivation": ["rho t A / 3 = 2500 x 0.2 x 3 / 3 = 500 kg", "a uniform UZ does not strain the element"]}, [
+    exp("modal_period", "M", "1", "", 2 * math.pi * math.sqrt(rhot_ * 0.2 * Att_ / 3 / kt_), "s"),
+    exp("modal_mass_ratio", "M", "1", "Z", 1.0, "1"),
+], tol=MOD_TOL)
+
+
+def JM(name, x, y, z, r=None, mass=None):
+    d = J(name, x, y, z, r)
+    if mass:
+        d["added_mass"] = mass
+    return d
+
+
+# Cantilever with a tip mass: one translation in each bending plane, and a third
+# period, axial. Massless beam, so each period is a closed form.
+Lt_, Mt_ = 3.0, 500.0
+KB = dict(SEC, name="B")
+Tz = 2 * math.pi * math.sqrt(Mt_ * Lt_**3 / (3 * E * I))
+Tx = 2 * math.pi * math.sqrt(Mt_ * Lt_ / (E * A))
+# Two-storey shear building on rigid floors: 2 x 2 in each plan direction.
+Hb, mb1, mb2 = 3.0, 8_000.0, 5_000.0
+kb_x = 4 * 12 * E * C1["i33"] / Hb**3
+FL = [False, False, True, True, True, False]
+plan2 = [(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)]
+
+
+def two_dof(k_, m1, m2):
+    """Shear frame with equal storeys: closed-form roots of the 2 x 2 problem."""
+    a, b, c = m1 * m2, -(2 * k_ * m2 + k_ * m1), k_ * k_
+    disc = math.sqrt(b * b - 4 * a * c)
+    return (-b - disc) / (2 * a), (-b + disc) / (2 * a)
+
+
+l1, l2 = two_dof(kb_x, mb1, mb2)
+jj_m = [J(f"G{k_}", x_, y_, 0, FIX) for k_, (x_, y_) in enumerate(plan2)]
+jj_m += [JM(f"A{k_}", x_, y_, Hb, FL, [mb1 / 4, mb1 / 4, 0, 0, 0, 0]) for k_, (x_, y_) in enumerate(plan2)]
+jj_m += [JM(f"B{k_}", x_, y_, 2 * Hb, FL, [mb2 / 4, mb2 / 4, 0, 0, 0, 0]) for k_, (x_, y_) in enumerate(plan2)]
+ff_m = [{"name": f"C{lv}{k_}", "i": f"{b_}{k_}", "j": f"{lv}{k_}", "section": "SQ"} for lv, b_ in (("A", "G"), ("B", "A")) for k_ in range(4)]
+kb_sq = 4 * 12 * E * SQ["i33"] / Hb**3
+l1, l2 = two_dof(kb_sq, mb1, mb2)
+# Translation modes in X and Y are equal here (square columns): check by mass
+# ratio with their sum. Shape of mode 1: (a, 1) with a = (k2) / (k1 + k2 - m1 l).
+write("V-MOD-001", "Modes: cantilever with tip mass", ["F09-001", "F07-001"], model(
+    "V-MOD-001 tip mass",
+    [J("A", 0, 0, 0, FIX), JM("B", Lt_, 0, 0, None, [Mt_, 0, Mt_, 0, 0, 0])],
+    [{"name": "F1", "i": "A", "j": "B", "section": "B"}],
+    [KB], [], cases=[{"type": "LinearStatic", "name": "NONE", "loads": []}, {"type": "Modal", "name": "M", "modes": 2}],
+    schema=5,
+), {"kind": "analytical", "source": "One mass on a massless cantilever; mass on two DOFs, so exactly two modes exist",
+    "derivation": ["T = 2 pi sqrt(M L^3/(3 E I)) in bending", "T = 2 pi sqrt(M L/(E A)) axially, with mass only in X and Z: bending in Z and axial X"]}, [
+    exp("modal_period", "M", "1", "", Tz, "s"),
+    exp("modal_period", "M", "2", "", Tx, "s"),
+    exp("modal_mass_ratio", "M", "1", "Z", 1.0, "1"),
+    exp("modal_mass_ratio", "M", "2", "X", 1.0, "1"),
+], tol=MOD_TOL)
+write("V-MOD-002", "Modes: two-storey shear building on rigid diaphragms", ["F09-001", "F09-003", "F07-001", "F04-005"], model(
+    "V-MOD-002 shear building",
+    jj_m, ff_m, [SQ], [], cases=[{"type": "Modal", "name": "M", "modes": 6}], schema=5,
+    constraints=[{"kind": "Diaphragm", "name": "FA", "joints": [f"A{k_}" for k_ in range(4)]},
+                 {"kind": "Diaphragm", "name": "FB", "joints": [f"B{k_}" for k_ in range(4)]}],
+), {"kind": "analytical", "source": "2 x 2 shear frame per plan direction and in torsion: K = k [[2, -1], [-1, 1]], M = diag(m1, m2)",
+    "derivation": ["m1 m2 l^2 - k (2 m2 + m1) l + k^2 = 0", "translation: k = 4 x 12 E I/H^3; square columns, so X and Y repeat",
+                   "torsion about the plan center: k = sum(12 E I r^2/H^3 + G J/H), m = sum(m_i r^2), since the corner masses have polar inertia"]},
+    [exp("modal_period", "M", str(k_ + 1), "", T_, "s") for k_, T_ in enumerate(sorted(
+        [2 * math.pi / math.sqrt(v) for v in (l1, l1, l2, l2, *two_dof(
+            4 * (12 * E * SQ["i33"] / Hb**3 * (3.0**2 + 2.0**2) + G * SQ["j"] / Hb), mb1 * 13.0, mb2 * 13.0))],
+        reverse=True))], tol=MOD_TOL)
+
+# Simply supported beam with distributed mass: frames and shells, by subdivision.
+Lm5, rho5 = 8.0, 7850.0
+MAT_M = [{"name": "STEEL", "e": E, "nu": NU, "unit_weight": 0.0, "mass_density": rho5}]
+T1b = 2 / math.pi * Lm5**2 * math.sqrt(rho5 * A / (E * I))
+write("V-MOD-003", "First period of a simply supported beam with distributed mass, 16 pieces", ["F09-001", "F07-002", "F01-006"], model(
+    "V-MOD-003 distributed mass",
+    [J("A", 0, 0, 0, [True, True, True, True, False, True]), J("B", Lm5, 0, 0, [False, True, True, False, False, True])],
+    [{"name": "F1", "i": "A", "j": "B", "section": "B", "auto_mesh": {"segments": 16}}],
+    [SEC], [], materials=MAT_M, cases=[{"type": "Modal", "name": "M", "modes": 1}], schema=5,
+), {"kind": "analytical", "source": "omega_1 = (pi/L)^2 sqrt(E I/(rho A)); lumped masses converge to it with the mesh",
+    "derivation": ["T = 2 L^2/pi sqrt(rho A/(E I))", "tolerance of the mesh: 0.5 %"]}, [
+    exp("modal_period", "M", "1", "", T1b, "s"),
+], tol="modes-mesh-v1")
+
+# Plane frame of 10 bays and 9 storeys, kip and ft in the source. A stop on the
+# eigenvalues alone left its vectors above the accepted residual (decision 0023).
+bw_bays, bw_floors = 10, 9
+bw_plane = [False, True, False, True, False, True]
+
+
+def bw(i_, j_):
+    return f"N{i_}_{j_}"
+
+
+jj_bw = [J(bw(i_, j_), i_ * 20.0, 0, j_ * 10.0, FIX if j_ == 0 else bw_plane)
+         for j_ in range(bw_floors + 1) for i_ in range(bw_bays + 1)]
+ff_bw = [{"name": f"C{i_}_{j_}", "i": bw(i_, j_), "j": bw(i_, j_ + 1), "section": "BW"}
+         for i_ in range(bw_bays + 1) for j_ in range(bw_floors)]
+ff_bw += [{"name": f"V{i_}_{j_}", "i": bw(i_, j_), "j": bw(i_ + 1, j_), "section": "BW"}
+          for j_ in range(1, bw_floors + 1) for i_ in range(bw_bays)]
+write("V-MOD-004", "Modes of a 10-bay, 9-storey plane frame against published eigenvalues", ["F09-001", "F07-001"], model(
+    "V-MOD-004 ten-bay frame",
+    jj_bw, ff_bw, [{"name": "BW", "material": "M", "area": 3.0, "i33": 1.0, "i22": 1.0, "j": 1.0}], [],
+    materials=[{"name": "M", "e": 432000.0, "nu": 0.3, "unit_weight": 0.0, "mass_density": 1.0}],
+    cases=[{"type": "Modal", "name": "M", "modes": 3}], schema=7,
+), {"kind": "published", "source": "Bathe and Wilson, Large eigenvalue problems in dynamic analysis, ASCE J. Eng. Mech. Div. 98(6), 1972, 1471-1485",
+    "derivation": ["eigenvalues 0.589541, 5.52695, 16.5878 for A = 3, I = 1, E = 432000, mass 3 per unit length, lumped",
+                   "T = 2 pi / sqrt(lambda); the tolerance follows the digits published"]},
+    [exp("modal_period", "M", str(k_ + 1), "", 2 * math.pi / math.sqrt(v), "s") for k_, v in enumerate((0.589541, 5.52695, 16.5878))],
+    tol="modes-published-v1", oracle={**ORACLE_PENDING, "independent": "published"})
+
+# Spectrum on one mode: u = Sa/w^2, V = M Sa, M_base = V L. And two modes, with
+# both combinations: u_i = phi_i Gamma_i Sa_i/w_i^2.
+Sf = [[0.0, 2.0], [1.0, 4.0], [5.0, 4.0]]
+sc_s = 9.80665
+fn_s = {"name": "F", "points": Sf}
+
+
+def sa_of(T_):
+    return sc_s * (2.0 + 2.0 * T_ if T_ <= 1.0 else 4.0)
+
+
+# Tip-mass mode: one DOF.
+Tt_ = Tz
+wt_ = 2 * math.pi / Tt_
+at_ = sa_of(Tt_)
+# Two-storey frame: X modes, closed form. Columns with I33 != I22, so that the X
+# and Y modes do not repeat: SRSS is not invariant within a repeated pair.
+kb_sq = 4 * 12 * E * C1["i33"] / Hb**3
+l1, l2 = two_dof(kb_sq, mb1, mb2)
+ff_s = [dict(f_, section="C1") for f_ in ff_m]
+vals_w = [math.sqrt(l1), math.sqrt(l2)]
+
+
+def mode_shape(l_):
+    # K x = l M x, with k = kb_sq: first row (2 k - l m1) a = k b. Normalized in M.
+    a_, b_ = kb_sq, 2 * kb_sq - l_ * mb1
+    n_ = math.sqrt(mb1 * a_**2 + mb2 * b_**2)
+    return a_ / n_, b_ / n_
+
+
+phi1, phi2 = mode_shape(l1), mode_shape(l2)
+gam = [mb1 * p_[0] + mb2 * p_[1] for p_ in (phi1, phi2)]
+Ts = [2 * math.pi / w_ for w_ in vals_w]
+Sas = [sa_of(T_) for T_ in Ts]
+u1m = [p_[0] * g_ * s_ / w_**2 for p_, g_, s_, w_ in zip((phi1, phi2), gam, Sas, vals_w)]
+u2m = [p_[1] * g_ * s_ / w_**2 for p_, g_, s_, w_ in zip((phi1, phi2), gam, Sas, vals_w)]
+z5 = 0.05
+
+
+def rho_cqc(a_, b_):
+    r = a_ / b_
+    return 8 * z5**2 * (1 + r) * r**1.5 / ((1 - r**2)**2 + 4 * z5**2 * r * (1 + r)**2)
+
+
+r12 = rho_cqc(vals_w[0], vals_w[1])
+srss = lambda v: math.sqrt(v[0]**2 + v[1]**2)
+cqc = lambda v: math.sqrt(v[0]**2 + v[1]**2 + 2 * r12 * v[0] * v[1])
+base_x = [g_ * s_ * p_ for g_, s_, p_ in zip(gam, Sas, (1, 1))]
+kc_ = kb_sq / 4
+write("V-SPEC-001", "Response spectrum: one mode, and two modes with SRSS and CQC", ["F10-001", "F10-002", "F09-003"], model(
+    "V-SPEC-001 response spectrum",
+    jj_m + [J("C0", 40, 0, 0, FIX), JM("C1", 40 + Lt_, 0, 0, None, [0, 0, Mt_, 0, 0, 0])],
+    ff_s + [{"name": "CANT", "i": "C0", "j": "C1", "section": "B"}],
+    [C1, KB], [],
+    cases=[{"type": "Modal", "name": "M", "modes": 7},
+           {"type": "ResponseSpectrum", "name": "RX", "modal_case": "M", "function": "F", "direction": "X", "scale": sc_s, "combination": "Srss", "damping": z5},
+           {"type": "ResponseSpectrum", "name": "RXC", "modal_case": "M", "function": "F", "direction": "X", "scale": sc_s, "combination": "Cqc", "damping": z5},
+           {"type": "ResponseSpectrum", "name": "RZ", "modal_case": "M", "function": "F", "direction": "Z", "scale": sc_s, "combination": "Srss", "damping": z5}],
+    schema=5, spectra=[fn_s],
+    constraints=[{"kind": "Diaphragm", "name": "FA", "joints": [f"A{k_}" for k_ in range(4)]},
+                 {"kind": "Diaphragm", "name": "FB", "joints": [f"B{k_}" for k_ in range(4)]}],
+), {"kind": "analytical", "source": "Modal superposition of the closed-form modes; CQC with Der Kiureghian's rho",
+    "derivation": ["u_i = phi_i Gamma_i Sa(T_i)/w_i^2", "V_i = Gamma_i^2 Sa(T_i)", "combined by SRSS, or by CQC with rho_12",
+                   "one mode: u = Sa/w^2, V = M Sa, M_base = V L"]}, [
+    exp("joint_displacement", "RX", "A0", "UX", srss(u1m), "m"),
+    exp("joint_displacement", "RX", "B0", "UX", srss(u2m), "m"),
+    exp("joint_displacement", "RXC", "A0", "UX", cqc(u1m), "m"),
+    exp("joint_displacement", "RXC", "B0", "UX", cqc(u2m), "m"),
+    exp("joint_displacement", "RZ", "C1", "UZ", at_ / wt_**2, "m"),
+    exp("joint_reaction", "RZ", "C0", "FZ", Mt_ * at_, "N"),
+    exp("joint_reaction", "RZ", "C0", "MY", Mt_ * at_ * Lt_, "N*m"),
+    exp("frame_station", "RZ", "CANT", "M3", Mt_ * at_ * Lt_, "N*m", 0.0),
+], tol=MOD_TOL)
+
+# ---------------------------------------------------------------- mass source
+# Mass from load patterns: the downward load over standard gravity, at each joint.
+GRAV = 9.80665
+Lq1, W1, W2, f1, K2 = 3.0, 20_000.0, 4_000.0, 0.5, dict(SEC, name="B", i22=2e-4)
+mq1 = (f1 * W1 + W2) / GRAV
+Tq = {ax: 2 * math.pi * math.sqrt(mq1 / k_) for ax, k_ in {
+    "Z": 3 * E * K2["i33"] / Lq1**3, "Y": 3 * E * K2["i22"] / Lq1**3, "X": E * K2["area"] / Lq1}.items()}
+source1 = {"elements": False, "added_masses": False,
+           "patterns": [{"pattern": "W1", "scale": f1}, {"pattern": "W2", "scale": 1.0}]}
+cases1 = [{"type": "LinearStatic", "name": "S", "loads": [{"pattern": "W1", "scale": 1.0}]},
+          {"type": "Modal", "name": "M", "modes": 3}]
+
+
+def mass_model1(loads, title):
+    return model(
+        title,
+        [J("A", 0, 0, 0, FIX), JM("B", Lq1, 0, 0, None, [999.0, 999.0, 999.0, 0, 0, 0])],
+        [{"name": "F1", "i": "A", "j": "B", "section": "B"}], [K2], [{"name": "W1"}, {"name": "W2"}],
+        joint_loads=loads,
+        materials=[{"name": "STEEL", "e": E, "nu": NU, "unit_weight": 0.0, "mass_density": 7850.0}],
+        cases=cases1, schema=7, mass_source=source1)
+
+
+write("V-MASS-001", "Mass source: only patterns, leaving out density and added mass", ["F07-001", "F09-001"], mass_model1([
+    {"pattern": "W1", "joint": "B", "values": [5000.0, 0, -W1, 0, 1000.0, 0]},
+    {"pattern": "W2", "joint": "B", "values": [0, 0, -W2, 0, 0, 0]},
+], "V-MASS-001 patterns only"), {
+    "kind": "analytical", "source": "One mass on a massless cantilever: T = 2 pi sqrt(m/k), m = sum(f W)/g",
+    "derivation": ["m = (0.5 x 20000 + 4000)/9.80665", "the horizontal force and the moment of the pattern give no mass",
+                   "the density and the added mass of the model are left out by the source",
+                   "k = 3 E I33/L^3 in Z, 3 E I22/L^3 in Y, E A/L in X",
+                   "the static case still has the horizontal force: UX = F L/(E A)"]}, [
+    exp("modal_period", "M", "1", "", Tq["Z"], "s"),
+    exp("modal_period", "M", "2", "", Tq["Y"], "s"),
+    exp("modal_period", "M", "3", "", Tq["X"], "s"),
+    exp("modal_mass_ratio", "M", "1", "Z", 1.0, "1"),
+    exp("modal_mass_ratio", "M", "2", "Y", 1.0, "1"),
+    exp("modal_mass_ratio", "M", "3", "X", 1.0, "1"),
+    exp("joint_displacement", "S", "B", "UX", 5000.0 * Lq1 / (E * K2["area"]), "m"),
+], tol=MOD_TOL)
+
+# In kip and inch: elements, added mass and a uniform load with self weight.
+KIP, INCH = 4448.2216152605, 0.0254
+Lq2, Eq2, Aq2, I3q2, I2q2 = 120.0, 29000.0, 10.0, 100.0, 200.0
+gam2, rho2, add2, wq2, f2 = 0.00028, 7.3e-7, 0.02, 0.01, 0.7
+L_si, E_si, A_si = Lq2 * INCH, Eq2 * KIP / INCH**2, Aq2 * INCH**2
+I3_si, I2_si = I3q2 * INCH**4, I2q2 * INCH**4
+m_elem = 0.5 * (rho2 * KIP / INCH**4) * A_si * L_si
+m_add = add2 * KIP / INCH
+m_load = f2 * 0.5 * (wq2 * KIP / INCH + (gam2 * KIP / INCH**3) * A_si) * L_si / GRAV
+mq2 = m_elem + m_add + m_load
+write("V-MASS-002", "Mass source in kip and inch: elements, added mass, and a uniform load with self weight", ["F07-001", "F09-001", "units"], model(
+    "V-MASS-002 kip and inch",
+    [J("A", 0, 0, 0, FIX), JM("B", Lq2, 0, 0, None, [add2, add2, add2, 0, 0, 0])],
+    [{"name": "F1", "i": "A", "j": "B", "section": "B"}],
+    [{"name": "B", "material": "STEEL", "area": Aq2, "i33": I3q2, "i22": I2q2, "j": 50.0}],
+    [{"name": "D", "self_weight_multiplier": 1.0}],
+    frame_loads=[{"pattern": "D", "frame": "F1", "load": {"kind": "Uniform", "direction": "Gravity", "value": wq2}}],
+    materials=[{"name": "STEEL", "e": Eq2, "nu": NU, "unit_weight": gam2, "mass_density": rho2}],
+    units={"force": "kip", "length": "in"},
+    cases=[{"type": "Modal", "name": "M", "modes": 3}], schema=7,
+    mass_source={"elements": True, "added_masses": True, "patterns": [{"pattern": "D", "scale": f2}]}),
+    {"kind": "analytical", "source": "One mass on a cantilever, in SI: half of the bar's mass and half of its load reach the free joint",
+     "derivation": ["m = rho A L/2 + m_added + f (w + gamma A) L/(2 g), with g = 9.80665 m/s2 in SI",
+                    "the load is uniform, so each end takes half", "T = 2 pi sqrt(m/k)"]}, [
+    exp("modal_period", "M", "1", "", 2 * math.pi * math.sqrt(mq2 * L_si**3 / (3 * E_si * I3_si)), "s"),
+    exp("modal_period", "M", "2", "", 2 * math.pi * math.sqrt(mq2 * L_si**3 / (3 * E_si * I2_si)), "s"),
+    exp("modal_period", "M", "3", "", 2 * math.pi * math.sqrt(mq2 * L_si / (E_si * A_si)), "s"),
+], tol=MOD_TOL)
+
+# A slab on four springs: the area load, and a spectrum on the mass it gives.
+qq3, ax3, ay3, kq3, sa3 = 5000.0, 4.0, 3.0, 1.0e6, 1.5
+mq3 = qq3 * ax3 * ay3 / 4 / GRAV
+wq3 = math.sqrt(kq3 / mq3)
+RUZ = [True, True, False, True, True, True]
+jq3 = [JS(n_, x_, y_, 0, RUZ, [0, 0, kq3, 0, 0, 0]) for n_, x_, y_ in
+       [("A", 0, 0), ("B", ax3, 0), ("C", ax3, ay3), ("D", 0, ay3)]]
+write("V-MASS-003", "Mass source: area load on a slab on springs, with a spectrum", ["F07-001", "F09-001", "F10-001"], model(
+    "V-MASS-003 slab on springs",
+    jq3, [], [], [{"name": "Q"}],
+    materials=[{"name": "M", "e": E, "nu": NU, "unit_weight": 0.0}],
+    area_sections=[dict(name="SH", material="M", thickness=0.2)],
+    areas=[{"name": "S1", "section": "SH", "joints": ["A", "B", "C", "D"]}],
+    area_loads=[{"pattern": "Q", "area": "S1", "direction": "Gravity", "value": qq3}],
+    spectra=[{"name": "F", "points": [[0.0, sa3], [100.0, sa3]]}],
+    cases=[{"type": "Modal", "name": "M", "modes": 1},
+           {"type": "ResponseSpectrum", "name": "RZ", "modal_case": "M", "function": "F", "direction": "Z", "scale": GRAV}],
+    schema=7, mass_source={"elements": False, "added_masses": False, "patterns": [{"pattern": "Q", "scale": 1.0}]}),
+    {"kind": "analytical", "source": "One rigid mode on equal springs, with a quarter of the load at each joint",
+     "derivation": ["m = q A/(4 g) per joint", "T = 2 pi sqrt(m/k)", "u = Sa/w^2 for a flat spectrum: Sa = 1.5 g"]}, [
+    exp("modal_period", "M", "1", "", 2 * math.pi / wq3, "s"),
+    exp("modal_mass_ratio", "M", "1", "Z", 1.0, "1"),
+    exp("joint_displacement", "RZ", "A", "UZ", sa3 * GRAV / wq3**2, "m"),
+    exp("joint_displacement", "RZ", "C", "UZ", sa3 * GRAV / wq3**2, "m"),
+], tol=MOD_TOL)
+
+write("V-MASS-004", "Mass source: an upward load is negative mass, so the modes are refused and the static case runs", ["F07-001"], mass_model1([
+    {"pattern": "W1", "joint": "B", "values": [0, 0, W1, 0, 0, 0]},
+], "V-MASS-004 upward load"), {"kind": "analytical", "source": "Negative mass has no meaning: the case must end in error and say why",
+    "derivation": ["the static case is independent of the source: UZ = P L^3/(3 E I33)"]}, [
+    exp("joint_displacement", "S", "B", "UZ", W1 * Lq1**3 / (3 * E * K2["i33"]), "m"),
+], expected_status=[{"case": "M", "completion": "error", "physical_status": "indeterminate", "message_contains": "negative mass"}], tol=MOD_TOL)
+
+# ---------------------------------------------------------------- auto seismic
+# Lateral load from a coefficient: V = C W, W = g sum(m), F_i = V m_i h_i^k / sum(m h^k),
+# h from the lowest joint (decision 0024). A cantilever column with lumped masses
+# is statically determinate, so the forces show in the reactions and in the
+# deflections of a cantilever under point loads.
+EI_c = dict(SEC, name="C", as2=0.0, as3=0.0)
+hs = [0.0, 3.0, 6.0, 10.0]
+ms = [700.0, 2000.0, 1500.0, 1000.0]   # the base mass counts in W, with no force
+
+
+def seismic_forces(masses, heights, c, k):
+    low = min(heights)
+    w = GRAV * sum(masses)
+    share = [m_ * (h_ - low)**k if h_ > low else 0.0 for m_, h_ in zip(masses, heights)]
+    return [c * w * s_ / sum(share) for s_ in share]
+
+
+def cantilever_deflection(forces, heights, z, ei):
+    """Point loads on a cantilever fixed at z = 0, deflection at height z."""
+    out = 0.0
+    for p_, a_ in zip(forces, heights):
+        if p_:
+            out += p_ * z**2 * (3 * a_ - z) / (6 * ei) if z <= a_ else p_ * a_**2 * (3 * z - a_) / (6 * ei)
+    return out
+
+
+fx1 = seismic_forces(ms, hs, 0.1, 1.0)
+fy1 = seismic_forces(ms, hs, 0.2, 2.0)
+ei1 = E * EI_c["i33"]
+write("V-SEIS-001", "Auto seismic load on a column with lumped masses, linear and quadratic with height", ["F06-010", "F07-001"], model(
+    "V-SEIS-001 seismic coefficient",
+    [JM(f"N{k_}", 0, 0, h_, FIX if k_ == 0 else None, [m_, m_, m_, 0, 0, 0]) for k_, (h_, m_) in enumerate(zip(hs, ms))],
+    [{"name": f"C{k_}", "i": f"N{k_}", "j": f"N{k_ + 1}", "section": "C"} for k_ in range(3)],
+    [EI_c],
+    [{"name": "EX", "auto_seismic": {"direction": "X", "coefficient": 0.1, "exponent": 1.0}},
+     {"name": "EY", "auto_seismic": {"direction": "Y", "coefficient": 0.2, "exponent": 2.0}}],
+    cases=[{"type": "LinearStatic", "name": "SX", "loads": [{"pattern": "EX", "scale": 1.0}]},
+           {"type": "LinearStatic", "name": "SY", "loads": [{"pattern": "EY", "scale": 1.5}]}],
+    schema=8,
+), {"kind": "analytical", "source": "Coefficient method on lumped masses; Euler-Bernoulli cantilever under point loads",
+    "derivation": ["W = g sum(m), base mass included; V = C W",
+                   "F_i = V m_i h_i^k / sum(m h^k), h from the lowest joint, so the base takes no force",
+                   "base reaction: FX = -V, MY = -sum(F h); in Y: FY = -V, MX = +sum(F h)",
+                   "deflection at z of a load P at a: P z^2 (3a - z)/(6EI) below it, P a^2 (3z - a)/(6EI) above it"]}, [
+    exp("joint_reaction", "SX", "N0", "FX", -sum(fx1), "N"),
+    exp("joint_reaction", "SX", "N0", "MY", -sum(f_ * h_ for f_, h_ in zip(fx1, hs)), "N*m"),
+    exp("joint_reaction", "SY", "N0", "FY", -1.5 * sum(fy1), "N"),
+    exp("joint_reaction", "SY", "N0", "MX", 1.5 * sum(f_ * h_ for f_, h_ in zip(fy1, hs)), "N*m"),
+    *[exp("joint_displacement", "SX", f"N{k_}", "UX", cantilever_deflection(fx1, hs, hs[k_], ei1), "m") for k_ in (1, 2, 3)],
+    *[exp("joint_displacement", "SY", f"N{k_}", "UY", 1.5 * cantilever_deflection(fy1, hs, hs[k_], ei1), "m") for k_ in (1, 2, 3)],
+])
+
+# The mass from a mass source with a load pattern, and its share at both ends of
+# a loaded arm: the arm takes half its load at its tip, which is also loaded.
+Hc, La, Pd, wd = 4.0, 2.0, 30_000.0, 6_000.0
+m_top = (Pd + wd * La / 2) / GRAV
+m_tip = (wd * La / 2) / GRAV
+_, f_top, f_tip = seismic_forces([0.0, m_top, m_tip], [0.0, Hc, Hc], 0.15, 1.5)
+V2 = f_top + f_tip
+write("V-SEIS-002", "Auto seismic load on the mass of a mass source, with gravity in the same case", ["F06-010", "F07-001"], model(
+    "V-SEIS-002 mass from loads",
+    [J("A", 0, 0, 0, FIX), J("B", 0, 0, Hc), J("T", La, 0, Hc)],
+    [{"name": "COL", "i": "A", "j": "B", "section": "C"}, {"name": "ARM", "i": "B", "j": "T", "section": "C"}],
+    [EI_c], [{"name": "D"}, {"name": "EX", "auto_seismic": {"direction": "X", "coefficient": 0.15, "exponent": 1.5}}],
+    joint_loads=[{"pattern": "D", "joint": "B", "values": [0, 0, -Pd, 0, 0, 0]}],
+    frame_loads=[{"pattern": "D", "frame": "ARM", "load": {"kind": "Uniform", "direction": "Gravity", "value": wd}}],
+    materials=[{"name": "STEEL", "e": E, "nu": NU, "unit_weight": 0.0, "mass_density": 7850.0}],
+    cases=[{"type": "LinearStatic", "name": "S", "loads": [{"pattern": "D", "scale": 1.0}, {"pattern": "EX", "scale": 1.0}]}],
+    schema=8, mass_source={"elements": False, "added_masses": False, "patterns": [{"pattern": "D", "scale": 1.0}]},
+), {"kind": "analytical", "source": "Coefficient method on the mass of the load pattern D; the column is a cantilever",
+    "derivation": ["m = downward load / g at each joint: the arm load splits in halves, the column top adds P",
+                   "both joints at the same height: F = V m / sum(m), whatever k",
+                   "reactions: FX = -V, FZ = P + w L",
+                   "UX at the top = V H^3/(3 EI) + M H^2/(2 EI), M = w L^2/2 from the arm; the arm takes its force axially"]}, [
+    exp("joint_reaction", "S", "A", "FX", -V2, "N"),
+    exp("joint_reaction", "S", "A", "FZ", Pd + wd * La, "N"),
+    exp("joint_displacement", "S", "B", "UX",
+        V2 * Hc**3 / (3 * E * EI_c["i33"]) + wd * La**2 / 2 * Hc**2 / (2 * E * EI_c["i33"]), "m"),
+])
+
+# With no mass above the base there is no lateral load: the case says so, and
+# the other cases still run.
+write("V-SEIS-003", "Auto seismic load with no mass above the base: an error that says why", ["F06-010"], model(
+    "V-SEIS-003 no mass",
+    [JM("A", 0, 0, 0, FIX, [500.0, 500.0, 500.0, 0, 0, 0]), J("B", 0, 0, Hc)],
+    [{"name": "COL", "i": "A", "j": "B", "section": "C"}],
+    [EI_c], [{"name": "P"}, {"name": "EX", "auto_seismic": {"direction": "X", "coefficient": 0.1, "exponent": 1.0}}],
+    joint_loads=[{"pattern": "P", "joint": "B", "values": [1000.0, 0, 0, 0, 0, 0]}],
+    cases=[{"type": "LinearStatic", "name": "SX", "loads": [{"pattern": "EX", "scale": 1.0}]},
+           {"type": "LinearStatic", "name": "S", "loads": [{"pattern": "P", "scale": 1.0}]}],
+    schema=8,
+), {"kind": "analytical", "source": "The only mass is at the base, where h = 0: sum(m h^k) = 0 and the load is undefined",
+    "derivation": ["the other case is a cantilever: UX = P H^3/(3 EI)"]}, [
+    exp("joint_displacement", "S", "B", "UX", 1000.0 * Hc**3 / (3 * E * EI_c["i33"]), "m"),
+], expected_status=[{"case": "SX", "completion": "error", "physical_status": "indeterminate", "message_contains": "no mass along X"}])
+
+# ---------------------------------------------------------------- P-Delta
+Lp, Hp, Pp = 5.0, 1000.0, 500_000.0
+EI_p = E * I
+kp = math.sqrt(Pp / EI_p)
+w_pd = Hp / (Pp * kp) * (math.tan(kp * Lp) - kp * Lp)
+rot_pd = Hp / Pp * (1.0 / math.cos(kp * Lp) - 1.0)
+M0_pd = Hp * math.tan(kp * Lp) / kp
+w_lin = Hp * Lp**3 / (3 * EI_p)
+rot_lin = Hp * Lp**2 / (2 * EI_p)
+uz_ax = -Pp * Lp / (E * SEC["area"])
+write("V-PD-001", "P-Delta cantilever column: axial compression plus lateral load against the beam-column solution", ["F08-005", "F08-001", "F18"], model(
+    "V-PD-001 P-Delta cantilever",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lp)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 32}}],
+    [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [Hp, 0.0, -Pp, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"},
+    ],
+    schema=9,
+), {"kind": "analytical", "source": "Beam-column with constant axial compression and a tip lateral load (Euler-Bernoulli, no shear), exact stability functions",
+    "derivation": ["EI w'''' + P w'' = 0, k^2 = P/(EI)",
+                   "tip deflection H (tan(kL) - kL)/(P k), tip rotation H (sec(kL) - 1)/P",
+                   "base moment -H tan(kL)/k = -(H L + P w(L)); reactions FX = -H, FZ = P",
+                   "linear case: H L^3/(3 EI), H L^2/(2 EI), axial shortening -P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "T", "UX", w_lin, "m"),
+    exp("joint_displacement", "LIN", "T", "UZ", uz_ax, "m"),
+    exp("joint_displacement", "LIN", "T", "RY", rot_lin, "rad"),
+    exp("joint_reaction", "LIN", "A", "FX", -Hp, "N"),
+    exp("joint_reaction", "LIN", "A", "FZ", Pp, "N"),
+    exp("joint_reaction", "LIN", "A", "MY", -Hp * Lp, "N*m"),
+    exp("joint_displacement", "PD", "T", "UX", w_pd, "m"),
+    exp("joint_displacement", "PD", "T", "UZ", uz_ax, "m"),
+    exp("joint_displacement", "PD", "T", "RY", rot_pd, "rad"),
+    exp("joint_reaction", "PD", "A", "FX", -Hp, "N"),
+    exp("joint_reaction", "PD", "A", "FZ", Pp, "N"),
+    exp("joint_reaction", "PD", "A", "MY", -M0_pd, "N*m"),
+])
+
+Pcr_p = math.pi**2 * EI_p / (4 * Lp**2)
+P_over = 1.5 * Pcr_p
+write("V-PD-002", "P-Delta beyond the Euler load: the geometric stiffness loses positive definiteness", ["F08-005"], model(
+    "V-PD-002 P-Delta buckling limit",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lp)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 16}}],
+    [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [0.0, 0.0, -P_over, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"},
+    ],
+    schema=9,
+), {"kind": "analytical", "source": "Euler buckling load of a fixed-free column P_cr = pi^2 EI/(4 L^2); a load above it makes the tangent stiffness indefinite",
+    "derivation": ["P = 1.5 P_cr > P_cr: the P-Delta stiffness K_e + K_g is not positive definite",
+                   "the linear case still solves: UZ = -P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "T", "UZ", -P_over * Lp / (E * SEC["area"]), "m"),
+], expected_status=[{"case": "PD", "completion": "partial", "physical_status": "physical_limit", "message_contains": "positive definite"}])
+
+# ---------------------------------------------------------------- material nonlinearity (fiber sections)
+Anl, Lnl, fynl, bnl = 1e-3, 2.0, 250e6, 0.01
+a_nl = 0.02
+fib_bar = [{"area": Anl / 4.0, "y": y, "z": z} for y in (-a_nl, a_nl) for z in (-a_nl, a_nl)]
+Fy_nl = fynl * Anl
+Pnl = 400_000.0
+uy_nl = fynl / E * Lnl
+kpost_nl = bnl * E * Anl / Lnl
+u_nl = uy_nl + (Pnl - Fy_nl) / kpost_nl
+u_lin_nl = Pnl * Lnl / (E * Anl)
+write("V-NL-001", "Bilinear uniaxial material in a fiber bar: elastic, yield and hardening against the closed form", ["F12-001", "F12-002"], model(
+    "V-NL-001 bilinear fiber bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lnl, 0, 0)],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_bar}], [{"name": "L"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "L", "joint": "2", "values": [Pnl, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "L", "scale": 1.0}],
+         "geometric": "None", "steps": 8, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=10,
+), {"kind": "analytical", "source": "Bilinear kinematic-hardening uniaxial bar under constant axial force, closed form",
+    "derivation": ["yield strain ey = fy/E and yield force Fy = fy A",
+                   "for P > Fy: u = ey L + (P - Fy)/(b E A / L)",
+                   "linear case: u = P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "2", "UX", u_lin_nl, "m"),
+    exp("joint_reaction", "LIN", "1", "FX", -Pnl, "N"),
+    exp("joint_displacement", "NL", "2", "UX", u_nl, "m"),
+    exp("joint_reaction", "NL", "1", "FX", -Pnl, "N"),
+])
+
+depth_nl, width_nl, Lb = 0.3, 0.2, 2.0
+ny_nl, nz_nl = 20, 4
+dy_nl, dz_nl = depth_nl / ny_nl, width_nl / nz_nl
+fib_bend = []
+for iy in range(ny_nl):
+    y = -depth_nl / 2 + (iy + 0.5) * dy_nl
+    for iz in range(nz_nl):
+        z = -width_nl / 2 + (iz + 0.5) * dz_nl
+        fib_bend.append({"area": dy_nl * dz_nl, "y": y, "z": z})
+kappa_nl = 0.02
+
+
+def stress_nl(eps):
+    ey = fynl / E
+    if abs(eps) <= ey:
+        return E * eps
+    return math.copysign(fynl + bnl * E * (abs(eps) - ey), eps)
+
+
+M3_nl = sum(-f["y"] * stress_nl(-f["y"] * kappa_nl) * f["area"] for f in fib_bend)
+I33_nl = sum(f["area"] * f["y"] ** 2 for f in fib_bend)
+kappa_lin_nl = M3_nl / (E * I33_nl)
+uz_nl = kappa_nl * Lb**2 / 2
+ry_nl = -kappa_nl * Lb
+write("V-NL-002", "Fiber section under a constant end moment: distributed plasticity against the fiber sum", ["F12-001", "F12-002"], model(
+    "V-NL-002 fiber cantilever pure bending",
+    [J("1", 0, 0, 0, FIX), J("2", Lb, 0, 0)],
+    [{"name": "BEAM", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-4, "fibers": fib_bend}], [{"name": "L"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "L", "joint": "2", "values": [0.0, 0.0, 0.0, 0.0, -M3_nl, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "L", "scale": 1.0}],
+         "geometric": "None", "steps": 10, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=10,
+), {"kind": "analytical", "source": "Fiber section under constant end moment: independent fiber sum in tools/gen_cases.py, constant curvature Euler-Bernoulli",
+    "derivation": ["fiber strain eps = -y kappa3; bilinear stress from fy, E, b",
+                   "M3 = sum(-y sigma A); a cantilever under a constant moment has constant curvature",
+                   "tip UZ = kappa L^2/2 and RY = -kappa L; linear case kappa = M3/(E I33)"]}, [
+    exp("joint_displacement", "LIN", "2", "UZ", kappa_lin_nl * Lb**2 / 2, "m"),
+    exp("joint_displacement", "LIN", "2", "RY", -kappa_lin_nl * Lb, "rad"),
+    exp("joint_reaction", "LIN", "1", "MY", M3_nl, "N*m"),
+    exp("joint_displacement", "NL", "2", "UZ", uz_nl, "m"),
+    exp("joint_displacement", "NL", "2", "RY", ry_nl, "rad"),
+    exp("joint_reaction", "NL", "1", "MY", M3_nl, "N*m"),
+])
+
+# ---------------------------------------------------------------- tension/compression-only bars (decision 0031)
+Atc, Ltc, Ptc = 0.01, 2.0, 100_000.0
+utc = Ptc * Ltc / (2 * E * Atc)
+write("V-TC-001", "Tension-only and compression-only bars in parallel: active-set iteration against the closed form", ["F04-009"], model(
+    "V-TC-001 tension/compression-only bars",
+    [J("A", 0, 0, 0, FIX), J("B", Ltc, 0, 0)],
+    [{"name": "E", "i": "A", "j": "B", "section": "B"},
+     {"name": "T", "i": "A", "j": "B", "section": "B", "tension_only": True},
+     {"name": "C", "i": "A", "j": "B", "section": "B", "compression_only": True}],
+    [SEC], [{"name": "TENS"}, {"name": "COMP"}],
+    joint_loads=[{"pattern": "TENS", "joint": "B", "values": [Ptc, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "B", "values": [-Ptc, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}], "geometric": "None"},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}], "geometric": "None"},
+    ],
+    schema=11,
+), {"kind": "analytical", "source": "Parallel axial bars with the same EA/L: the tension-only and compression-only bars switch off in the forbidden sign, closed form",
+    "derivation": ["EA/L = E A / L; under tension the elastic and tension-only bars share P: u = P/(2 EA/L), N = P/2 each; the compression-only bar is slack",
+                   "under compression the elastic and compression-only bars share P: u = -P/(2 EA/L), N = -P/2 each; the tension-only bar is slack"]}, [
+    exp("joint_displacement", "T", "B", "UX", utc, "m"),
+    exp("joint_reaction", "T", "A", "FX", -Ptc, "N"),
+    exp("frame_station", "T", "E", "P", Ptc / 2, "N", 0.5),
+    exp("frame_station", "T", "T", "P", Ptc / 2, "N", 0.5),
+    exp("frame_station", "T", "C", "P", 0.0, "N", 0.5),
+    exp("joint_displacement", "C", "B", "UX", -utc, "m"),
+    exp("joint_reaction", "C", "A", "FX", Ptc, "N"),
+    exp("frame_station", "C", "E", "P", -Ptc / 2, "N", 0.5),
+    exp("frame_station", "C", "T", "P", 0.0, "N", 0.5),
+    exp("frame_station", "C", "C", "P", -Ptc / 2, "N", 0.5),
+])
+
+# ---------------------------------------------------------------- OOFEM isoasymm1d asymmetric elastic (decision 0032)
+Ect, Ett, mat_m = 10e9, 30e9, 15.0
+Amat, Lmat = 0.01, 2.0
+a_mat = 0.02
+fib_mat = [{"area": Amat / 4.0, "y": y, "z": z} for y in (-a_mat, a_mat) for z in (-a_mat, a_mat)]
+
+
+def stress_isoasymm1d(eps, ec=Ect, et=Ett, m=mat_m):
+    x = m * eps
+    ax = abs(x)
+    log_cosh = ax + math.log(0.5 * (1.0 + math.exp(-2.0 * ax)))
+    return 0.5 * (et - ec) * (log_cosh / m) + eps * 0.5 * (ec + et)
+
+
+def strain_for_stress(target):
+    lo, hi = -1.0, 1.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if stress_isoasymm1d(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+Pmat = 100_000.0
+eps_t_mat = strain_for_stress(Pmat / Amat)
+eps_c_mat = strain_for_stress(-Pmat / Amat)
+write("V-MAT-001", "OOFEM isoasymm1d asymmetric elastic material in a fiber bar: tension and compression against the closed-form law", ["F12-001"], model(
+    "V-MAT-001 OOFEM asymmetric elastic bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lmat, 0, 0)],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_mat}], [{"name": "TENS"}, {"name": "COMP"}],
+    materials=[{"name": "S", "e": Ect, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "AsymmetricElastic", "tension_modulus": Ett, "smoothing": mat_m}}],
+    joint_loads=[{"pattern": "TENS", "joint": "2", "values": [Pmat, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "2", "values": [-Pmat, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 5, "max_iterations": 50, "tolerance": 1e-11},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 5, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=11,
+), {"kind": "analytical", "source": "OOFEM IsotropicAsymmetric1DMaterial (isoasymm1d) formula: stress = 0.5(Et-Ec) ln(cosh(m eps))/m + 0.5(Ec+Et) eps; strain by bisection in tools/gen_cases.py",
+    "derivation": ["uniform axial strain in the fiber bar: u = eps L, reaction = -P",
+                   "tension and compression use the same smooth asymmetric law; moduli Ec=10 GPa, Et=30 GPa, m=15"]}, [
+    exp("joint_displacement", "T", "2", "UX", eps_t_mat * Lmat, "m"),
+    exp("joint_reaction", "T", "1", "FX", -Pmat, "N"),
+    exp("joint_displacement", "C", "2", "UX", eps_c_mat * Lmat, "m"),
+    exp("joint_reaction", "C", "1", "FX", Pmat, "N"),
+])
+
+# ---------------------------------------------------------------- zero I22 and J section (2D frame)
+Lz0, Pz0 = 4.0, 10_000.0
+Z2D = {"name": "B", "material": "STEEL", "area": 0.01, "i33": 1e-4, "i22": 0.0, "j": 0.0}
+write("V-ZERO-001", "Section with zero I22 and J in a 2D frame: out-of-plane DOFs restrained, in-plane cantilever response", ["F02-001"], model(
+    "V-ZERO-001 zero I22 and J",
+    [J("A", 0, 0, 0, FIX), J("B", Lz0, 0, 0, [False, True, False, True, False, True])],
+    [{"name": "BEAM", "i": "A", "j": "B", "section": "B"}],
+    [Z2D], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "B", "values": [0.0, 0.0, -Pz0, 0.0, 0.0, 0.0]}],
+    schema=11,
+), {"kind": "analytical", "source": "Euler-Bernoulli cantilever in the 1-2 plane with I22 = J = 0 and out-of-plane DOFs restrained",
+    "derivation": ["I22 and J only affect out-of-plane bending and torsion, both restrained",
+                   "UZ = -P L^3/(3 E I33), RY = P L^2/(2 E I33), base FZ = P, MY = -P L"]}, [
+    exp("joint_displacement", "LC1", "B", "UZ", -Pz0 * Lz0**3 / (3 * E * Z2D["i33"]), "m"),
+    exp("joint_displacement", "LC1", "B", "RY", Pz0 * Lz0**2 / (2 * E * Z2D["i33"]), "rad"),
+    exp("joint_reaction", "LC1", "A", "FZ", Pz0, "N"),
+    exp("joint_reaction", "LC1", "A", "MY", -Pz0 * Lz0, "N*m"),
 ])
 
 print("cases written to", ROOT)

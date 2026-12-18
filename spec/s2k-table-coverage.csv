@@ -8,9 +8,18 @@ MATERIAL PROPERTIES 02 - BASIC MECHANICAL PROPERTIES,*,pending,specified,specifi
 FRAME SECTION PROPERTIES 01 - GENERAL,*,pending,specified,specified,F02-001/F02-002,specified,
 FRAME SECTION ASSIGNMENTS,*,pending,specified,specified,F01-002,specified,
 FRAME LOCAL AXES ASSIGNMENTS 1 - TYPICAL,*,pending,specified,specified,F02-008,specified,
-LOAD PATTERN DEFINITIONS,*,pending,specified,specified,F06-001/F06-005,specified,
+LOAD PATTERN DEFINITIONS,*,pending,specified,specified,F06-001/F06-005,specified,AutoLoad: solo None y USER COEFF (decisión 0024)
+AUTO SEISMIC - USER COEFFICIENT,*,pending,implemented,specified,F06-010,partial,"X o Y, sin UserZ; excentricidad solo sin diafragmas, y se deja fuera con nota; decisión 0024"
+AUTO SEISMIC LOADS TO JOINTS,*,pending,n/a,n/a,F06-010,n/a,Fuerzas calculadas por el programa de origen: se ignoran y se recalculan (decisión 0024)
+AUTO COMBINATION OPTION DATA 01 - GENERAL,*,pending,implemented,specified,F16-*,partial,Solo AutoGen=No; decisión 0024
 JOINT LOADS - FORCE,*,pending,specified,specified,F06-002,specified,
 FRAME LOADS - DISTRIBUTED,*,pending,specified,specified,F06-003/F06-006,specified,
 FRAME LOADS - POINT,*,pending,specified,specified,F06-004,specified,
 LOAD CASE DEFINITIONS,*,pending,specified,specified,F08-001,specified,
 COMBINATION DEFINITIONS,*,pending,specified,specified,F16-*,specified,
+MASS SOURCE,*,pending,implemented,specified,F07-001,partial,"Solo la de por defecto; decisión 0022"
+JOINT ADDED MASS ASSIGNMENTS,*,pending,implemented,specified,F07-001,partial,Ejes globales; decisión 0022
+CASE - MODAL 1 - GENERAL,*,pending,implemented,specified,F09-001,partial,Solo Eigen sin desplazamiento; decisión 0022
+CASE - RESPONSE SPECTRUM 1 - GENERAL,*,pending,implemented,specified,F10-001,partial,CQC y SRSS; decisión 0022
+CASE - RESPONSE SPECTRUM 2 - LOAD ASSIGNMENTS,*,pending,implemented,specified,F10-001,partial,Una dirección global; decisión 0022
+FUNCTION - RESPONSE SPECTRUM - USER,*,pending,implemented,specified,F10-001,partial,Mismo amortiguamiento que el caso; decisión 0022

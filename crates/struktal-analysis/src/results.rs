@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 1;
+pub const RESULTS_SCHEMA_VERSION: u32 = 3;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
@@ -37,7 +37,19 @@ pub struct Manifest {
     /// Present when the stiffness is singular: null-space analysis.
     #[serde(default)]
     pub stability: Option<StabilityReport>,
+    /// Frames that the analysis subdivided (decision 0015).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analysis_mesh: Vec<MeshedFrame>,
     pub messages: Vec<String>,
+}
+
+/// Provenance of a subdivided frame: its pieces, from end I to end J.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshedFrame {
+    pub frame: String,
+    pub pieces: Vec<String>,
+    /// Joints between the pieces, generated or existing.
+    pub joints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +125,116 @@ pub struct CaseResult {
     pub joints: Vec<JointResult>,
     pub frames: Vec<FrameResult>,
     pub checks: Option<Checks>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<AreaResult>,
+    /// Present in modal cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal: Option<ModalResult>,
+    /// Present in envelopes, which have no `joints` or `frames` of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<Envelope>,
+    /// Present in nonlinear static cases (decision 0028).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<NonlinearResult>,
+}
+
+/// Convergence record of a nonlinear static case (decision 0028).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NonlinearResult {
+    /// "none" or "p_delta".
+    pub geometric: String,
+    /// Iterations performed, including the initial elastic solve (1 when
+    /// there is no geometric nonlinearity).
+    pub iterations: u32,
+    /// Relative L2 change of the free displacements in the last P-Delta
+    /// iteration, or relative residual of the last material iteration.
+    pub relative_change: f64,
+    pub converged: bool,
+    /// Equal load increments applied (1 unless material nonlinearity stepped).
+    #[serde(default = "NonlinearResult::one")]
+    pub steps: u32,
+}
+
+impl NonlinearResult {
+    fn one() -> u32 {
+        1
+    }
+}
+
+/// Natural modes (decision 0020). Components [X, Y, Z] are the global directions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalResult {
+    /// Mass that moves with a unit base translation, per direction.
+    pub total_mass: [f64; 3],
+    pub modes: Vec<ModeResult>,
+    pub iterations: usize,
+    /// Rayleigh quotient of a vector kept clear of the modes found: below the
+    /// highest eigenvalue, a mode would have been missed.
+    pub missed_mode_probe: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModeResult {
+    pub period: f64,
+    pub frequency: f64,
+    pub omega: f64,
+    /// Γ = φᵀ M r, with φ M-normalized.
+    pub participation: [f64; 3],
+    /// Γ² over the total mass.
+    pub mass_ratio: [f64; 3],
+    pub cumulative_mass_ratio: [f64; 3],
+    pub residual: f64,
+    /// M-normalized, one vector per joint, in the order of `joints`.
+    pub shape: Vec<[f64; 6]>,
+}
+
+pub const AREA_COMPONENTS: [&str; 8] = ["F11", "F22", "F12", "M11", "M22", "M12", "V13", "V23"];
+
+/// Section forces per unit length in the area's local axes, at its center and
+/// at its corners, in the order of its joints (decision 0019).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AreaResult {
+    pub area: String,
+    pub center: [f64; 8],
+    pub corners: Vec<[f64; 8]>,
+}
+
+/// Maximum and minimum per component, with the term that governs each one.
+/// In a tie the first term in the combination governs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bounds {
+    pub max: [f64; 6],
+    pub max_case: [String; 6],
+    pub min: [f64; 6],
+    pub min_case: [String; 6],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    pub joints: Vec<JointBounds>,
+    pub frames: Vec<FrameBounds>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JointBounds {
+    pub joint: String,
+    pub displacement: Bounds,
+    pub reaction: Option<Bounds>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameBounds {
+    pub frame: String,
+    pub stations: Vec<StationBounds>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StationBounds {
+    pub x: f64,
+    pub rel: f64,
+    pub actions: Bounds,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +243,9 @@ pub struct JointResult {
     pub displacement: [f64; 6],
     /// Present only for joints with at least one restrained component.
     pub reaction: Option<[f64; 6]>,
+    /// Created by the analysis mesh, not in the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

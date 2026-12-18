@@ -57,8 +57,9 @@ impl std::error::Error for LoadError {}
 /// Reads a model from JSON, checking the schema version before the body.
 /// Migrations: v1 → v2 adds `as2 = as3 = 0` (no shear deformation, the v1
 /// behavior); v2 → v3 adds no offsets, constraints, springs or imposed
-/// displacements; v3 → v4 only adds load kinds. Missing fields already default
-/// to that, so only the version number changes.
+/// displacements; v3 → v4 only adds load kinds; v4 → v5 adds no subdivision;
+/// v5 → v6 only allows areas of three joints; v6 → v7 only adds a mass source.
+/// Missing fields already default to that, so only the version number changes.
 pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
     let raw: serde_json::Value = serde_json::from_str(text).map_err(LoadError::Parse)?;
     let ver = raw.get("schema_version").and_then(|v| v.as_u64()).ok_or(LoadError::MissingSchemaVersion)?;
@@ -91,6 +92,88 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
             .and_then(|v| v.as_array())
             .is_some_and(|joints| joints.iter().any(|j| j.get("springs").is_some()));
         if has_offsets || has_springs || raw.get("constraints").is_some() || raw.get("joint_displacements").is_some() {
+            return Err(LoadError::UnsupportedSchema { found: ver });
+        }
+    }
+    if ver < 7 && raw.get("mass_source").is_some() {
+        return Err(LoadError::UnsupportedSchema { found: ver });
+    }
+    let has_auto_seismic = raw
+        .get("load_patterns")
+        .and_then(|v| v.as_array())
+        .is_some_and(|patterns| patterns.iter().any(|p| p.get("auto_seismic").is_some()));
+    if ver < 8 && has_auto_seismic {
+        return Err(LoadError::UnsupportedSchema { found: ver });
+    }
+    let has_nonlinear = raw
+        .get("load_cases")
+        .and_then(|v| v.as_array())
+        .is_some_and(|cases| cases.iter().any(|c| c.get("type").and_then(|t| t.as_str()) == Some("NonlinearStatic")));
+    if ver < 9 && has_nonlinear {
+        return Err(LoadError::UnsupportedSchema { found: ver });
+    }
+    let has_nonlinear_material = raw
+        .get("materials")
+        .and_then(|v| v.as_array())
+        .is_some_and(|items| items.iter().any(|m| m.get("nonlinear").is_some()));
+    let has_fibers = raw
+        .get("sections")
+        .and_then(|v| v.as_array())
+        .is_some_and(|secs| secs.iter().any(|s| s.get("fibers").is_some()));
+    let has_steps = raw.get("load_cases").and_then(|v| v.as_array()).is_some_and(|cases| {
+        cases
+            .iter()
+            .any(|c| c.get("type").and_then(|t| t.as_str()) == Some("NonlinearStatic") && c.get("steps").is_some())
+    });
+    if ver < 10 && (has_nonlinear_material || has_fibers || has_steps) {
+        return Err(LoadError::UnsupportedSchema { found: ver });
+    }
+    let has_tc = raw.get("frames").and_then(|v| v.as_array()).is_some_and(|frames| {
+        frames.iter().any(|f| f.get("tension_only").is_some() || f.get("compression_only").is_some())
+    });
+    let has_asymmetric = raw.get("materials").and_then(|v| v.as_array()).is_some_and(|items| {
+        items.iter().any(|m| {
+            m.get("nonlinear").and_then(|n| n.get("kind")).and_then(|k| k.as_str()) == Some("AsymmetricElastic")
+        })
+    });
+    if ver < 11 && (has_tc || has_asymmetric) {
+        return Err(LoadError::UnsupportedSchema { found: ver });
+    }
+    if ver < 6 {
+        let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
+            areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
+        });
+        if has_triangle {
+            return Err(LoadError::UnsupportedSchema { found: ver });
+        }
+    }
+    if ver < 5 {
+        let has_auto_mesh = raw
+            .get("frames")
+            .and_then(|v| v.as_array())
+            .is_some_and(|frames| frames.iter().any(|f| f.get("auto_mesh").is_some()));
+        let has_envelope = raw
+            .get("combinations")
+            .and_then(|v| v.as_array())
+            .is_some_and(|combos| combos.iter().any(|c| c.get("type").and_then(|t| t.as_str()) == Some("Envelope")));
+        let has_shape = raw
+            .get("sections")
+            .and_then(|v| v.as_array())
+            .is_some_and(|secs| secs.iter().any(|s| s.get("shape").is_some() || s.get("neglect_shear").is_some()));
+        let has_areas = ["area_sections", "areas", "area_loads"].iter().any(|k| raw.get(*k).is_some());
+        let has_dynamics = raw.get("response_spectra").is_some()
+            || raw.get("load_cases").and_then(|v| v.as_array()).is_some_and(|cases| {
+                cases.iter().any(|c| c.get("type").and_then(|t| t.as_str()) != Some("LinearStatic"))
+            })
+            || raw
+                .get("materials")
+                .and_then(|v| v.as_array())
+                .is_some_and(|ms| ms.iter().any(|x| x.get("mass_density").is_some()))
+            || raw
+                .get("joints")
+                .and_then(|v| v.as_array())
+                .is_some_and(|js| js.iter().any(|x| x.get("added_mass").is_some()));
+        if has_auto_mesh || has_envelope || has_shape || has_areas || has_dynamics {
             return Err(LoadError::UnsupportedSchema { found: ver });
         }
     }
@@ -176,12 +259,300 @@ fn check_finite(v: f64, entity: &str, field: &str, issues: &mut Vec<Issue>) {
     }
 }
 
+/// Replaces each parametric shape by the properties it gives. The snapshot is
+/// the analytical model: a shape and its properties are the same section there.
+fn derive_section_properties(m: &mut Model, issues: &mut Vec<Issue>) {
+    for s in &mut m.sections {
+        let e = format!("section {}", s.name);
+        if s.shape.is_some() && s.fibers.is_some() {
+            issues.push(issue(&e, "fibers", "cannot be given together with a shape"));
+            continue;
+        }
+        if let Some(shape) = s.shape.take() {
+            if s.neglect_shear {
+                // Consumed below: a shape always defines its shear areas.
+            }
+            for (field, v) in
+                [("area", s.area), ("i33", s.i33), ("i22", s.i22), ("j", s.j), ("as2", s.as2), ("as3", s.as3)]
+            {
+                if v != 0.0 {
+                    issues.push(issue(&e, field, "given together with a shape, which already defines it"));
+                }
+            }
+            let dims = shape.dimensions();
+            for (field, v) in &dims {
+                check_positive(*v, &e, &format!("shape.{field}"), issues);
+            }
+            if dims.iter().any(|(_, v)| !v.is_finite() || *v <= 0.0) {
+                continue;
+            }
+            if let Some(why) = shape.geometry_issue() {
+                issues.push(issue(&e, "shape", why));
+                continue;
+            }
+            let p = shape.properties();
+            (s.area, s.i33, s.i22, s.j) = (p.area, p.i33, p.i22, p.j);
+            (s.as2, s.as3) = if s.neglect_shear { (0.0, 0.0) } else { (p.as2, p.as3) };
+            s.neglect_shear = false;
+            continue;
+        }
+        if s.neglect_shear {
+            issues.push(issue(&e, "neglect_shear", "only applies to a section with a shape"));
+        }
+        let Some(fibers) = &s.fibers else { continue };
+        if fibers.is_empty() {
+            issues.push(issue(&e, "fibers", "needs at least one fiber"));
+            continue;
+        }
+        let mut valid = true;
+        for (k, f) in fibers.iter().enumerate() {
+            let fe = format!("fibers[{k}]");
+            check_positive(f.area, &e, &format!("{fe}.area"), issues);
+            check_finite(f.y, &e, &format!("{fe}.y"), issues);
+            check_finite(f.z, &e, &format!("{fe}.z"), issues);
+            if !f.area.is_finite() || f.area <= 0.0 || !f.y.is_finite() || !f.z.is_finite() {
+                valid = false;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let mut a = 0.0;
+        let mut sy = 0.0;
+        let mut sz = 0.0;
+        let mut i33 = 0.0;
+        let mut i22 = 0.0;
+        let mut ymax = 0.0_f64;
+        let mut zmax = 0.0_f64;
+        for f in fibers {
+            a += f.area;
+            sy += f.area * f.y;
+            sz += f.area * f.z;
+            i33 += f.area * f.y * f.y;
+            i22 += f.area * f.z * f.z;
+            ymax = ymax.max(f.y.abs());
+            zmax = zmax.max(f.z.abs());
+        }
+        if ymax > 0.0 && sy.abs() > 1e-9 * a * ymax {
+            issues.push(issue(&e, "fibers", "centroid of the fibers is not at the origin along local axis 2"));
+        }
+        if zmax > 0.0 && sz.abs() > 1e-9 * a * zmax {
+            issues.push(issue(&e, "fibers", "centroid of the fibers is not at the origin along local axis 3"));
+        }
+        for (field, given, derived) in [("area", s.area, a), ("i33", s.i33, i33), ("i22", s.i22, i22)] {
+            if given != 0.0 && (given - derived).abs() > 1e-12 * derived.abs().max(f64::MIN_POSITIVE) {
+                issues.push(issue(&e, field, "given together with fibers, which define it differently"));
+            }
+        }
+        s.area = a;
+        s.i33 = i33;
+        s.i22 = i22;
+    }
+}
+
+fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
+    for mat in &m.materials {
+        if !mat.mass_density.is_finite() || mat.mass_density < 0.0 {
+            issues.push(issue(format!("material {}", mat.name), "mass_density", "must be finite and >= 0"));
+        }
+    }
+    for j in &m.joints {
+        if j.added_mass.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            issues.push(issue(format!("joint {}", j.name), "added_mass", "must be finite and >= 0"));
+        }
+    }
+    if let Some(source) = &m.mass_source {
+        for p in &source.patterns {
+            if !m.load_patterns.iter().any(|x| x.name == p.pattern) {
+                issues.push(issue("mass_source", "patterns", format!("unknown load pattern '{}'", p.pattern)));
+            }
+            if m.load_patterns.iter().any(|x| x.name == p.pattern && x.auto_seismic.is_some()) {
+                issues.push(issue(
+                    "mass_source",
+                    "patterns",
+                    format!("'{}' is computed from the mass, so it cannot give mass", p.pattern),
+                ));
+            }
+            if !p.scale.is_finite() || p.scale < 0.0 {
+                issues.push(issue(
+                    "mass_source",
+                    "patterns",
+                    format!("scale of '{}' must be finite and >= 0", p.pattern),
+                ));
+            }
+        }
+    }
+    let functions = index_unique("response spectrum", m.response_spectra.iter().map(|f| f.name.as_str()), issues);
+    for f in &m.response_spectra {
+        let e = format!("response spectrum {}", f.name);
+        if f.points.is_empty() {
+            issues.push(issue(&e, "points", "needs at least one point"));
+        }
+        if f.points.iter().flatten().any(|v| !v.is_finite()) || f.points.iter().any(|p| p[0] < 0.0) {
+            issues.push(issue(&e, "points", "periods must be >= 0, and all values finite"));
+        }
+        if f.points.windows(2).any(|w| w[1][0] <= w[0][0]) {
+            issues.push(issue(&e, "points", "periods must be strictly increasing"));
+        }
+    }
+    for c in &m.load_cases {
+        match c {
+            LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. } => {}
+            LoadCase::Modal { name, modes } => {
+                if *modes == 0 {
+                    issues.push(issue(format!("load case {name}"), "modes", "must be at least 1"));
+                }
+            }
+            LoadCase::ResponseSpectrum { name, modal_case, function, scale, damping, .. } => {
+                let e = format!("load case {name}");
+                if !m.load_cases.iter().any(|o| o.name() == modal_case && matches!(o, LoadCase::Modal { .. })) {
+                    issues.push(issue(&e, "modal_case", format!("'{modal_case}' is not a modal case")));
+                }
+                if !functions.contains_key(function) {
+                    issues.push(issue(&e, "function", format!("unknown response spectrum '{function}'")));
+                }
+                check_finite(*scale, &e, "scale", issues);
+                if !(0.0..1.0).contains(damping) {
+                    issues.push(issue(&e, "damping", format!("must be in [0, 1), got {damping}")));
+                }
+            }
+        }
+    }
+    // Neither modes nor a spectrum, which has no sign, can enter a combination.
+    // Nonlinear static cases are not combined yet (decision 0028).
+    for combo in &m.combinations {
+        for t in combo.terms() {
+            let Some(c) = m.load_cases.iter().find(|c| c.name() == t.case) else { continue };
+            match c {
+                LoadCase::LinearStatic { .. } => {}
+                LoadCase::NonlinearStatic { .. } => issues.push(issue(
+                    format!("combination {}", combo.name()),
+                    "cases",
+                    format!("'{}' is a nonlinear static case: combining it is not supported yet", t.case),
+                )),
+                _ => issues.push(issue(
+                    format!("combination {}", combo.name()),
+                    "cases",
+                    format!("'{}' is not a static case: combining it is not supported yet", t.case),
+                )),
+            }
+        }
+    }
+}
+
+/// Largest out-of-plane distance of a corner allowed in a flat element, as a
+/// fraction of its longer diagonal.
+pub const AREA_WARP_TOL_REL: f64 = 1e-3;
+
+fn check_areas(
+    m: &Model,
+    materials: &HashMap<Name, usize>,
+    joint_index: &HashMap<Name, usize>,
+    connected: &mut HashSet<usize>,
+    issues: &mut Vec<Issue>,
+) {
+    let sections = index_unique("area section", m.area_sections.iter().map(|s| s.name.as_str()), issues);
+    let area_index = index_unique("area", m.areas.iter().map(|a| a.name.as_str()), issues);
+    for s in &m.area_sections {
+        let e = format!("area section {}", s.name);
+        check_positive(s.thickness, &e, "thickness", issues);
+        if let Some(t) = s.bending_thickness {
+            check_positive(t, &e, "bending_thickness", issues);
+        }
+        match materials.get(&s.material) {
+            Some(&k) if m.materials[k].nonlinear.is_some() => {
+                issues.push(issue(&e, "material", "nonlinear material laws are not supported for area sections yet"));
+            }
+            Some(_) => {}
+            None => issues.push(issue(&e, "material", format!("unknown material '{}'", s.material))),
+        }
+    }
+    for a in &m.areas {
+        let e = format!("area {}", a.name);
+        if !sections.contains_key(&a.section) {
+            issues.push(issue(&e, "section", format!("unknown area section '{}'", a.section)));
+        }
+        if !matches!(a.joints.len(), 3 | 4) {
+            issues.push(issue(&e, "joints", format!("an area has 3 or 4 joints, not {}", a.joints.len())));
+            continue;
+        }
+        let mut found = Vec::with_capacity(4);
+        for name in &a.joints {
+            match joint_index.get(name) {
+                Some(&k) => {
+                    connected.insert(k);
+                    found.push(k);
+                }
+                None => issues.push(issue(&e, "joints", format!("unknown joint '{name}'"))),
+            }
+        }
+        if found.len() < a.joints.len() {
+            continue;
+        }
+        let at = |k: usize| {
+            let j = &m.joints[found[k]];
+            [j.x, j.y, j.z]
+        };
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        if found.len() == 3 {
+            // Three points are always flat and convex: only collinear ones fail.
+            let (e1, e2, e3) = (sub(at(1), at(0)), sub(at(2), at(0)), sub(at(2), at(1)));
+            let normal = cross(e1, e2);
+            let longest = dot(e1, e1).max(dot(e2, e2)).max(dot(e3, e3));
+            if dot(normal, normal).sqrt() <= 1e-12 * longest {
+                issues.push(issue(&e, "joints", "degenerate area: its joints are collinear"));
+            }
+            continue;
+        }
+        let (d1, d2) = (sub(at(2), at(0)), sub(at(3), at(1)));
+        let normal = cross(d1, d2);
+        let size = dot(normal, normal).sqrt();
+        if size == 0.0 {
+            issues.push(issue(&e, "joints", "degenerate area: its diagonals are parallel"));
+            continue;
+        }
+        let n = normal.map(|c| c / size);
+        // Convex with this order: every corner turns the same way as the normal.
+        let concave = (0..4).any(|k| {
+            let (prev, here, next) = (at((k + 3) % 4), at(k), at((k + 1) % 4));
+            dot(cross(sub(here, prev), sub(next, here)), n) <= 0.0
+        });
+        if concave {
+            issues.push(issue(&e, "joints", "the joints do not make a convex area in this order"));
+        }
+        let longer = dot(d1, d1).max(dot(d2, d2)).sqrt();
+        let warp = (dot(sub(at(1), at(0)), n)).abs() / 2.0;
+        if warp > AREA_WARP_TOL_REL * longer {
+            issues.push(issue(
+                &e,
+                "joints",
+                format!("warped: corners {warp:e} m off the mean plane, and flat elements cannot represent it"),
+            ));
+        }
+    }
+    for (k, l) in m.area_loads.iter().enumerate() {
+        let e = format!("area load #{k}");
+        if !m.load_patterns.iter().any(|p| p.name == l.pattern) {
+            issues.push(issue(&e, "pattern", format!("unknown load pattern '{}'", l.pattern)));
+        }
+        if !area_index.contains_key(&l.area) {
+            issues.push(issue(&e, "area", format!("unknown area '{}'", l.area)));
+        }
+        check_finite(l.value, &e, "value", issues);
+    }
+}
+
 pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
     let mut issues = Vec::new();
     if input.schema_version != SCHEMA_VERSION {
         issues.push(issue("model", "schema_version", format!("expected {SCHEMA_VERSION}")));
     }
-    let m = input.to_si();
+    let mut m = input.to_si();
+    derive_section_properties(&mut m, &mut issues);
 
     let mat_idx = index_unique("material", m.materials.iter().map(|x| x.name.as_str()), &mut issues);
     let sec_idx = index_unique("section", m.sections.iter().map(|x| x.name.as_str()), &mut issues);
@@ -207,22 +578,74 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         if !mat.unit_weight.is_finite() || mat.unit_weight < 0.0 {
             issues.push(issue(&e, "unit_weight", "must be finite and >= 0"));
         }
+        if let Some(law) = &mat.nonlinear {
+            match *law {
+                UniaxialLaw::Bilinear { yield_stress, hardening } => {
+                    check_positive(yield_stress, &e, "nonlinear.yield_stress", &mut issues);
+                    if !hardening.is_finite() || !(0.0..1.0).contains(&hardening) {
+                        issues.push(issue(&e, "nonlinear.hardening", format!("must be in [0, 1), got {hardening}")));
+                    }
+                }
+                UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
+                    check_positive(yield_stress, &e, "nonlinear.yield_stress", &mut issues);
+                }
+                UniaxialLaw::AsymmetricElastic {
+                    tension_modulus,
+                    tension_failure_strain,
+                    compression_failure_strain,
+                    smoothing,
+                } => {
+                    check_positive(tension_modulus, &e, "nonlinear.tension_modulus", &mut issues);
+                    if !smoothing.is_finite() || smoothing <= 0.0 {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.smoothing",
+                            format!("must be finite and > 0, got {smoothing}"),
+                        ));
+                    }
+                    if let Some(v) = tension_failure_strain
+                        && (!v.is_finite() || v <= 0.0)
+                    {
+                        issues.push(issue(&e, "nonlinear.tension_failure_strain", "must be finite and > 0"));
+                    }
+                    if let Some(v) = compression_failure_strain
+                        && (!v.is_finite() || v >= 0.0)
+                    {
+                        issues.push(issue(&e, "nonlinear.compression_failure_strain", "must be finite and < 0"));
+                    }
+                }
+            }
+        }
     }
 
     let mut section_material = Vec::with_capacity(m.sections.len());
     for s in &m.sections {
         let e = format!("section {}", s.name);
         check_positive(s.area, &e, "area", &mut issues);
-        check_positive(s.i33, &e, "i33", &mut issues);
-        check_positive(s.i22, &e, "i22", &mut issues);
-        check_positive(s.j, &e, "j", &mut issues);
+        for (v, f) in [(s.i33, "i33"), (s.i22, "i22"), (s.j, "j")] {
+            if !v.is_finite() || v < 0.0 {
+                issues.push(issue(&e, f, format!("must be finite and >= 0 (0 = no stiffness in that mode), got {v}")));
+            }
+        }
         for (v, f) in [(s.as2, "as2"), (s.as3, "as3")] {
             if !v.is_finite() || v < 0.0 {
                 issues.push(issue(&e, f, format!("must be finite and >= 0 (0 = no shear deformation), got {v}")));
             }
         }
+        if s.fibers.is_some() && (s.as2 != 0.0 || s.as3 != 0.0) {
+            issues.push(issue(&e, "as2/as3", "fiber sections are Euler-Bernoulli: shear areas are not supported yet"));
+        }
         match mat_idx.get(&s.material) {
-            Some(&k) => section_material.push(k),
+            Some(&k) => {
+                if s.fibers.is_none() && m.materials[k].nonlinear.is_some() {
+                    issues.push(issue(
+                        &e,
+                        "material",
+                        format!("material '{}' has a nonlinear law, which needs a fiber section", s.material),
+                    ));
+                }
+                section_material.push(k)
+            }
             None => {
                 issues.push(issue(&e, "material", format!("unknown material '{}'", s.material)));
                 section_material.push(usize::MAX);
@@ -282,6 +705,32 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                 issues.push(issue(&e, "releases", format!("unstable release combination: {why}")));
             }
         }
+        if f.tension_only && f.compression_only {
+            issues.push(issue(
+                &e,
+                "tension_only/compression_only",
+                "a frame cannot be both tension-only and compression-only",
+            ));
+        }
+        if f.tension_only || f.compression_only {
+            if f.releases.as_ref().is_some_and(|r| r.i[0] || r.j[0]) {
+                issues.push(issue(
+                    &e,
+                    "releases",
+                    "tension/compression-only frames cannot release the axial component P",
+                ));
+            }
+            if sk.and_then(|s| m.sections.get(s)).is_some_and(|s| s.fibers.is_some()) {
+                issues.push(issue(
+                    &e,
+                    "tension_only/compression_only",
+                    "tension/compression-only frames with fiber sections are not supported yet",
+                ));
+            }
+        }
+        if f.auto_mesh.is_some_and(|a| a.segments == 0) {
+            issues.push(issue(&e, "auto_mesh.segments", "must be at least 1"));
+        }
         let offsets = f.offsets.unwrap_or_default();
         for (end, v) in [("i", offsets.i), ("j", offsets.j)] {
             for c in v {
@@ -306,6 +755,7 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         frame_refs.push((ji.unwrap_or(usize::MAX), jj.unwrap_or(usize::MAX), sk.unwrap_or(usize::MAX), mk));
     }
 
+    check_areas(&m, &mat_idx, &joint_index, &mut connected, &mut issues);
     index_unique("constraint", m.constraints.iter().map(|c| c.name()), &mut issues);
     let mut constrained: HashMap<usize, &str> = HashMap::new();
     for c in &m.constraints {
@@ -338,11 +788,14 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         }
     }
 
+    // A frame split at joints can connect any joint on its axis. That is known
+    // only once the analysis mesh exists, and its validation applies this rule.
+    let joints_may_connect_later = m.frames.iter().any(|f| f.auto_mesh.is_some_and(|a| a.at_joints));
     for (k, j) in m.joints.iter().enumerate() {
         if j.springs.iter().any(|&s| s > 0.0) {
             connected.insert(k);
         }
-        if !connected.contains(&k) && !j.restraint.iter().all(|&r| r) {
+        if !connected.contains(&k) && !j.restraint.iter().all(|&r| r) && !joints_may_connect_later {
             issues.push(issue(
                 format!("joint {}", j.name),
                 "connectivity",
@@ -358,6 +811,17 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
             "self_weight_multiplier",
             &mut issues,
         );
+        if let Some(a) = &p.auto_seismic {
+            let e = format!("load pattern {}", p.name);
+            if a.direction == GlobalAxis::Z {
+                issues.push(issue(&e, "auto_seismic.direction", "must be X or Y"));
+            }
+            for (v, field) in [(a.coefficient, "auto_seismic.coefficient"), (a.exponent, "auto_seismic.exponent")] {
+                if !v.is_finite() || v < 0.0 {
+                    issues.push(issue(&e, field, "must be finite and >= 0"));
+                }
+            }
+        }
     }
     for (k, jl) in m.joint_loads.iter().enumerate() {
         let e = format!("joint load #{k}");
@@ -437,8 +901,56 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
             }
         }
     }
+    let has_tc_frames = m.frames.iter().any(|f| f.tension_only || f.compression_only);
+    if has_tc_frames
+        && m.load_cases.iter().any(|c| {
+            !matches!(
+                c,
+                LoadCase::NonlinearStatic {
+                    geometric: GeometricNonlinearity::None | GeometricNonlinearity::PDelta,
+                    ..
+                }
+            )
+        })
+    {
+        issues.push(issue(
+            "model",
+            "load_cases",
+            "tension/compression-only frames require only nonlinear static cases",
+        ));
+    }
+    check_mass_and_spectra(&m, &mut issues);
     for c in &m.load_cases {
-        let LoadCase::LinearStatic { name, loads } = c;
+        let (name, loads) = match c {
+            LoadCase::LinearStatic { name, loads } => (name, loads),
+            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps } => {
+                let e = format!("load case {name}");
+                if *max_iterations == 0 {
+                    issues.push(issue(&e, "max_iterations", "must be at least 1"));
+                }
+                if !tolerance.is_finite() || *tolerance <= 0.0 {
+                    issues.push(issue(&e, "tolerance", format!("must be finite and > 0, got {tolerance}")));
+                }
+                if *steps == 0 {
+                    issues.push(issue(&e, "steps", "must be at least 1"));
+                }
+                if *geometric == GeometricNonlinearity::PDelta && *steps != 1 {
+                    issues.push(issue(&e, "steps", "load steps with P-Delta are not supported yet"));
+                }
+                if *steps != 1
+                    && *geometric == GeometricNonlinearity::None
+                    && !m.sections.iter().any(|s| s.fibers.is_some())
+                {
+                    issues.push(issue(
+                        &e,
+                        "steps",
+                        "load steps only apply to material nonlinearity with fiber sections",
+                    ));
+                }
+                (name, loads)
+            }
+            _ => continue,
+        };
         for sp in loads {
             if !pattern_index.contains_key(&sp.pattern) {
                 issues.push(issue(
@@ -474,10 +986,17 @@ fn check_combination_graph(m: &Model, issues: &mut Vec<Issue>) {
     let cases: HashSet<&str> = m.load_cases.iter().map(|c| c.name()).collect();
     let combos: HashMap<&str, &Combination> = m.combinations.iter().map(|c| (c.name(), c)).collect();
     for c in &m.combinations {
-        let Combination::LinearAdd { name, cases: terms } = c;
-        for t in terms {
+        let name = c.name();
+        for t in c.terms() {
             if !cases.contains(t.case.as_str()) && !combos.contains_key(t.case.as_str()) {
                 issues.push(issue(format!("combination {name}"), "cases", format!("unknown case '{}'", t.case)));
+            }
+            if matches!(combos.get(t.case.as_str()), Some(Combination::Envelope { .. })) {
+                issues.push(issue(
+                    format!("combination {name}"),
+                    "cases",
+                    format!("'{}' is an envelope and cannot be a term", t.case),
+                ));
             }
             check_finite(t.scale, &format!("combination {name}"), "scale", issues);
         }
@@ -490,8 +1009,8 @@ fn check_combination_graph(m: &Model, issues: &mut Vec<Issue>) {
             _ => {}
         }
         state.insert(n, 1);
-        if let Some(Combination::LinearAdd { cases, .. }) = combos.get(n) {
-            for t in cases {
+        if let Some(c) = combos.get(n) {
+            for t in c.terms() {
                 if combos.contains_key(t.case.as_str()) && visit(t.case.as_str(), combos, state) {
                     return true;
                 }
@@ -523,20 +1042,47 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             title: "t".into(),
             units: UnitSystem::default(),
-            materials: vec![Material { name: "S".into(), e: 200e9, nu: 0.3, g: None, unit_weight: 0.0 }],
+            materials: vec![Material {
+                name: "S".into(),
+                e: 200e9,
+                nu: 0.3,
+                g: None,
+                unit_weight: 0.0,
+                mass_density: 0.0,
+                nonlinear: None,
+            }],
             sections: vec![FrameSection {
                 name: "B".into(),
                 material: "S".into(),
+                shape: None,
+                neglect_shear: false,
                 area: 0.01,
                 i33: 1e-4,
                 i22: 1e-4,
                 j: 2e-4,
                 as2: 0.0,
                 as3: 0.0,
+                fibers: None,
             }],
             joints: vec![
-                Joint { name: "1".into(), x: 0.0, y: 0.0, z: 0.0, restraint: [true; 6], springs: [0.0; 6] },
-                Joint { name: "2".into(), x: 3.0, y: 0.0, z: 0.0, restraint: [false; 6], springs: [0.0; 6] },
+                Joint {
+                    name: "1".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    restraint: [true; 6],
+                    springs: [0.0; 6],
+                    added_mass: [0.0; 6],
+                },
+                Joint {
+                    name: "2".into(),
+                    x: 3.0,
+                    y: 0.0,
+                    z: 0.0,
+                    restraint: [false; 6],
+                    springs: [0.0; 6],
+                    added_mass: [0.0; 6],
+                },
             ],
             frames: vec![Frame {
                 name: "F1".into(),
@@ -546,9 +1092,17 @@ mod tests {
                 angle_deg: 0.0,
                 releases: None,
                 offsets: None,
+                auto_mesh: None,
+                tension_only: false,
+                compression_only: false,
             }],
+            area_sections: vec![],
+            areas: vec![],
+            area_loads: vec![],
+            response_spectra: vec![],
+            mass_source: None,
             constraints: vec![],
-            load_patterns: vec![LoadPattern { name: "P".into(), self_weight_multiplier: 0.0 }],
+            load_patterns: vec![LoadPattern { name: "P".into(), self_weight_multiplier: 0.0, auto_seismic: None }],
             joint_loads: vec![JointLoad {
                 pattern: "P".into(),
                 joint: "2".into(),
@@ -686,7 +1240,8 @@ mod tests {
 
     #[test]
     fn future_schema_rejected() {
-        let text = model_to_json(&cantilever()).replacen("\"schema_version\": 4", "\"schema_version\": 99", 1);
+        let current = format!("\"schema_version\": {SCHEMA_VERSION}");
+        let text = model_to_json(&cantilever()).replacen(&current, "\"schema_version\": 99", 1);
         assert!(matches!(model_from_json(&text), Err(LoadError::FutureSchema { found: 99, .. })));
     }
 
@@ -756,7 +1311,15 @@ mod tests {
         // A joint without elements is valid inside a diaphragm, and restraints
         // on components the diaphragm does not tie are allowed.
         let mut m = with_diaphragm(&["2", "3"], [false, false, true, false, false, false]);
-        m.joints.push(Joint { name: "3".into(), x: 1.0, y: 1.0, z: 0.0, restraint: [false; 6], springs: [0.0; 6] });
+        m.joints.push(Joint {
+            name: "3".into(),
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+            restraint: [false; 6],
+            springs: [0.0; 6],
+            added_mass: [0.0; 6],
+        });
         assert!(validate(&m).is_ok());
         m.constraints.push(Constraint::Diaphragm {
             name: "E".into(),
@@ -829,6 +1392,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_mesh_validation_and_schema() {
+        let mut m = cantilever();
+        m.frames[0].auto_mesh = Some(AutoMesh { segments: 0, at_joints: false });
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "auto_mesh.segments"));
+        m.frames[0].auto_mesh = Some(AutoMesh { segments: 3, at_joints: true });
+        assert!(validate(&m).is_ok());
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        v["schema_version"] = 4.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 4 })));
+    }
+
+    #[test]
     fn older_file_with_v4_loads_rejected() {
         let m = with_frame_load(FrameLoadKind::PointMoment { direction: LoadDirection::Local3, rel: 0.5, value: 1.0 });
         let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
@@ -840,7 +1415,15 @@ mod tests {
     fn body_and_equal_validation() {
         let two = || vec!["2".to_string(), "3".to_string()];
         let mut m = cantilever();
-        m.joints.push(Joint { name: "3".into(), x: 4.0, y: 1.0, z: 0.0, restraint: [false; 6], springs: [0.0; 6] });
+        m.joints.push(Joint {
+            name: "3".into(),
+            x: 4.0,
+            y: 1.0,
+            z: 0.0,
+            restraint: [false; 6],
+            springs: [0.0; 6],
+            added_mass: [0.0; 6],
+        });
         m.constraints = vec![Constraint::Body { name: "B".into(), joints: two() }];
         assert!(validate(&m).is_ok());
         let mut none = m.clone();
@@ -869,7 +1452,15 @@ mod tests {
         assert!(validate(&m).expect_err("fail").iter().any(|i| i.cause.contains("restrained component")));
         // A joint held only by springs is not an unconnected joint.
         let mut m = cantilever();
-        m.joints.push(Joint { name: "3".into(), x: 9.0, y: 0.0, z: 0.0, restraint: [false; 6], springs: [1.0; 6] });
+        m.joints.push(Joint {
+            name: "3".into(),
+            x: 9.0,
+            y: 0.0,
+            z: 0.0,
+            restraint: [false; 6],
+            springs: [1.0; 6],
+            added_mass: [0.0; 6],
+        });
         assert!(validate(&m).is_ok());
         let mut m = cantilever();
         m.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
@@ -956,6 +1547,577 @@ mod tests {
         assert!(errs.iter().any(|i| i.cause.contains("cyclic")));
     }
 
+    fn with_area(corners: [[f64; 3]; 4]) -> Model {
+        let mut m = cantilever();
+        for (k, c) in corners.iter().enumerate() {
+            m.joints.push(Joint {
+                name: format!("A{k}"),
+                x: c[0],
+                y: c[1],
+                z: c[2],
+                restraint: [false; 6],
+                springs: [0.0; 6],
+                added_mass: [0.0; 6],
+            });
+        }
+        m.area_sections = vec![AreaSection {
+            name: "S1".into(),
+            material: "S".into(),
+            thickness: 0.2,
+            bending_thickness: None,
+            behavior: AreaBehavior::Shell,
+        }];
+        m.areas = vec![Area {
+            name: "Q".into(),
+            joints: vec!["A0".to_string(), "A1".to_string(), "A2".to_string(), "A3".to_string()],
+            section: "S1".into(),
+        }];
+        m
+    }
+
+    #[test]
+    fn a_mass_source_needs_schema_7_and_known_patterns() {
+        let mut m = cantilever();
+        m.mass_source = Some(MassSource {
+            elements: false,
+            added_masses: true,
+            patterns: vec![ScaledPattern { pattern: "NOPE".into(), scale: -1.0 }],
+        });
+        let text = format!("{:?}", validate(&m).expect_err("invalid"));
+        assert!(text.contains("NOPE") && text.contains(">= 0"), "{text}");
+
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        v["schema_version"] = 6.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 6 })));
+    }
+
+    #[test]
+    fn auto_seismic_needs_schema_8_a_lateral_direction_and_no_mass_role() {
+        let mut m = cantilever();
+        m.load_patterns[0].auto_seismic =
+            Some(AutoSeismic { direction: GlobalAxis::Z, coefficient: -0.1, exponent: f64::NAN });
+        m.mass_source = Some(MassSource {
+            elements: true,
+            added_masses: true,
+            patterns: vec![ScaledPattern { pattern: m.load_patterns[0].name.clone(), scale: 1.0 }],
+        });
+        let text = format!("{:?}", validate(&m).expect_err("invalid"));
+        for cause in ["X or Y", "coefficient", "exponent", "cannot give mass"] {
+            assert!(text.contains(cause), "{cause}: {text}");
+        }
+
+        m.mass_source = None;
+        m.load_patterns[0].auto_seismic =
+            Some(AutoSeismic { direction: GlobalAxis::X, coefficient: 0.1, exponent: 1.0 });
+        validate(&m).expect("valid");
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        v["schema_version"] = 7.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 7 })));
+    }
+
+    #[test]
+    fn triangles_are_valid_and_need_schema_6() {
+        let mut m = with_area([[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [2.0, 2.0, 5.0], [0.0, 2.0, 5.0]]);
+        m.areas[0].joints.pop();
+        m.joints.pop();
+        validate(&m).expect("a triangle is valid");
+
+        let mut v5 = serde_json::to_value(&m).expect("json");
+        v5["schema_version"] = 5.into();
+        assert!(matches!(model_from_json(&v5.to_string()), Err(LoadError::UnsupportedSchema { found: 5 })));
+
+        // In a line, or repeating a joint.
+        let mut line = m.clone();
+        line.joints.iter_mut().find(|j| j.name == "A2").expect("A2").y = 0.0;
+        assert!(validate(&line).expect_err("fail").iter().any(|i| i.cause.contains("collinear")));
+        let mut repeated = m.clone();
+        repeated.areas[0].joints[2] = "A0".into();
+        assert!(validate(&repeated).expect_err("fail").iter().any(|i| i.cause.contains("collinear")));
+        let mut two = m;
+        two.areas[0].joints.pop();
+        assert!(validate(&two).expect_err("fail").iter().any(|i| i.cause.contains("3 or 4 joints")));
+    }
+
+    #[test]
+    fn a_v5_file_with_quadrilaterals_still_loads() {
+        let m = with_area([[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [2.0, 2.0, 5.0], [0.0, 2.0, 5.0]]);
+        let mut v5 = serde_json::to_value(&m).expect("json");
+        v5["schema_version"] = 5.into();
+        let back = model_from_json(&v5.to_string()).expect("loads");
+        assert_eq!(back.schema_version, SCHEMA_VERSION);
+        assert_eq!(back.areas[0].joints.len(), 4);
+    }
+
+    #[test]
+    fn modal_and_spectrum_cases_are_validated_and_converted() {
+        let spectrum = |function: &str, scale: f64, damping: f64| LoadCase::ResponseSpectrum {
+            name: "RS".into(),
+            modal_case: "M".into(),
+            function: function.into(),
+            direction: GlobalAxis::X,
+            scale,
+            combination: ModalCombination::Cqc,
+            damping,
+        };
+        let base = || {
+            let mut m = cantilever();
+            m.materials[0].mass_density = 7850.0;
+            m.load_cases.push(LoadCase::Modal { name: "M".into(), modes: 2 });
+            m.response_spectra = vec![SpectrumFunction { name: "F".into(), points: vec![[0.0, 1.0], [1.0, 2.0]] }];
+            m.load_cases.push(spectrum("F", 9.8, 0.05));
+            m
+        };
+        assert!(validate(&base()).is_ok());
+
+        let mut m = base();
+        m.load_cases[1] = LoadCase::Modal { name: "M".into(), modes: 0 };
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "modes"));
+        let mut m = base();
+        m.load_cases[2] = spectrum("NOPE", 9.8, 0.05);
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "function"));
+        let mut m = base();
+        m.load_cases[2] = spectrum("F", 9.8, 1.5);
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "damping"));
+        let mut m = base();
+        m.response_spectra[0].points = vec![[1.0, 1.0], [0.5, 2.0]];
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "points"));
+        let mut m = base();
+        m.joints[1].added_mass[0] = -1.0;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "added_mass"));
+        let mut m = base();
+        m.combinations = vec![Combination::LinearAdd {
+            name: "C".into(),
+            cases: vec![ScaledCase { case: "RS".into(), scale: 1.0 }],
+        }];
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.cause.contains("not a static case")));
+
+        // kN, mm: density kN s²/mm⁴ → N s²/m⁴ × 1e15; acceleration mm/s² → m/s² × 1e-3.
+        let mut m = base();
+        m.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        m.materials[0].e = 200.0;
+        m.materials[0].mass_density = 7.85e-12;
+        m.sections[0].area = 1e4;
+        m.sections[0].i33 = 1e8;
+        m.sections[0].i22 = 1e8;
+        m.sections[0].j = 2e8;
+        m.joints[1].x = 3000.0;
+        m.joints[1].added_mass = [2.0, 0.0, 0.0, 0.0, 0.0, 3.0];
+        m.load_cases[2] = spectrum("F", 9800.0, 0.05);
+        let s = validate(&m).expect("ok");
+        assert!((s.model.materials[0].mass_density - 7850.0).abs() < 1e-6);
+        assert!((s.model.joints[1].added_mass[0] - 2.0e6).abs() < 1e-6); // kN s²/mm → kg
+        assert!((s.model.joints[1].added_mass[5] - 3.0).abs() < 1e-12); // kN mm s² → kg m²
+        let LoadCase::ResponseSpectrum { scale, .. } = &s.model.load_cases[2] else { panic!() };
+        assert!((scale - 9.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn areas_are_validated() {
+        let flat = [[0.0, 5.0, 0.0], [2.0, 5.0, 0.0], [2.0, 7.0, 0.0], [0.0, 7.0, 0.0]];
+        assert!(validate(&with_area(flat)).is_ok());
+        let crossed = [[0.0, 5.0, 0.0], [2.0, 7.0, 0.0], [2.0, 5.0, 0.0], [0.0, 7.0, 0.0]];
+        assert!(validate(&with_area(crossed)).is_err());
+        let concave = [[0.0, 5.0, 0.0], [2.0, 5.0, 0.0], [0.5, 5.5, 0.0], [0.0, 7.0, 0.0]];
+        assert!(validate(&with_area(concave)).expect_err("fail").iter().any(|i| i.cause.contains("convex")));
+        let warped = [[0.0, 5.0, 0.0], [2.0, 5.0, 0.2], [2.0, 7.0, 0.0], [0.0, 7.0, 0.2]];
+        assert!(validate(&with_area(warped)).expect_err("fail").iter().any(|i| i.cause.contains("warped")));
+        let mut m = with_area(flat);
+        m.area_sections[0].thickness = 0.0;
+        m.areas[0].section = "NOPE".into();
+        m.area_loads = vec![AreaLoad {
+            pattern: "NOPE".into(),
+            area: "NOPE".into(),
+            direction: LoadDirection::Gravity,
+            value: f64::NAN,
+        }];
+        let errs = validate(&m).expect_err("fail");
+        for field in ["thickness", "section", "pattern", "area", "value"] {
+            assert!(errs.iter().any(|i| i.field == field), "{field}: {errs:?}");
+        }
+        // Thickness is a length and the load a stress.
+        let mut m = with_area(flat);
+        m.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        m.materials[0].e = 200.0;
+        m.sections[0].area = 1e4;
+        m.sections[0].i33 = 1e8;
+        m.sections[0].i22 = 1e8;
+        m.sections[0].j = 2e8;
+        for j in &mut m.joints {
+            (j.x, j.y) = (j.x * 1000.0, j.y * 1000.0);
+        }
+        m.area_sections[0].thickness = 200.0;
+        m.area_loads =
+            vec![AreaLoad { pattern: "P".into(), area: "Q".into(), direction: LoadDirection::Gravity, value: 2e-3 }];
+        let s = validate(&m).expect("ok");
+        assert!((s.model.area_sections[0].thickness - 0.2).abs() < 1e-14);
+        assert!((s.model.area_loads[0].value - 2e6).abs() < 1e-3); // kN/mm² -> Pa
+    }
+
+    fn shaped(shape: SectionShape) -> Model {
+        let mut m = cantilever();
+        let s = &mut m.sections[0];
+        s.shape = Some(shape);
+        (s.area, s.i33, s.i22, s.j) = (0.0, 0.0, 0.0, 0.0);
+        m
+    }
+
+    #[test]
+    fn shapes_give_properties_in_si_and_are_validated() {
+        let rect = SectionShape::Rectangle { depth: 500.0, width: 200.0 };
+        let mut m = shaped(rect);
+        m.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        m.materials[0].e = 200.0;
+        m.joints[1].x = 3000.0;
+        let s = validate(&m).expect("ok");
+        let sec = &s.model.sections[0];
+        assert!((sec.area - 0.1).abs() < 1e-12);
+        assert!((sec.i33 - 0.2 * 0.5_f64.powi(3) / 12.0).abs() < 1e-14);
+        assert!((sec.as2 - 0.1 * 5.0 / 6.0).abs() < 1e-12);
+        assert!(sec.shape.is_none(), "the snapshot holds the properties");
+
+        let mut m = shaped(SectionShape::Rectangle { depth: 0.5, width: 0.2 });
+        m.sections[0].neglect_shear = true;
+        let s = validate(&m).expect("ok");
+        assert_eq!((s.model.sections[0].as2, s.model.sections[0].as3), (0.0, 0.0));
+
+        let mut m = shaped(rect);
+        m.sections[0].area = 0.1;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "area"));
+        let m = shaped(SectionShape::Circle { diameter: -1.0 });
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "shape.diameter"));
+        let m = shaped(SectionShape::Pipe { diameter: 1.0, wall: 0.6 });
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "shape"));
+        let mut m = cantilever();
+        m.sections[0].neglect_shear = true;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "neglect_shear"));
+        // A section with neither a shape nor properties is still an error.
+        let mut m = cantilever();
+        m.sections[0].area = 0.0;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "area"));
+    }
+
+    #[test]
+    fn older_file_with_shape_rejected() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&model_to_json(&shaped(SectionShape::Circle { diameter: 1.0 }))).expect("json");
+        v["schema_version"] = 4.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 4 })));
+    }
+
+    #[test]
+    fn envelope_cannot_be_a_term() {
+        let term = |case: &str| vec![ScaledCase { case: case.into(), scale: 1.0 }];
+        let mut m = cantilever();
+        m.combinations = vec![Combination::Envelope { name: "E".into(), cases: term("LC") }];
+        assert!(validate(&m).is_ok());
+        for outer in [
+            Combination::LinearAdd { name: "A".into(), cases: term("E") },
+            Combination::Envelope { name: "A".into(), cases: term("E") },
+        ] {
+            let mut n = m.clone();
+            n.combinations.push(outer);
+            let errs = validate(&n).expect_err("fail");
+            assert!(errs.iter().any(|i| i.cause.contains("cannot be a term")), "{errs:?}");
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        v["schema_version"] = 4.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 4 })));
+    }
+
+    #[test]
+    fn nonlinear_static_validation_and_schema() {
+        let with_case = |geometric, max_iterations, tolerance, pattern: &str| {
+            let mut m = cantilever();
+            m.load_cases.push(LoadCase::NonlinearStatic {
+                name: "PD".into(),
+                loads: vec![ScaledPattern { pattern: pattern.into(), scale: 1.0 }],
+                geometric,
+                max_iterations,
+                tolerance,
+                steps: 1,
+            });
+            m
+        };
+        let m = with_case(GeometricNonlinearity::PDelta, 20, 1e-9, "P");
+        let s = validate(&m).expect("ok");
+        assert!(matches!(s.model.load_cases[1], LoadCase::NonlinearStatic { .. }));
+
+        // Fields that are omitted take their defaults; geometric defaults to None.
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        let case = v["load_cases"][1].as_object_mut().expect("case");
+        case.remove("geometric");
+        case.remove("max_iterations");
+        case.remove("tolerance");
+        let back = model_from_json(&v.to_string()).expect("parse defaults");
+        let LoadCase::NonlinearStatic { geometric, max_iterations, tolerance, .. } = &back.load_cases[1] else {
+            panic!("nonlinear case")
+        };
+        assert_eq!(*geometric, GeometricNonlinearity::None);
+        assert_eq!(*max_iterations, 50);
+        assert_eq!(*tolerance, 1e-10);
+
+        let zero_iters = with_case(GeometricNonlinearity::PDelta, 0, 1e-9, "P");
+        assert!(validate(&zero_iters).expect_err("fail").iter().any(|i| i.field == "max_iterations"));
+        for bad in [0.0, -1.0, f64::NAN] {
+            let bad_tol = with_case(GeometricNonlinearity::PDelta, 20, bad, "P");
+            assert!(validate(&bad_tol).expect_err("fail").iter().any(|i| i.field == "tolerance"), "{bad}");
+        }
+        let unknown = with_case(GeometricNonlinearity::PDelta, 20, 1e-9, "nope");
+        assert!(validate(&unknown).expect_err("fail").iter().any(|i| i.field == "loads"));
+
+        // A nonlinear static case cannot enter a combination yet.
+        let mut combo = m.clone();
+        combo.combinations = vec![Combination::LinearAdd {
+            name: "C".into(),
+            cases: vec![ScaledCase { case: "PD".into(), scale: 1.0 }],
+        }];
+        let errs = validate(&combo).expect_err("fail");
+        assert!(errs.iter().any(|i| i.cause.contains("nonlinear static case")), "{errs:?}");
+
+        // Files before schema v9 did not have this case type.
+        let mut old: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        old["schema_version"] = 8.into();
+        assert!(matches!(model_from_json(&old.to_string()), Err(LoadError::UnsupportedSchema { found: 8 })));
+    }
+
+    fn fiber_cantilever() -> Model {
+        let mut m = cantilever();
+        m.materials[0].nonlinear = Some(UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: 0.01 });
+        m.sections[0].area = 0.0;
+        m.sections[0].i33 = 0.0;
+        m.sections[0].i22 = 0.0;
+        m.sections[0].j = 1e-6;
+        m.sections[0].fibers = Some(vec![
+            Fiber { area: 0.0025, y: -0.02, z: -0.02 },
+            Fiber { area: 0.0025, y: 0.02, z: -0.02 },
+            Fiber { area: 0.0025, y: -0.02, z: 0.02 },
+            Fiber { area: 0.0025, y: 0.02, z: 0.02 },
+        ]);
+        m
+    }
+
+    #[test]
+    fn fiber_section_and_material_validation_and_schema() {
+        let m = fiber_cantilever();
+        let s = validate(&m).expect("valid fiber section");
+        assert!((s.model.sections[0].area - 0.01).abs() < 1e-15);
+        assert!((s.model.sections[0].i33 - 4e-6).abs() < 1e-16);
+        assert!((s.model.sections[0].i22 - 4e-6).abs() < 1e-16);
+
+        // A fiber section with nonzero given area that disagrees is rejected.
+        let mut bad = m.clone();
+        bad.sections[0].area = 0.02;
+        assert!(validate(&bad).expect_err("fail").iter().any(|i| i.field == "area"));
+        // Centroids must be at the origin.
+        let mut off = m.clone();
+        off.sections[0].fibers.as_mut().expect("fibers")[0].y += 0.01;
+        assert!(validate(&off).expect_err("fail").iter().any(|i| i.cause.contains("centroid")));
+        // Non-positive fiber area.
+        let mut neg = m.clone();
+        neg.sections[0].fibers.as_mut().expect("fibers")[0].area = 0.0;
+        assert!(validate(&neg).expect_err("fail").iter().any(|i| i.field == "fibers[0].area"));
+        // Fiber sections are Euler-Bernoulli for now.
+        let mut shear = m.clone();
+        shear.sections[0].as2 = 0.005;
+        assert!(validate(&shear).expect_err("fail").iter().any(|i| i.field == "as2/as3"));
+        // Fibers and a shape cannot be given together.
+        let mut both = m.clone();
+        both.sections[0].shape = Some(SectionShape::Rectangle { depth: 0.2, width: 0.1 });
+        assert!(validate(&both).expect_err("fail").iter().any(|i| i.field == "fibers"));
+        // A nonlinear law needs a fiber section.
+        let mut plain = cantilever();
+        plain.materials[0].nonlinear = Some(UniaxialLaw::ElasticPerfectlyPlastic { yield_stress: 250e6 });
+        assert!(validate(&plain).expect_err("fail").iter().any(|i| i.cause.contains("needs a fiber section")));
+        // Law parameters.
+        for law in [
+            UniaxialLaw::Bilinear { yield_stress: 0.0, hardening: 0.01 },
+            UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: 1.0 },
+            UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: -0.1 },
+            UniaxialLaw::ElasticPerfectlyPlastic { yield_stress: f64::NAN },
+        ] {
+            let mut bad = m.clone();
+            bad.materials[0].nonlinear = Some(law);
+            assert!(validate(&bad).is_err(), "{law:?}");
+        }
+
+        // Steps apply only to material nonlinearity with fiber sections.
+        let mut steps = m.clone();
+        steps.load_cases.push(LoadCase::NonlinearStatic {
+            name: "NL".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::None,
+            max_iterations: 20,
+            tolerance: 1e-9,
+            steps: 4,
+        });
+        assert!(validate(&steps).is_ok());
+        steps.load_cases[1] = LoadCase::NonlinearStatic {
+            name: "NL".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::PDelta,
+            max_iterations: 20,
+            tolerance: 1e-9,
+            steps: 4,
+        };
+        assert!(validate(&steps).expect_err("fail").iter().any(|i| i.field == "steps"));
+        let mut no_fibers = cantilever();
+        no_fibers.load_cases.push(LoadCase::NonlinearStatic {
+            name: "NL".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::None,
+            max_iterations: 20,
+            tolerance: 1e-9,
+            steps: 4,
+        });
+        assert!(validate(&no_fibers).expect_err("fail").iter().any(|i| i.field == "steps"));
+
+        // Schema v10: v9 files with the new fields are rejected; a v9 case
+        // without `steps` migrates with steps = 1.
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        v["schema_version"] = 9.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 9 })));
+        let mut linear = cantilever();
+        linear.load_cases.push(LoadCase::NonlinearStatic {
+            name: "NL".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::None,
+            max_iterations: 20,
+            tolerance: 1e-9,
+            steps: 1,
+        });
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&linear)).expect("json");
+        v["schema_version"] = 9.into();
+        v["load_cases"][1].as_object_mut().expect("case").remove("steps");
+        let migrated = model_from_json(&v.to_string()).expect("v9 migrates");
+        let LoadCase::NonlinearStatic { steps, .. } = &migrated.load_cases[1] else { panic!("case") };
+        assert_eq!(*steps, 1);
+        v["load_cases"][1]["steps"] = 2.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 9 })));
+    }
+
+    #[test]
+    fn asymmetric_elastic_law_validation_and_schema() {
+        let valid = || {
+            let mut m = fiber_cantilever();
+            m.materials[0].nonlinear = Some(UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: Some(0.02),
+                compression_failure_strain: Some(-0.03),
+                smoothing: 15.0,
+            });
+            m
+        };
+        assert!(validate(&valid()).is_ok());
+        let bad_cases = [
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 0.0,
+                tension_failure_strain: None,
+                compression_failure_strain: None,
+                smoothing: 15.0,
+            },
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: None,
+                compression_failure_strain: None,
+                smoothing: 0.0,
+            },
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: Some(-0.01),
+                compression_failure_strain: None,
+                smoothing: 15.0,
+            },
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: None,
+                compression_failure_strain: Some(0.01),
+                smoothing: 15.0,
+            },
+        ];
+        for law in bad_cases {
+            let mut m = valid();
+            m.materials[0].nonlinear = Some(law);
+            assert!(validate(&m).is_err(), "{law:?}");
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&valid())).expect("json");
+        v["schema_version"] = 10.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 10 })));
+    }
+
+    #[test]
+    fn tension_compression_only_validation_and_schema() {
+        let tc_model = || {
+            let mut m = cantilever();
+            m.frames.push(Frame {
+                name: "F2".into(),
+                i: "1".into(),
+                j: "2".into(),
+                section: "B".into(),
+                angle_deg: 0.0,
+                releases: None,
+                offsets: None,
+                auto_mesh: None,
+                tension_only: true,
+                compression_only: false,
+            });
+            m.load_cases = vec![LoadCase::NonlinearStatic {
+                name: "NL".into(),
+                loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+                geometric: GeometricNonlinearity::None,
+                max_iterations: 30,
+                tolerance: 1e-9,
+                steps: 1,
+            }];
+            m
+        };
+        assert!(validate(&tc_model()).is_ok());
+        let mut both = tc_model();
+        both.frames[1].compression_only = true;
+        assert!(validate(&both).expect_err("fail").iter().any(|i| i.field == "tension_only/compression_only"));
+        // Linear static cases are refused with tension/compression-only frames.
+        let mut lin = tc_model();
+        lin.load_cases = vec![LoadCase::LinearStatic {
+            name: "LC".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+        }];
+        assert!(validate(&lin).expect_err("fail").iter().any(|i| i.cause.contains("require only nonlinear static")));
+        // Fiber sections and axial releases are not supported with tension/compression-only.
+        let mut fib = tc_model();
+        fib.materials[0].nonlinear = Some(UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: 0.01 });
+        fib.sections[0].area = 0.0;
+        fib.sections[0].i33 = 0.0;
+        fib.sections[0].i22 = 0.0;
+        fib.sections[0].fibers = Some(vec![
+            Fiber { area: 0.0025, y: -0.02, z: -0.02 },
+            Fiber { area: 0.0025, y: 0.02, z: -0.02 },
+            Fiber { area: 0.0025, y: -0.02, z: 0.02 },
+            Fiber { area: 0.0025, y: 0.02, z: 0.02 },
+        ]);
+        assert!(validate(&fib).expect_err("fail").iter().any(|i| i.cause.contains("fiber sections")));
+        let mut rel = tc_model();
+        rel.frames[1].releases =
+            Some(EndReleases { j: [true, false, false, false, false, false], ..Default::default() });
+        assert!(validate(&rel).expect_err("fail").iter().any(|i| i.cause.contains("axial component P")));
+        // Schema v11: v10 files with the flags are rejected.
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&tc_model())).expect("json");
+        v["schema_version"] = 10.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 10 })));
+    }
+
+    #[test]
+    fn zero_inertia_and_torsion_are_valid_sections() {
+        let mut m = cantilever();
+        m.sections[0].i22 = 0.0;
+        m.sections[0].j = 0.0;
+        assert!(validate(&m).is_ok());
+        m.sections[0].i33 = 0.0;
+        assert!(validate(&m).is_ok());
+        m.sections[0].i33 = -1.0;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "i33"));
+        m.sections[0].i33 = f64::NAN;
+        assert!(validate(&m).expect_err("fail").iter().any(|i| i.field == "i33"));
+    }
+
     #[test]
     fn hash_is_unit_invariant_and_section_sensitive() {
         let a = validate(&cantilever()).expect("ok");
@@ -965,12 +2127,15 @@ mod tests {
         mm.sections[0] = FrameSection {
             name: "B".into(),
             material: "S".into(),
+            shape: None,
+            neglect_shear: false,
             area: 1e4,
             i33: 1e8,
             i22: 1e8,
             j: 2e8,
             as2: 0.0,
             as3: 0.0,
+            fibers: None,
         };
         mm.joints[1].x = 3000.0;
         mm.joint_loads[0].values[2] = -10.0;
