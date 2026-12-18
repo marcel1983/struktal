@@ -128,6 +128,12 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
     if ver < 10 && (has_nonlinear_material || has_fibers || has_steps) {
         return Err(LoadError::UnsupportedSchema { found: ver });
     }
+    let has_tc = raw.get("frames").and_then(|v| v.as_array()).is_some_and(|frames| {
+        frames.iter().any(|f| f.get("tension_only").is_some() || f.get("compression_only").is_some())
+    });
+    if ver < 11 && has_tc {
+        return Err(LoadError::UnsupportedSchema { found: ver });
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -667,6 +673,29 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                 issues.push(issue(&e, "releases", format!("unstable release combination: {why}")));
             }
         }
+        if f.tension_only && f.compression_only {
+            issues.push(issue(
+                &e,
+                "tension_only/compression_only",
+                "a frame cannot be both tension-only and compression-only",
+            ));
+        }
+        if f.tension_only || f.compression_only {
+            if f.releases.as_ref().is_some_and(|r| r.i[0] || r.j[0]) {
+                issues.push(issue(
+                    &e,
+                    "releases",
+                    "tension/compression-only frames cannot release the axial component P",
+                ));
+            }
+            if sk.and_then(|s| m.sections.get(s)).is_some_and(|s| s.fibers.is_some()) {
+                issues.push(issue(
+                    &e,
+                    "tension_only/compression_only",
+                    "tension/compression-only frames with fiber sections are not supported yet",
+                ));
+            }
+        }
         if f.auto_mesh.is_some_and(|a| a.segments == 0) {
             issues.push(issue(&e, "auto_mesh.segments", "must be at least 1"));
         }
@@ -839,6 +868,24 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                 }
             }
         }
+    }
+    let has_tc_frames = m.frames.iter().any(|f| f.tension_only || f.compression_only);
+    if has_tc_frames
+        && m.load_cases.iter().any(|c| {
+            !matches!(
+                c,
+                LoadCase::NonlinearStatic {
+                    geometric: GeometricNonlinearity::None | GeometricNonlinearity::PDelta,
+                    ..
+                }
+            )
+        })
+    {
+        issues.push(issue(
+            "model",
+            "load_cases",
+            "tension/compression-only frames require only nonlinear static cases",
+        ));
     }
     check_mass_and_spectra(&m, &mut issues);
     for c in &m.load_cases {
@@ -1014,6 +1061,8 @@ mod tests {
                 releases: None,
                 offsets: None,
                 auto_mesh: None,
+                tension_only: false,
+                compression_only: false,
             }],
             area_sections: vec![],
             areas: vec![],
@@ -1912,6 +1961,66 @@ mod tests {
         assert_eq!(*steps, 1);
         v["load_cases"][1]["steps"] = 2.into();
         assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 9 })));
+    }
+
+    #[test]
+    fn tension_compression_only_validation_and_schema() {
+        let tc_model = || {
+            let mut m = cantilever();
+            m.frames.push(Frame {
+                name: "F2".into(),
+                i: "1".into(),
+                j: "2".into(),
+                section: "B".into(),
+                angle_deg: 0.0,
+                releases: None,
+                offsets: None,
+                auto_mesh: None,
+                tension_only: true,
+                compression_only: false,
+            });
+            m.load_cases = vec![LoadCase::NonlinearStatic {
+                name: "NL".into(),
+                loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+                geometric: GeometricNonlinearity::None,
+                max_iterations: 30,
+                tolerance: 1e-9,
+                steps: 1,
+            }];
+            m
+        };
+        assert!(validate(&tc_model()).is_ok());
+        let mut both = tc_model();
+        both.frames[1].compression_only = true;
+        assert!(validate(&both).expect_err("fail").iter().any(|i| i.field == "tension_only/compression_only"));
+        // Linear static cases are refused with tension/compression-only frames.
+        let mut lin = tc_model();
+        lin.load_cases = vec![LoadCase::LinearStatic {
+            name: "LC".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+        }];
+        assert!(validate(&lin).expect_err("fail").iter().any(|i| i.cause.contains("require only nonlinear static")));
+        // Fiber sections and axial releases are not supported with tension/compression-only.
+        let mut fib = tc_model();
+        fib.materials[0].nonlinear = Some(UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: 0.01 });
+        fib.sections[0].area = 0.0;
+        fib.sections[0].i33 = 0.0;
+        fib.sections[0].i22 = 0.0;
+        fib.sections[0].fibers = Some(vec![
+            Fiber { area: 0.0025, y: -0.02, z: -0.02 },
+            Fiber { area: 0.0025, y: 0.02, z: -0.02 },
+            Fiber { area: 0.0025, y: -0.02, z: 0.02 },
+            Fiber { area: 0.0025, y: 0.02, z: 0.02 },
+        ]);
+        assert!(validate(&fib).expect_err("fail").iter().any(|i| i.cause.contains("fiber sections")));
+        let mut rel = tc_model();
+        rel.frames[1].releases =
+            Some(EndReleases { j: [true, false, false, false, false, false], ..Default::default() });
+        assert!(validate(&rel).expect_err("fail").iter().any(|i| i.cause.contains("axial component P")));
+        // Schema v11: v10 files with the flags are rejected.
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&tc_model())).expect("json");
+        v["schema_version"] = 10.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 10 })));
     }
 
     #[test]

@@ -36,6 +36,8 @@ def to_ends(fr, span):
 
 def check_supported(m):
     for fr in m["frames"]:
+        if fr.get("tension_only") or fr.get("compression_only"):
+            raise Unsupported(f"frame {fr['orig']}: tension/compression-only is compared with Pynite, not translated to OpenSees")
         if is_link(fr):
             if any(fr["off_i"]) or any(fr["off_j"]):
                 raise Unsupported(f"frame {fr['orig']}: a pinned bar with offsets")

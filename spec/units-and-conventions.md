@@ -71,6 +71,11 @@ Estado: convenciones de struktal definidas y verificadas analíticamente. La cor
 - Las acciones de estación y las fuerzas de extremo usan la rigidez total; el equilibrio se comprueba corrigiendo la resultante aplicada con la diferencia entre fuerzas internas totales y elásticas.
 - Sin grandes desplazamientos, sin P-Delta en láminas: ver `docs/plan-no-lineal.md`.
 
+## Barras solo tracción / solo compresión (decisión 0031)
+
+- `frames[].tension_only` y `frames[].compression_only`: excluyentes; solo en modelos con casos `NonlinearStatic` (`geometric: None` o `PDelta`). No se admiten con liberación del axil P ni con secciones de fibra.
+- El cálculo itera el conjunto activo: una barra activa con axil del signo prohibido se desactiva; una inactiva se reactiva si su axil elástico de prueba desde los desplazamientos locales tiene el signo permitido. Tolerancia relativa 1e-9 de la mayor carga nodal. Una barra inactiva no aporta rigidez ni fuerzas. `max_iterations` limita las iteraciones del conjunto activo (y de P-Delta si se combinan).
+
 ## Materiales no lineales y secciones de fibra (decisión 0029)
 
 - `materials[].nonlinear`: `Bilinear { yield_stress, hardening }` (endurecimiento cinemático lineal, `hardening = Et/E` en `[0, 1)`) o `ElasticPerfectlyPlastic { yield_stress }`. Sin ley, el material es elástico. La tensión de fluencia usa las unidades de tensión del modelo; `hardening` es adimensional.

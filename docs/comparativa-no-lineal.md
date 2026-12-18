@@ -11,6 +11,7 @@ Fecha: 2026-12-17. Struktal 0.1.0 con esquema v9 (fase 1 del plan: P-Delta) fren
 | Materiales uniaxiales elastoplásticos | `uniaxialMaterial Steel01`, `ElasticPP`, `Concrete01`, ... | `materials[].nonlinear`: `Bilinear`, `ElasticPerfectlyPlastic` | **Parcial** (fase 2): sin hormigón ni histéresis; coincide con OpenSees `Steel01` en V-NL-001 |
 | Secciones de fibra / plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | `sections[].fibers` + barra Euler–Bernoulli con Newton y `steps` | **Parcial** (fase 2): fibras homogéneas, solo control de carga; coincide con OpenSees `dispBeamColumn` en V-NL-002 |
 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores) | `zeroLength`/`twoNodeLink` + materiales | no existe | No implementado (fase 3) |
+| Barras solo tracción / solo compresión | `ElasticPPGap`/`ENT` en cerchas | `frames[].tension_only` / `compression_only` | **Implementado** (decisión 0031, portado de PyNiteFEA); V-TC-001 coincide exactamente con PyNiteFEA 3.3.0 (`match`) |
 | Grandes desplazamientos | `geomTransf Corotational` | solo P-Delta | No implementado (fase 4) |
 | Pandeo lineal | montado con rigidez geométrica y autovalores | no existe; solver indefinido pendiente | No implementado (fase 4) |
 | Historia temporal lineal y no lineal | `integrator Newmark`/`HHT`/`GeneralizedAlpha`, `Transient` | no existe | No implementado (fase 5) |
@@ -197,7 +198,7 @@ ops.integrator("Newmark", 0.5, 0.25); ops.analysis("Transient")
 
 - OpenSees: `zeroLength`/`twoNodeLink` con `ElasticPPGap`, `Hysteretic`, `ViscousDamper`, etc.; integración `Newmark`, `HHT`, `GeneralizedAlpha`.
 - Struktal: `capabilities` declara `time_history` y `nonlinear_links` en `not_supported`; F11-001..004 y F04-007/F12-003 están `specified` (fases 5 y 3).
-- Struktal ya cubre los materiales uniaxiales básicos con secciones de fibra (ejemplos 2 y 3); los enlaces y la historia temporal siguen pendientes.
+- Struktal ya cubre los materiales uniaxiales básicos con secciones de fibra (ejemplos 2 y 3) y las barras solo tracción/compresión portadas de PyNiteFEA (V-TC-001); los enlaces y la historia temporal siguen pendientes.
 
 ## Cómo reproducir la parte implementada
 

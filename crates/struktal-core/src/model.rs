@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v10.
+//! Canonical physical model, schema v11.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -25,7 +25,10 @@ use crate::units::{Dim, UnitSystem};
 /// v10 (2026-12-17): nonlinear uniaxial material laws, fiber sections and
 /// load steps in nonlinear static cases. Older files have none and migrate
 /// unchanged; files with these fields are rejected (decision 0029).
-pub const SCHEMA_VERSION: u32 = 10;
+/// v11 (2026-12-17): tension-only and compression-only frames (decision 0031).
+/// Older files have neither and migrate unchanged; files with these fields
+/// are rejected.
+pub const SCHEMA_VERSION: u32 = 11;
 
 pub type Name = String;
 
@@ -241,6 +244,14 @@ pub struct Frame {
     /// Automatic subdivision for analysis (decision 0015).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_mesh: Option<AutoMesh>,
+    /// Tension-only member: active only while its axial force is tension
+    /// (decision 0031, ported from PyNiteFEA).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tension_only: bool,
+    /// Compression-only member: active only while its axial force is
+    /// compression (decision 0031, ported from PyNiteFEA).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compression_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

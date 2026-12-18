@@ -1,0 +1,43 @@
+# Avisos de terceros
+
+Struktal incorpora o toma como base código de los proyectos siguientes. Sus avisos y licencias se conservan aquí.
+
+## PyNiteFEA 3.3.0
+
+- Proyecto: https://github.com/JWock82/Pynite (PyPI: `PyNiteFEA` 3.3.0)
+- Copyright: Copyright (c) 2018 D. Craig Brinck
+- Licencia: MIT (texto completo abajo)
+
+Código portado a Rust (decisión 0031): la lógica de iteración de conjunto activo para barras solo tracción / solo compresión, adaptada de `Pynite/Analysis.py` (`_first_order`, `_check_TC_convergence`, `_PDelta` en lo relativo al estado activo de barras) y el comportamiento de rigidez nula de una barra inactiva de `Pynite/Member3D.py`. La implementación Rust está en `crates/struktal-analysis/src/linear_static.rs` (`run_tc_case`, `update_tc_active`, `FrameStiffness::inactive`). No se copió código Python literal: se portó la formulación y el flujo del algoritmo, manteniendo esta atribución y la licencia MIT.
+
+```
+MIT License
+
+Copyright (c) 2018 D. Craig Brinck
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## OOFEM
+
+- Proyecto: https://github.com/oofem/oofem
+- Copyright: Copyright (C) 1993-2025 Borek Patzak, Czech Technical University, Faculty of Civil Engineering
+- Licencia: GNU Lesser General Public License v2.1 o posterior (LGPL-2.1-or-later), compatible con el proyecto en los términos de la propia LGPL. Los archivos derivados conservarán el aviso de copyright y licencia de OOFEM.
+
+OOFEM se usa como base de referencia para las fases avanzadas del plan (`docs/plan-opensees.md`, decisión 0031): modelos de materiales, elementos, control no lineal y dinámica. En este cambio **no se ha copiado código de OOFEM todavía**; cuando se porte un módulo, se añadirá aquí el archivo de origen y su aviso.

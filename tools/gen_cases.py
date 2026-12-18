@@ -2395,4 +2395,36 @@ write("V-NL-002", "Fiber section under a constant end moment: distributed plasti
     exp("joint_reaction", "NL", "1", "MY", M3_nl, "N*m"),
 ])
 
+# ---------------------------------------------------------------- tension/compression-only bars (decision 0031)
+Atc, Ltc, Ptc = 0.01, 2.0, 100_000.0
+utc = Ptc * Ltc / (2 * E * Atc)
+write("V-TC-001", "Tension-only and compression-only bars in parallel: active-set iteration against the closed form", ["F04-009"], model(
+    "V-TC-001 tension/compression-only bars",
+    [J("A", 0, 0, 0, FIX), J("B", Ltc, 0, 0)],
+    [{"name": "E", "i": "A", "j": "B", "section": "B"},
+     {"name": "T", "i": "A", "j": "B", "section": "B", "tension_only": True},
+     {"name": "C", "i": "A", "j": "B", "section": "B", "compression_only": True}],
+    [SEC], [{"name": "TENS"}, {"name": "COMP"}],
+    joint_loads=[{"pattern": "TENS", "joint": "B", "values": [Ptc, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "B", "values": [-Ptc, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}], "geometric": "None"},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}], "geometric": "None"},
+    ],
+    schema=11,
+), {"kind": "analytical", "source": "Parallel axial bars with the same EA/L: the tension-only and compression-only bars switch off in the forbidden sign, closed form",
+    "derivation": ["EA/L = E A / L; under tension the elastic and tension-only bars share P: u = P/(2 EA/L), N = P/2 each; the compression-only bar is slack",
+                   "under compression the elastic and compression-only bars share P: u = -P/(2 EA/L), N = -P/2 each; the tension-only bar is slack"]}, [
+    exp("joint_displacement", "T", "B", "UX", utc, "m"),
+    exp("joint_reaction", "T", "A", "FX", -Ptc, "N"),
+    exp("frame_station", "T", "E", "P", Ptc / 2, "N", 0.5),
+    exp("frame_station", "T", "T", "P", Ptc / 2, "N", 0.5),
+    exp("frame_station", "T", "C", "P", 0.0, "N", 0.5),
+    exp("joint_displacement", "C", "B", "UX", -utc, "m"),
+    exp("joint_reaction", "C", "A", "FX", Ptc, "N"),
+    exp("frame_station", "C", "E", "P", -Ptc / 2, "N", 0.5),
+    exp("frame_station", "C", "T", "P", 0.0, "N", 0.5),
+    exp("frame_station", "C", "C", "P", -Ptc / 2, "N", 0.5),
+])
+
 print("cases written to", ROOT)

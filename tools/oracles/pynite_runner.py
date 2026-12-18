@@ -50,8 +50,16 @@ def solve_case(m, loads):
         f.add_material(mat["name"], mat["e"], mat["g"], mat["nu"], 0.0)
     for s in m["sections"]:
         f.add_section(s["name"], s["area"], s["i22"], s["i33"], s["j"])
+    nonlinear_tc = any(fr.get("tension_only") or fr.get("compression_only") for fr in m["frames"])
+    if m.get("_pdelta"):
+        raise Unsupported("P-Delta is not translated for Pynite")
     for fr in m["frames"]:
-        f.add_member(fr["name"], fr["i"], fr["j"], fr["mat"]["name"], fr["section"], rotation=fr.get("angle_deg", 0.0))
+        f.add_member(
+            fr["name"], fr["i"], fr["j"], fr["mat"]["name"], fr["section"],
+            rotation=fr.get("angle_deg", 0.0),
+            tension_only=bool(fr.get("tension_only", False)),
+            comp_only=bool(fr.get("compression_only", False)),
+        )
         if any(fr["rel_i"]) or any(fr["rel_j"]):
             f.def_releases(fr["name"], *fr["rel_i"], *fr["rel_j"])
     for a in m.get("areas", []):
@@ -96,7 +104,10 @@ def solve_case(m, loads):
             for label, v in zip(["MX", "MY", "MZ"], to_pynite(g)):
                 if v != 0.0:
                     f.add_member_pt_load(fr["name"], label, v, rel * fr["length"])
-    f.analyze_linear(check_stability=True)
+    if nonlinear_tc:
+        f.analyze(check_stability=True)
+    else:
+        f.analyze_linear(check_stability=True)
 
     out = {}
     combo = "Combo 1"

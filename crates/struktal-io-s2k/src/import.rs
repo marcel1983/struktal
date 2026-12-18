@@ -503,7 +503,18 @@ impl Importer<'_> {
                 continue;
             };
             index.insert(name.clone(), frames.len());
-            frames.push(Frame { name, i, j, section, angle_deg: 0.0, releases: None, offsets: None, auto_mesh: None });
+            frames.push(Frame {
+                name,
+                i,
+                j,
+                section,
+                angle_deg: 0.0,
+                releases: None,
+                offsets: None,
+                auto_mesh: None,
+                tension_only: false,
+                compression_only: false,
+            });
         }
 
         const LA: &str = "FRAME LOCAL AXES ASSIGNMENTS 1 - TYPICAL";

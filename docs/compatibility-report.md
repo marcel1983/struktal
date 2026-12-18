@@ -6,18 +6,18 @@ No se ha ejecutado SAP2000. Ningún requisito está `verified_sap`. No se afirma
 
 ## Inventario (spec/features.csv, no congelado: P00 sigue abierto hasta disponer de la instalación)
 
-Denominador: 124 requisitos atómicos, 20 familias (+1 en esta revisión: F08-007).
+Denominador: 125 requisitos atómicos, 20 familias (+1 en esta revisión: F04-009).
 
 | Estado global | Requisitos |
 |---|---|
-| verified_independent | 36 |
+| verified_independent | 37 |
 | implemented | 3 |
 | partial | 17 |
 | specified | 66 |
 | blocked | 2 |
 | verified_sap | 0 |
 
-Cobertura verificada independientemente: 36/124 (29 %). Cobertura contrastada con SAP2000: 0/124 (0 %). El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
+Cobertura verificada independientemente: 37/125 (30 %). Cobertura contrastada con SAP2000: 0/125 (0 %). El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
 
 ## Lo que existe (subconjunto H0/H1 parcial)
 
@@ -31,7 +31,8 @@ Cobertura verificada independientemente: 36/124 (29 %). Cobertura contrastada co
 - Mecanismos que las liberaciones dejan con solo redondeo en la diagonal, detectados aparte del control de pivotes (decisión 0025).
 - Estático no lineal con P-Delta en barras: rigidez geométrica consistente de Hermite, iteración hasta converger, límite físico por pérdida de definición positiva y equilibrio en geometría deformada (decisión 0028, fase 1 del plan no lineal).
 - Materiales uniaxiales no lineales (bilineal con endurecimiento cinemático y elastoplástico perfecto) en secciones de fibra homogéneas, con elemento de barra Euler–Bernoulli en desplazamientos, Newton con pasos de carga y estado confirmado por fibra (decisión 0029, fase 2 parcial del plan no lineal). Faltan hormigón, leyes histéricas, control por desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales, secciones mixtas, grandes desplazamientos, historia temporal, enlaces no lineales y láminas/sólidos no lineales.
-- Banco de 70 casos, 69 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
+- Barras solo tracción / solo compresión (F04-009, decisión 0031, portado de PyNiteFEA MIT): conjunto activo iterativo en estática no lineal y P-Delta, con V-TC-001 y coincidencia exacta con PyNiteFEA 3.3.0.
+- Banco de 71 casos, 70 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
 
 ## Discrepancias y riesgos conocidos frente a SAP2000
 
@@ -54,7 +55,8 @@ Cobertura verificada independientemente: 36/124 (29 %). Cobertura contrastada co
 | Recuento de modos de mecanismo | Exacto con hueco espectral; por encima de ~10⁵ ecuaciones puede quedar como cota inferior (F08-007, decisión 0006). Formato de aviso de SAP2000 no comparado. |
 | P-Delta | Implementado solo en barras (F08-005, decisión 0028): rigidez geométrica de Hermite con axil medio, sin láminas, sin combinaciones y sin grandes desplazamientos. Frente a OpenSees `PDelta` la convergencia con la malla es O(h⁴) frente a O(h²); Struktal detecta la pérdida de definición positiva en la carga crítica y OpenSees devuelve números. `oracle_pending` frente a SAP2000. |
 | Materiales no lineales y fibras | Fase 2 parcial (decisión 0029): Bilinear y ElasticPerfectlyPlastic en secciones de fibra homogéneas, barras Euler–Bernoulli con Newton y pasos de carga; `steps` solo con `geometric: None`; sin hormigón, histéresis, rótulas concentradas, secciones mixtas, control de desplazamiento/arco ni S2K; `oracle_pending` frente a SAP2000. Coincide con OpenSees `Steel01` + `section Fiber` + `dispBeamColumn` en V-NL-001/002. |
-| Alcance no lineal | Fases 1 y 2 parciales de `docs/plan-no-lineal.md`: sin leyes de hormigón/histéresis, control por desplazamiento/arco, grandes desplazamientos, pandeo, enlaces no lineales, historia temporal, láminas/sólidos no lineales, etapas ni análisis avanzados. No iguala a OpenSees. |
+| Barras T/C | Implementado (decisión 0031): solo barras, en estática no lineal y P-Delta; sin resortes T/C, sin combinaciones ni materiales de fibra combinados; PyNiteFEA como segunda opinión; `oracle_pending` SAP2000. |
+| Alcance no lineal | Fases 1 y 2 parciales de `docs/plan-no-lineal.md` más barras T/C: sin leyes de hormigón/histéresis, control por desplazamiento/arco, grandes desplazamientos, pandeo, enlaces no lineales, historia temporal, láminas/sólidos no lineales, etapas ni análisis avanzados. No iguala a OpenSees. |
 
 ## Bloqueos
 
