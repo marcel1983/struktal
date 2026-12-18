@@ -1,23 +1,23 @@
 # Informe de compatibilidad — perfil sap2000-ultimate-27.1.0-target
 
-Fecha: 2026-11-13. Motor struktal 0.1.0, licencia AGPL-3.0 (decisión 0026). **Estado del perfil: specified_not_verified.**
+Fecha: 2026-12-17. Motor struktal 0.1.0, licencia AGPL-3.0 (decisión 0026). **Estado del perfil: specified_not_verified.** Plan para alcanzar a OpenSees en `docs/plan-opensees.md`; plan no lineal detallado en `docs/plan-no-lineal.md`; comparativa con OpenSees en `docs/comparativa-no-lineal.md`.
 
 No se ha ejecutado SAP2000. Ningún requisito está `verified_sap`. No se afirma compatibilidad con SAP2000 en ningún contrato.
 
 ## Inventario (spec/features.csv, no congelado: P00 sigue abierto hasta disponer de la instalación)
 
-Denominador: 124 requisitos atómicos, 20 familias (+1 en esta revisión: F08-007).
+Denominador: 125 requisitos atómicos, 20 familias (+1 en esta revisión: F04-009).
 
 | Estado global | Requisitos |
 |---|---|
-| verified_independent | 35 |
+| verified_independent | 37 |
 | implemented | 3 |
-| partial | 15 |
-| specified | 69 |
+| partial | 17 |
+| specified | 66 |
 | blocked | 2 |
 | verified_sap | 0 |
 
-Cobertura verificada independientemente: 35/124 (28 %). Cobertura contrastada con SAP2000: 0/124 (0 %). El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
+Cobertura verificada independientemente: 37/125 (30 %). Cobertura contrastada con SAP2000: 0/125 (0 %). El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
 
 ## Lo que existe (subconjunto H0/H1 parcial)
 
@@ -29,7 +29,12 @@ Cobertura verificada independientemente: 35/124 (28 %). Cobertura contrastada co
 - Masas concentradas, fuente de masa con elementos, masas añadidas y patrones, modos propios y espectro de respuesta con CQC y SRSS (decisiones 0020 y 0022).
 - Carga sísmica automática por coeficiente de usuario, desde la masa del modelo (decisión 0024).
 - Mecanismos que las liberaciones dejan con solo redondeo en la diagonal, detectados aparte del control de pivotes (decisión 0025).
-- Banco de 66 casos, 65 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
+- Estático no lineal con P-Delta en barras: rigidez geométrica consistente de Hermite, iteración hasta converger, límite físico por pérdida de definición positiva y equilibrio en geometría deformada (decisión 0028, fase 1 del plan no lineal).
+- Materiales uniaxiales no lineales (bilineal con endurecimiento cinemático y elastoplástico perfecto) en secciones de fibra homogéneas, con elemento de barra Euler–Bernoulli en desplazamientos, Newton con pasos de carga y estado confirmado por fibra (decisión 0029, fase 2 parcial del plan no lineal). Faltan hormigón, leyes histéricas, control por desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales, secciones mixtas, grandes desplazamientos, historia temporal, enlaces no lineales y láminas/sólidos no lineales.
+- Barras solo tracción / solo compresión (F04-009, decisión 0031, portado de PyNiteFEA MIT): conjunto activo iterativo en estática no lineal y P-Delta, con V-TC-001 y coincidencia exacta con PyNiteFEA 3.3.0.
+- Ley uniaxial asimétrica elástica portada de OOFEM `isoasymm1d` (F12-001 parcial, decisión 0032): V-MAT-001 con fórmula cerrada y bisección independiente.
+- Secciones generales con `i33`, `i22` o `j` nulos (decisión 0033): V-ZERO-001 con un pórtico 2D de I22 = J = 0 y grados fuera del plano restringidos; cargas de vano en un plano sin rigidez devuelven reacciones nulas sin NaN.
+- Banco de 73 casos, 72 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
 
 ## Discrepancias y riesgos conocidos frente a SAP2000
 
@@ -50,6 +55,10 @@ Cobertura verificada independientemente: 35/124 (28 %). Cobertura contrastada co
 | Resortes de nudo | Solo lineales y en ejes globales. |
 | Intercambio S2K/OAPI | Lector S2K estricto de barras y áreas, con su malla de análisis, fuente de masa, modos, espectros y sismo por coeficiente (decisiones 0018, 0021, 0022 y 0024), sin contrastar con SAP2000 ni probado con una malla o un espectro completo reales; sin escritura ni OAPI. |
 | Recuento de modos de mecanismo | Exacto con hueco espectral; por encima de ~10⁵ ecuaciones puede quedar como cota inferior (F08-007, decisión 0006). Formato de aviso de SAP2000 no comparado. |
+| P-Delta | Implementado solo en barras (F08-005, decisión 0028): rigidez geométrica de Hermite con axil medio, sin láminas, sin combinaciones y sin grandes desplazamientos. Frente a OpenSees `PDelta` la convergencia con la malla es O(h⁴) frente a O(h²); Struktal detecta la pérdida de definición positiva en la carga crítica y OpenSees devuelve números. `oracle_pending` frente a SAP2000. |
+| Materiales no lineales y fibras | Fase 2 parcial (decisiones 0029 y 0032): Bilinear, ElasticPerfectlyPlastic y AsymmetricElastic (OOFEM isoasymm1d) en secciones de fibra homogéneas, barras Euler–Bernoulli con Newton y pasos de carga; `steps` solo con `geometric: None`; sin hormigón, histéresis, rótulas concentradas, secciones mixtas, control de desplazamiento/arco ni S2K; `oracle_pending` frente a SAP2000. Coincide con OpenSees `Steel01` + `section Fiber` + `dispBeamColumn` en V-NL-001/002. |
+| Barras T/C | Implementado (decisión 0031): solo barras, en estática no lineal y P-Delta; sin resortes T/C, sin combinaciones ni materiales de fibra combinados; PyNiteFEA como segunda opinión; `oracle_pending` SAP2000. |
+| Alcance no lineal | Fases 1 y 2 parciales de `docs/plan-no-lineal.md` más barras T/C: sin leyes de hormigón/histéresis, control por desplazamiento/arco, grandes desplazamientos, pandeo, enlaces no lineales, historia temporal, láminas/sólidos no lineales, etapas ni análisis avanzados. No iguala a OpenSees. |
 
 ## Bloqueos
 

@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v1.
+//! Canonical physical model, schema v11.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -20,7 +20,15 @@ use crate::units::{Dim, UnitSystem};
 /// v7 (2026-11-06): mass_source. Older files have none (decision 0022).
 /// v8 (2026-11-09): auto_seismic on load patterns. Older files have none
 /// (decision 0024).
-pub const SCHEMA_VERSION: u32 = 8;
+/// v9 (2026-12-17): nonlinear static load cases with P-Delta. Older files
+/// have none and migrate unchanged (decision 0028).
+/// v10 (2026-12-17): nonlinear uniaxial material laws, fiber sections and
+/// load steps in nonlinear static cases. Older files have none and migrate
+/// unchanged; files with these fields are rejected (decision 0029).
+/// v11 (2026-12-17): tension-only and compression-only frames and the OOFEM
+/// asymmetric elastic uniaxial law (decisions 0031 and 0032). Older files
+/// have none and migrate unchanged; files with these fields are rejected.
+pub const SCHEMA_VERSION: u32 = 11;
 
 pub type Name = String;
 
@@ -81,6 +89,51 @@ pub struct Material {
     /// Mass per unit volume [force·s²/length⁴], used by modal analysis.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub mass_density: f64,
+    /// Nonlinear uniaxial stress-strain law for fiber sections (decision 0029).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<UniaxialLaw>,
+}
+
+/// Uniaxial material law for fiber sections (decision 0029). The initial
+/// modulus is the `e` of the material; stresses are in the model's stress
+/// units and the hardening ratio is dimensionless.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum UniaxialLaw {
+    /// Bilinear kinematic hardening (Steel01-like): initial modulus E, yield
+    /// stress and post-yield tangent ratio b = Et/E in [0, 1).
+    Bilinear { yield_stress: f64, hardening: f64 },
+    /// Elastic-perfectly plastic: yields at `yield_stress` and keeps the
+    /// stress there under further strain in the same direction.
+    ElasticPerfectlyPlastic { yield_stress: f64 },
+    /// OOFEM `isoasymm1d` (LGPL-2.1-or-later, decision 0032): smooth transition
+    /// between `tension_modulus` (Et) and the material `e` (Ec) with
+    /// `0.5*(Et-Ec)*ln(cosh(m eps))/m + 0.5*(Ec+Et)*eps`. Optional failure
+    /// strains set the stress and tangent to zero outside the interval.
+    AsymmetricElastic {
+        tension_modulus: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tension_failure_strain: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compression_failure_strain: Option<f64>,
+        #[serde(default = "UniaxialLaw::default_smoothing")]
+        smoothing: f64,
+    },
+}
+
+impl UniaxialLaw {
+    fn default_smoothing() -> f64 {
+        15.0
+    }
+
+    pub fn scale_stress(&mut self, factor: f64) {
+        match self {
+            UniaxialLaw::Bilinear { yield_stress, .. } | UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
+                *yield_stress *= factor
+            }
+            UniaxialLaw::AsymmetricElastic { tension_modulus, .. } => *tension_modulus *= factor,
+        }
+    }
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -121,6 +174,21 @@ pub struct FrameSection {
     /// Shear area for V3 (bending in the 1-3 plane, with I22); 0 neglects it.
     #[serde(default)]
     pub as3: f64,
+    /// Fiber layout: validation derives area, i33 and i22 from it; the
+    /// nonlinear static case integrates the fibers with the material law
+    /// (decision 0029). Not with a parametric shape; shear areas must be 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fibers: Option<Vec<Fiber>>,
+}
+
+/// One fiber of a frame section. `y` is along local axis 2 and `z` along
+/// local axis 3; the area and coordinates are in the model's length units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fiber {
+    pub area: f64,
+    pub y: f64,
+    pub z: f64,
 }
 
 /// Parametric section. `depth` is along local axis 2 and `width` along local
@@ -194,6 +262,14 @@ pub struct Frame {
     /// Automatic subdivision for analysis (decision 0015).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_mesh: Option<AutoMesh>,
+    /// Tension-only member: active only while its axial force is tension
+    /// (decision 0031, ported from PyNiteFEA).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tension_only: bool,
+    /// Compression-only member: active only while its axial force is
+    /// compression (decision 0031, ported from PyNiteFEA).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compression_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,12 +610,41 @@ pub enum ModalCombination {
     Srss,
 }
 
+/// Geometric nonlinearity of a nonlinear static case (decision 0028).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeometricNonlinearity {
+    /// No geometric nonlinearity: the case solves as linear static. Reserved
+    /// for material nonlinearity, which is not implemented yet.
+    #[default]
+    None,
+    /// Iterative P-Delta on frames: geometric stiffness from each frame's
+    /// axial force, updated until displacements converge.
+    PDelta,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum LoadCase {
     LinearStatic {
         name: Name,
         loads: Vec<ScaledPattern>,
+    },
+    /// Nonlinear static case (decision 0028). With `geometric: PDelta` the
+    /// frames get geometric stiffness from their axial force, iterated until
+    /// the displacements converge.
+    NonlinearStatic {
+        name: Name,
+        loads: Vec<ScaledPattern>,
+        #[serde(default)]
+        geometric: GeometricNonlinearity,
+        #[serde(default = "LoadCase::default_max_iterations")]
+        max_iterations: u32,
+        #[serde(default = "LoadCase::default_tolerance")]
+        tolerance: f64,
+        /// Equal load increments for material nonlinearity with fiber
+        /// sections (decision 0029); 1 applies the full load in one step.
+        #[serde(default = "LoadCase::one_step")]
+        steps: u32,
     },
     /// Natural modes (decision 0020).
     Modal {
@@ -567,9 +672,22 @@ impl LoadCase {
         0.05
     }
 
+    fn default_max_iterations() -> u32 {
+        50
+    }
+
+    fn default_tolerance() -> f64 {
+        1e-10
+    }
+
+    fn one_step() -> u32 {
+        1
+    }
+
     pub fn name(&self) -> &str {
         match self {
             LoadCase::LinearStatic { name, .. }
+            | LoadCase::NonlinearStatic { name, .. }
             | LoadCase::Modal { name, .. }
             | LoadCase::ResponseSpectrum { name, .. } => name,
         }
@@ -628,6 +746,9 @@ impl Model {
             mat.unit_weight *= u.factor(Dim::FORCE_PER_VOLUME);
             // F s²/L⁴: the second is not converted.
             mat.mass_density *= u.factor(Dim::FORCE_PER_VOLUME) / l;
+            if let Some(law) = &mut mat.nonlinear {
+                law.scale_stress(u.factor(Dim::STRESS));
+            }
         }
         for c in &mut m.load_cases {
             if let LoadCase::ResponseSpectrum { scale, .. } = c {
@@ -643,6 +764,13 @@ impl Model {
             s.as3 *= u.factor(Dim::AREA);
             if let Some(shape) = &mut s.shape {
                 shape.scale(l);
+            }
+            if let Some(fibers) = &mut s.fibers {
+                for fiber in fibers {
+                    fiber.area *= u.factor(Dim::AREA);
+                    fiber.y *= l;
+                    fiber.z *= l;
+                }
             }
         }
         for s in &mut m.area_sections {

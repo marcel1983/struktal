@@ -196,6 +196,7 @@ fn failed(name: &str, kind: &str, why: String) -> CaseResult {
         areas: vec![],
         modal: None,
         envelope: None,
+        nonlinear: None,
     }
 }
 
@@ -288,6 +289,7 @@ pub(crate) fn modal_case(
             missed_mode_probe: r.missed_mode_probe,
         }),
         envelope: None,
+        nonlinear: None,
     };
     (case, Ok(solved))
 }
@@ -460,6 +462,7 @@ pub(crate) fn combine_response(
         areas,
         modal: None,
         envelope: None,
+        nonlinear: None,
     }
 }
 

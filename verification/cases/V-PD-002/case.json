@@ -1,0 +1,41 @@
+{
+  "case_id": "V-PD-002",
+  "title": "P-Delta beyond the Euler load: the geometric stiffness loses positive definiteness",
+  "feature_ids": [
+    "F08-005"
+  ],
+  "model": "model.json",
+  "model_sha256": "05a8b010f58001ff85bc4a9b068145ed2f22b9c7003c9573ca586fe2d5fcc7d8",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Euler buckling load of a fixed-free column P_cr = pi^2 EI/(4 L^2); a load above it makes the tangent stiffness indefinite",
+    "derivation": [
+      "P = 1.5 P_cr > P_cr: the P-Delta stiffness K_e + K_g is not positive definite",
+      "the linear case still solves: UZ = -P L/(E A)"
+    ]
+  },
+  "expected_status": [
+    {
+      "case": "PD",
+      "completion": "partial",
+      "physical_status": "physical_limit",
+      "message_contains": "positive definite"
+    }
+  ],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "LIN",
+      "entity": "T",
+      "component": "UZ",
+      "value": -0.007402203300817018,
+      "unit": "m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

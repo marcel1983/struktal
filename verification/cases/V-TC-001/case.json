@@ -1,0 +1,112 @@
+{
+  "case_id": "V-TC-001",
+  "title": "Tension-only and compression-only bars in parallel: active-set iteration against the closed form",
+  "feature_ids": [
+    "F04-009"
+  ],
+  "model": "model.json",
+  "model_sha256": "b47aa0456e3c5b89f358465c91eba469dce8d1db0a55fa3e98dec5c7e03991a5",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Parallel axial bars with the same EA/L: the tension-only and compression-only bars switch off in the forbidden sign, closed form",
+    "derivation": [
+      "EA/L = E A / L; under tension the elastic and tension-only bars share P: u = P/(2 EA/L), N = P/2 each; the compression-only bar is slack",
+      "under compression the elastic and compression-only bars share P: u = -P/(2 EA/L), N = -P/2 each; the tension-only bar is slack"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "T",
+      "entity": "B",
+      "component": "UX",
+      "value": 5e-05,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "T",
+      "entity": "A",
+      "component": "FX",
+      "value": -100000.0,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "T",
+      "entity": "E",
+      "component": "P",
+      "value": 50000.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "frame_station",
+      "case": "T",
+      "entity": "T",
+      "component": "P",
+      "value": 50000.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "frame_station",
+      "case": "T",
+      "entity": "C",
+      "component": "P",
+      "value": 0.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "joint_displacement",
+      "case": "C",
+      "entity": "B",
+      "component": "UX",
+      "value": -5e-05,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "C",
+      "entity": "A",
+      "component": "FX",
+      "value": 100000.0,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "C",
+      "entity": "E",
+      "component": "P",
+      "value": -50000.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "frame_station",
+      "case": "C",
+      "entity": "T",
+      "component": "P",
+      "value": 0.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "frame_station",
+      "case": "C",
+      "entity": "C",
+      "component": "P",
+      "value": -50000.0,
+      "unit": "N",
+      "rel": 0.5
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

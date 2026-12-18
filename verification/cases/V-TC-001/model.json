@@ -1,0 +1,138 @@
+{
+  "schema_version": 11,
+  "title": "V-TC-001 tension/compression-only bars",
+  "units": {
+    "force": "N",
+    "length": "m"
+  },
+  "materials": [
+    {
+      "name": "STEEL",
+      "e": 200000000000.0,
+      "nu": 0.3,
+      "unit_weight": 0.0
+    }
+  ],
+  "sections": [
+    {
+      "name": "B",
+      "material": "STEEL",
+      "area": 0.01,
+      "i33": 0.0001,
+      "i22": 0.0001,
+      "j": 0.0002
+    }
+  ],
+  "joints": [
+    {
+      "name": "A",
+      "x": 0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "B",
+      "x": 2.0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "name": "E",
+      "i": "A",
+      "j": "B",
+      "section": "B"
+    },
+    {
+      "name": "T",
+      "i": "A",
+      "j": "B",
+      "section": "B",
+      "tension_only": true
+    },
+    {
+      "name": "C",
+      "i": "A",
+      "j": "B",
+      "section": "B",
+      "compression_only": true
+    }
+  ],
+  "load_patterns": [
+    {
+      "name": "TENS"
+    },
+    {
+      "name": "COMP"
+    }
+  ],
+  "joint_loads": [
+    {
+      "pattern": "TENS",
+      "joint": "B",
+      "values": [
+        100000.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "pattern": "COMP",
+      "joint": "B",
+      "values": [
+        -100000.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frame_loads": [],
+  "load_cases": [
+    {
+      "type": "NonlinearStatic",
+      "name": "T",
+      "loads": [
+        {
+          "pattern": "TENS",
+          "scale": 1.0
+        }
+      ],
+      "geometric": "None"
+    },
+    {
+      "type": "NonlinearStatic",
+      "name": "C",
+      "loads": [
+        {
+          "pattern": "COMP",
+          "scale": 1.0
+        }
+      ],
+      "geometric": "None"
+    }
+  ],
+  "combinations": []
+}

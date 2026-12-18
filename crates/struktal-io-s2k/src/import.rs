@@ -278,7 +278,7 @@ impl Importer<'_> {
             let nu = self.opt_num(T, row, "U12").unwrap_or(0.0);
             let unit_weight = self.num_or(T, row, "UnitWeight", 0.0);
             let mass_density = self.num_or(T, row, "UnitMass", 0.0);
-            out.push(Material { name, e, nu, g, unit_weight, mass_density });
+            out.push(Material { name, e, nu, g, unit_weight, mass_density, nonlinear: None });
         }
         out
     }
@@ -326,6 +326,7 @@ impl Importer<'_> {
                 j: self.need_num(T, row, "TorsConst") * self.num_or(T, row, "JMod", 1.0),
                 as2: self.num_or(T, row, "AS2", 0.0) * self.num_or(T, row, "A2Mod", 1.0),
                 as3: self.num_or(T, row, "AS3", 0.0) * self.num_or(T, row, "A3Mod", 1.0),
+                fibers: None,
             };
             let m_mod = self.num_or(T, row, "MMod", 1.0);
             let section = with_unit_factors(section, w_mod / a_mod, m_mod / a_mod, materials);
@@ -502,7 +503,18 @@ impl Importer<'_> {
                 continue;
             };
             index.insert(name.clone(), frames.len());
-            frames.push(Frame { name, i, j, section, angle_deg: 0.0, releases: None, offsets: None, auto_mesh: None });
+            frames.push(Frame {
+                name,
+                i,
+                j,
+                section,
+                angle_deg: 0.0,
+                releases: None,
+                offsets: None,
+                auto_mesh: None,
+                tension_only: false,
+                compression_only: false,
+            });
         }
 
         const LA: &str = "FRAME LOCAL AXES ASSIGNMENTS 1 - TYPICAL";

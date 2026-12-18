@@ -2252,4 +2252,251 @@ write("V-SEIS-003", "Auto seismic load with no mass above the base: an error tha
     exp("joint_displacement", "S", "B", "UX", 1000.0 * Hc**3 / (3 * E * EI_c["i33"]), "m"),
 ], expected_status=[{"case": "SX", "completion": "error", "physical_status": "indeterminate", "message_contains": "no mass along X"}])
 
+# ---------------------------------------------------------------- P-Delta
+Lp, Hp, Pp = 5.0, 1000.0, 500_000.0
+EI_p = E * I
+kp = math.sqrt(Pp / EI_p)
+w_pd = Hp / (Pp * kp) * (math.tan(kp * Lp) - kp * Lp)
+rot_pd = Hp / Pp * (1.0 / math.cos(kp * Lp) - 1.0)
+M0_pd = Hp * math.tan(kp * Lp) / kp
+w_lin = Hp * Lp**3 / (3 * EI_p)
+rot_lin = Hp * Lp**2 / (2 * EI_p)
+uz_ax = -Pp * Lp / (E * SEC["area"])
+write("V-PD-001", "P-Delta cantilever column: axial compression plus lateral load against the beam-column solution", ["F08-005", "F08-001", "F18"], model(
+    "V-PD-001 P-Delta cantilever",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lp)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 32}}],
+    [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [Hp, 0.0, -Pp, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"},
+    ],
+    schema=9,
+), {"kind": "analytical", "source": "Beam-column with constant axial compression and a tip lateral load (Euler-Bernoulli, no shear), exact stability functions",
+    "derivation": ["EI w'''' + P w'' = 0, k^2 = P/(EI)",
+                   "tip deflection H (tan(kL) - kL)/(P k), tip rotation H (sec(kL) - 1)/P",
+                   "base moment -H tan(kL)/k = -(H L + P w(L)); reactions FX = -H, FZ = P",
+                   "linear case: H L^3/(3 EI), H L^2/(2 EI), axial shortening -P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "T", "UX", w_lin, "m"),
+    exp("joint_displacement", "LIN", "T", "UZ", uz_ax, "m"),
+    exp("joint_displacement", "LIN", "T", "RY", rot_lin, "rad"),
+    exp("joint_reaction", "LIN", "A", "FX", -Hp, "N"),
+    exp("joint_reaction", "LIN", "A", "FZ", Pp, "N"),
+    exp("joint_reaction", "LIN", "A", "MY", -Hp * Lp, "N*m"),
+    exp("joint_displacement", "PD", "T", "UX", w_pd, "m"),
+    exp("joint_displacement", "PD", "T", "UZ", uz_ax, "m"),
+    exp("joint_displacement", "PD", "T", "RY", rot_pd, "rad"),
+    exp("joint_reaction", "PD", "A", "FX", -Hp, "N"),
+    exp("joint_reaction", "PD", "A", "FZ", Pp, "N"),
+    exp("joint_reaction", "PD", "A", "MY", -M0_pd, "N*m"),
+])
+
+Pcr_p = math.pi**2 * EI_p / (4 * Lp**2)
+P_over = 1.5 * Pcr_p
+write("V-PD-002", "P-Delta beyond the Euler load: the geometric stiffness loses positive definiteness", ["F08-005"], model(
+    "V-PD-002 P-Delta buckling limit",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lp)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 16}}],
+    [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [0.0, 0.0, -P_over, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}], "geometric": "PDelta"},
+    ],
+    schema=9,
+), {"kind": "analytical", "source": "Euler buckling load of a fixed-free column P_cr = pi^2 EI/(4 L^2); a load above it makes the tangent stiffness indefinite",
+    "derivation": ["P = 1.5 P_cr > P_cr: the P-Delta stiffness K_e + K_g is not positive definite",
+                   "the linear case still solves: UZ = -P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "T", "UZ", -P_over * Lp / (E * SEC["area"]), "m"),
+], expected_status=[{"case": "PD", "completion": "partial", "physical_status": "physical_limit", "message_contains": "positive definite"}])
+
+# ---------------------------------------------------------------- material nonlinearity (fiber sections)
+Anl, Lnl, fynl, bnl = 1e-3, 2.0, 250e6, 0.01
+a_nl = 0.02
+fib_bar = [{"area": Anl / 4.0, "y": y, "z": z} for y in (-a_nl, a_nl) for z in (-a_nl, a_nl)]
+Fy_nl = fynl * Anl
+Pnl = 400_000.0
+uy_nl = fynl / E * Lnl
+kpost_nl = bnl * E * Anl / Lnl
+u_nl = uy_nl + (Pnl - Fy_nl) / kpost_nl
+u_lin_nl = Pnl * Lnl / (E * Anl)
+write("V-NL-001", "Bilinear uniaxial material in a fiber bar: elastic, yield and hardening against the closed form", ["F12-001", "F12-002"], model(
+    "V-NL-001 bilinear fiber bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lnl, 0, 0)],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_bar}], [{"name": "L"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "L", "joint": "2", "values": [Pnl, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "L", "scale": 1.0}],
+         "geometric": "None", "steps": 8, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=10,
+), {"kind": "analytical", "source": "Bilinear kinematic-hardening uniaxial bar under constant axial force, closed form",
+    "derivation": ["yield strain ey = fy/E and yield force Fy = fy A",
+                   "for P > Fy: u = ey L + (P - Fy)/(b E A / L)",
+                   "linear case: u = P L/(E A)"]}, [
+    exp("joint_displacement", "LIN", "2", "UX", u_lin_nl, "m"),
+    exp("joint_reaction", "LIN", "1", "FX", -Pnl, "N"),
+    exp("joint_displacement", "NL", "2", "UX", u_nl, "m"),
+    exp("joint_reaction", "NL", "1", "FX", -Pnl, "N"),
+])
+
+depth_nl, width_nl, Lb = 0.3, 0.2, 2.0
+ny_nl, nz_nl = 20, 4
+dy_nl, dz_nl = depth_nl / ny_nl, width_nl / nz_nl
+fib_bend = []
+for iy in range(ny_nl):
+    y = -depth_nl / 2 + (iy + 0.5) * dy_nl
+    for iz in range(nz_nl):
+        z = -width_nl / 2 + (iz + 0.5) * dz_nl
+        fib_bend.append({"area": dy_nl * dz_nl, "y": y, "z": z})
+kappa_nl = 0.02
+
+
+def stress_nl(eps):
+    ey = fynl / E
+    if abs(eps) <= ey:
+        return E * eps
+    return math.copysign(fynl + bnl * E * (abs(eps) - ey), eps)
+
+
+M3_nl = sum(-f["y"] * stress_nl(-f["y"] * kappa_nl) * f["area"] for f in fib_bend)
+I33_nl = sum(f["area"] * f["y"] ** 2 for f in fib_bend)
+kappa_lin_nl = M3_nl / (E * I33_nl)
+uz_nl = kappa_nl * Lb**2 / 2
+ry_nl = -kappa_nl * Lb
+write("V-NL-002", "Fiber section under a constant end moment: distributed plasticity against the fiber sum", ["F12-001", "F12-002"], model(
+    "V-NL-002 fiber cantilever pure bending",
+    [J("1", 0, 0, 0, FIX), J("2", Lb, 0, 0)],
+    [{"name": "BEAM", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-4, "fibers": fib_bend}], [{"name": "L"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "L", "joint": "2", "values": [0.0, 0.0, 0.0, 0.0, -M3_nl, 0.0]}],
+    cases=[
+        {"type": "LinearStatic", "name": "LIN", "loads": [{"pattern": "L", "scale": 1.0}]},
+        {"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "L", "scale": 1.0}],
+         "geometric": "None", "steps": 10, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=10,
+), {"kind": "analytical", "source": "Fiber section under constant end moment: independent fiber sum in tools/gen_cases.py, constant curvature Euler-Bernoulli",
+    "derivation": ["fiber strain eps = -y kappa3; bilinear stress from fy, E, b",
+                   "M3 = sum(-y sigma A); a cantilever under a constant moment has constant curvature",
+                   "tip UZ = kappa L^2/2 and RY = -kappa L; linear case kappa = M3/(E I33)"]}, [
+    exp("joint_displacement", "LIN", "2", "UZ", kappa_lin_nl * Lb**2 / 2, "m"),
+    exp("joint_displacement", "LIN", "2", "RY", -kappa_lin_nl * Lb, "rad"),
+    exp("joint_reaction", "LIN", "1", "MY", M3_nl, "N*m"),
+    exp("joint_displacement", "NL", "2", "UZ", uz_nl, "m"),
+    exp("joint_displacement", "NL", "2", "RY", ry_nl, "rad"),
+    exp("joint_reaction", "NL", "1", "MY", M3_nl, "N*m"),
+])
+
+# ---------------------------------------------------------------- tension/compression-only bars (decision 0031)
+Atc, Ltc, Ptc = 0.01, 2.0, 100_000.0
+utc = Ptc * Ltc / (2 * E * Atc)
+write("V-TC-001", "Tension-only and compression-only bars in parallel: active-set iteration against the closed form", ["F04-009"], model(
+    "V-TC-001 tension/compression-only bars",
+    [J("A", 0, 0, 0, FIX), J("B", Ltc, 0, 0)],
+    [{"name": "E", "i": "A", "j": "B", "section": "B"},
+     {"name": "T", "i": "A", "j": "B", "section": "B", "tension_only": True},
+     {"name": "C", "i": "A", "j": "B", "section": "B", "compression_only": True}],
+    [SEC], [{"name": "TENS"}, {"name": "COMP"}],
+    joint_loads=[{"pattern": "TENS", "joint": "B", "values": [Ptc, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "B", "values": [-Ptc, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}], "geometric": "None"},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}], "geometric": "None"},
+    ],
+    schema=11,
+), {"kind": "analytical", "source": "Parallel axial bars with the same EA/L: the tension-only and compression-only bars switch off in the forbidden sign, closed form",
+    "derivation": ["EA/L = E A / L; under tension the elastic and tension-only bars share P: u = P/(2 EA/L), N = P/2 each; the compression-only bar is slack",
+                   "under compression the elastic and compression-only bars share P: u = -P/(2 EA/L), N = -P/2 each; the tension-only bar is slack"]}, [
+    exp("joint_displacement", "T", "B", "UX", utc, "m"),
+    exp("joint_reaction", "T", "A", "FX", -Ptc, "N"),
+    exp("frame_station", "T", "E", "P", Ptc / 2, "N", 0.5),
+    exp("frame_station", "T", "T", "P", Ptc / 2, "N", 0.5),
+    exp("frame_station", "T", "C", "P", 0.0, "N", 0.5),
+    exp("joint_displacement", "C", "B", "UX", -utc, "m"),
+    exp("joint_reaction", "C", "A", "FX", Ptc, "N"),
+    exp("frame_station", "C", "E", "P", -Ptc / 2, "N", 0.5),
+    exp("frame_station", "C", "T", "P", 0.0, "N", 0.5),
+    exp("frame_station", "C", "C", "P", -Ptc / 2, "N", 0.5),
+])
+
+# ---------------------------------------------------------------- OOFEM isoasymm1d asymmetric elastic (decision 0032)
+Ect, Ett, mat_m = 10e9, 30e9, 15.0
+Amat, Lmat = 0.01, 2.0
+a_mat = 0.02
+fib_mat = [{"area": Amat / 4.0, "y": y, "z": z} for y in (-a_mat, a_mat) for z in (-a_mat, a_mat)]
+
+
+def stress_isoasymm1d(eps, ec=Ect, et=Ett, m=mat_m):
+    x = m * eps
+    ax = abs(x)
+    log_cosh = ax + math.log(0.5 * (1.0 + math.exp(-2.0 * ax)))
+    return 0.5 * (et - ec) * (log_cosh / m) + eps * 0.5 * (ec + et)
+
+
+def strain_for_stress(target):
+    lo, hi = -1.0, 1.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if stress_isoasymm1d(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+Pmat = 100_000.0
+eps_t_mat = strain_for_stress(Pmat / Amat)
+eps_c_mat = strain_for_stress(-Pmat / Amat)
+write("V-MAT-001", "OOFEM isoasymm1d asymmetric elastic material in a fiber bar: tension and compression against the closed-form law", ["F12-001"], model(
+    "V-MAT-001 OOFEM asymmetric elastic bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lmat, 0, 0)],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_mat}], [{"name": "TENS"}, {"name": "COMP"}],
+    materials=[{"name": "S", "e": Ect, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "AsymmetricElastic", "tension_modulus": Ett, "smoothing": mat_m}}],
+    joint_loads=[{"pattern": "TENS", "joint": "2", "values": [Pmat, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "2", "values": [-Pmat, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 5, "max_iterations": 50, "tolerance": 1e-11},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 5, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=11,
+), {"kind": "analytical", "source": "OOFEM IsotropicAsymmetric1DMaterial (isoasymm1d) formula: stress = 0.5(Et-Ec) ln(cosh(m eps))/m + 0.5(Ec+Et) eps; strain by bisection in tools/gen_cases.py",
+    "derivation": ["uniform axial strain in the fiber bar: u = eps L, reaction = -P",
+                   "tension and compression use the same smooth asymmetric law; moduli Ec=10 GPa, Et=30 GPa, m=15"]}, [
+    exp("joint_displacement", "T", "2", "UX", eps_t_mat * Lmat, "m"),
+    exp("joint_reaction", "T", "1", "FX", -Pmat, "N"),
+    exp("joint_displacement", "C", "2", "UX", eps_c_mat * Lmat, "m"),
+    exp("joint_reaction", "C", "1", "FX", Pmat, "N"),
+])
+
+# ---------------------------------------------------------------- zero I22 and J section (2D frame)
+Lz0, Pz0 = 4.0, 10_000.0
+Z2D = {"name": "B", "material": "STEEL", "area": 0.01, "i33": 1e-4, "i22": 0.0, "j": 0.0}
+write("V-ZERO-001", "Section with zero I22 and J in a 2D frame: out-of-plane DOFs restrained, in-plane cantilever response", ["F02-001"], model(
+    "V-ZERO-001 zero I22 and J",
+    [J("A", 0, 0, 0, FIX), J("B", Lz0, 0, 0, [False, True, False, True, False, True])],
+    [{"name": "BEAM", "i": "A", "j": "B", "section": "B"}],
+    [Z2D], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "B", "values": [0.0, 0.0, -Pz0, 0.0, 0.0, 0.0]}],
+    schema=11,
+), {"kind": "analytical", "source": "Euler-Bernoulli cantilever in the 1-2 plane with I22 = J = 0 and out-of-plane DOFs restrained",
+    "derivation": ["I22 and J only affect out-of-plane bending and torsion, both restrained",
+                   "UZ = -P L^3/(3 E I33), RY = P L^2/(2 E I33), base FZ = P, MY = -P L"]}, [
+    exp("joint_displacement", "LC1", "B", "UZ", -Pz0 * Lz0**3 / (3 * E * Z2D["i33"]), "m"),
+    exp("joint_displacement", "LC1", "B", "RY", Pz0 * Lz0**2 / (2 * E * Z2D["i33"]), "rad"),
+    exp("joint_reaction", "LC1", "A", "FZ", Pz0, "N"),
+    exp("joint_reaction", "LC1", "A", "MY", -Pz0 * Lz0, "N*m"),
+])
+
 print("cases written to", ROOT)
