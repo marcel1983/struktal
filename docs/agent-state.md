@@ -40,9 +40,9 @@ Actualizado: 2026-12-17. Guía de origen: `GUIA_AGENTE_MOTOR_FEM_RUST_COMPATIBIL
 
 ## Siguiente paso concreto
 
-Objetivo del usuario: herramienta open source para su propio trabajo, con modelos que suelen tener losas o muros. Orden acordado el 2026-11-05: 1) resto de pórticos, 2) lo que pide un modelo real (secciones paramétricas, cargas, subdivisión, envolventes), 3) S2K, 4) láminas, 5) masas, modos y espectro. El 2026-12-17 se añadió el plan para igualar el alcance no lineal de OpenSees (`docs/plan-no-lineal.md`), con la fase 1 (P-Delta) hecha.
+Objetivo del usuario: herramienta open source para su propio trabajo, con modelos que suelen tener losas o muros. Orden acordado el 2026-11-05: 1) resto de pórticos, 2) lo que pide un modelo real (secciones paramétricas, cargas, subdivisión, envolventes), 3) S2K, 4) láminas, 5) masas, modos y espectro. El 2026-12-17 se añadió el plan general para alcanzar a OpenSees (`docs/plan-opensees.md`, decisión 0030) y el plan no lineal detallado (`docs/plan-no-lineal.md`), con las fases 1 y 2 parcial hechas.
 
-1. **Plan no lineal, fase 2 (resto) y fase 3:** decidir el backend indefinido/no simétrico para ablandamiento/colapso/arc-length; añadir hormigón e histéresis, control por desplazamiento, P-Delta combinado con fibras, secciones mixtas y S2K; después enlaces no lineales y rótulas (fase 3).
+1. **Plan para alcanzar a OpenSees (`docs/plan-opensees.md`):** F1 primero (decidir e implementar backend indefinido/no simétrico, control por desplazamiento y arco); F0 en paralelo (brechas lineales: cargas proyectadas, temperatura, ejes locales de nudo, I23, I22/J nulas, links lineales); después F2 (resto de materiales, secciones mixtas, `forceBeamColumn`, rótulas), F3, F4, F5, F6, F7 y F8.
 2. Contraste con SAP2000 de `ejemplo_lineal` y `ejemplo_combos_lineal`, que ya se importan y resuelven sin modificarlos (decisión 0024), cuando se revise la licencia: modos, fuente de masa y sismo automático.
 3. Probar el importador con un modelo real del usuario, con losas o muros, su malla y un espectro: mallas y espectros completos solo se han probado con archivos escritos a mano (decisiones 0021 y 0022).
 4. Lo demás que bloquea modelos locales: cargas proyectadas, temperatura, ejes locales de nudo, I23 real, secciones con I22 o J nulas, links.

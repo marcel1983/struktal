@@ -1,6 +1,6 @@
 # Plan para igualar el alcance no lineal de OpenSees
 
-Fecha: 2026-12-17. Estado: en ejecución. Fase 1 (P-Delta en barras) implementada y verificada; fase 2 parcial (materiales uniaxiales bilineal/elastoplástico perfecto, secciones de fibra homogéneas, barra no lineal y Newton con pasos de carga); el resto de fases está planificado. Decisiones relacionadas: 0013 (motores externos como segunda opinión), 0027 (arquitectura del plan), 0028 (P-Delta) y 0029 (materiales y fibras).
+Fecha: 2026-12-17. Estado: en ejecución. Parte no lineal del plan general `docs/plan-opensees.md` (decisión 0030). Fase 1 (P-Delta en barras) implementada y verificada; fase 2 parcial (materiales uniaxiales bilineal/elastoplástico perfecto, secciones de fibra homogéneas, barra no lineal y Newton con pasos de carga); el resto de fases está planificado. Decisiones relacionadas: 0013 (motores externos como segunda opinión), 0027 (arquitectura del plan), 0028 (P-Delta) y 0029 (materiales y fibras).
 
 ## Objetivo y límites
 
