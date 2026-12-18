@@ -1436,7 +1436,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 fibers: fibers.iter().map(|f| FiberPoint { area: f.area, y: f.y, z: f.z }).collect(),
                 material: match mt.nonlinear {
                     Some(law) => FiberMaterial::new(mt.e, law),
-                    None => FiberMaterial { e: mt.e, fy: f64::INFINITY, hardening: 0.0 },
+                    None => FiberMaterial::elastic(mt.e),
                 },
                 g: props.g,
                 j: sc.j,

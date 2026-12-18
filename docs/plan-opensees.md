@@ -24,9 +24,9 @@ Alcanzar **paridad funcional** con OpenSees en el análisis estructural que cubr
 | Dinámica modal y espectro | Implementados modos propios, CQC/SRSS, sismo automático por coeficiente |
 | Lector S2K | Estricto, barras y áreas con malla, masa, modos, espectros y sismo por coeficiente |
 | No lineal | Fase 1 completa: P-Delta en barras (F08-005). Fase 2 parcial: materiales `Bilinear`/`ElasticPerfectlyPlastic`, secciones de fibra homogéneas, barra Euler–Bernoulli y Newton con pasos de carga (F12-001/F12-002 parciales) |
-| Verificación | 71 casos, 71/71 `pass` con ambos backends; 191 pruebas |
-| Comparación OpenSeesPy 3.8 | 67 `match`, 7 `FORM-DIFF`, 2 `DIFF` (V-TRI-001), 7 `ONLY-ST`, 7 `both-stop`, 14 `n/a` |
-| Bases de terceros | PyNiteFEA 3.3.0 (MIT): barras solo tracción/compresión portadas y verificadas (V-TC-001, `match` exacto). OOFEM (LGPL-2.1-or-later): base documentada para fases avanzadas, sin código copiado todavía |
+| Verificación | 72 casos, 72/72 `pass` con ambos backends; 193 pruebas |
+| Comparación OpenSeesPy 3.8 | 67 `match`, 7 `FORM-DIFF`, 2 `DIFF` (V-TRI-001), 7 `ONLY-ST`, 7 `both-stop`, 16 `n/a` |
+| Bases de terceros | PyNiteFEA 3.3.0 (MIT): barras solo tracción/compresión portadas y verificadas (V-TC-001, `match` exacto). OOFEM (LGPL-2.1-or-later): ley `AsymmetricElastic` portada (V-MAT-001); resto de módulos en la cola de tareas |
 
 **Brecha principal frente a OpenSees:** solver indefinido/no simétrico y control por desplazamiento/arco; catálogo de materiales y secciones; elementos y enlaces no lineales; grandes desplazamientos y pandeo; historia temporal; láminas y sólidos no lineales; etapas y dependencia temporal; análisis avanzados y E/S no lineal.
 
@@ -62,7 +62,7 @@ Solo se toma lo necesario para igualar a OpenSees, con atribución y licencia en
 | Fuente | Licencia | Qué se toma / se tomará | Estado |
 |---|---|---|---|
 | **PyNiteFEA 3.3.0** | MIT | **Hecho:** conjunto activo de barras solo tracción / solo compresión (`Analysis._first_order`, `_check_TC_convergence`, `_PDelta` y `Member3D` inactivo), con V-TC-001 y coincidencia exacta con PyNite. **Siguiente:** rótulas plásticas concentradas y pushover adaptativo (`Analysis._pushover_step`, `_yield_fraction`, `_check_pushover_stiffness`; `Section.SteelSection.Phi/G`; `Member3D.km`, `_hinge_gradients`) | T/C hecho; pushover pendiente |
-| **OOFEM** | LGPL-2.1-or-later | Base para fases avanzadas: control no lineal y arco (`src/sm/EngineeringModels/nlinearstatic.C`), pandeo lineal (`linearstability.C`), dinámica no lineal (`nlineardynamic.C`, `diidynamic.C`), transporte transitorio (`src/tm/EngineeringModels/`), materiales (`src/sm/Materials/ConcreteMaterials/`, `misesmat.C`, `rankinemat.C`, `1D/isoasymm1d.C`), elementos (`src/sm/Elements/Beams/libeam3dnl.C`, `src/sm/Elements/Shells/mitc4.C`, `shell7base.C`) | Base documentada; sin código copiado todavía |
+| **OOFEM** | LGPL-2.1-or-later | **Hecho:** ley uniaxial `AsymmetricElastic` portada de `src/sm/Materials/1D/isoasymm1d.C` (V-MAT-001, decisión 0032). **Siguiente:** control no lineal y arco (`src/sm/EngineeringModels/nlinearstatic.C`), pandeo lineal (`linearstability.C`), dinámica no lineal (`nlineardynamic.C`, `diidynamic.C`), transporte transitorio (`src/tm/EngineeringModels/`), materiales (`ConcreteMaterials/`, `misesmat.C`, `rankinemat.C`), elementos (`Beams/libeam3dnl.C`, `Shells/mitc4.C`, `shell7base.C`) | Parcial: una ley portada; resto planificado |
 
 No se portan módulos de OOFEM de transporte, multiphysics, paralelización MPI ni otros que no hagan falta para la paridad estructural con OpenSees.
 

@@ -12,6 +12,7 @@ Fecha: 2026-12-17. Struktal 0.1.0 con esquema v9 (fase 1 del plan: P-Delta) fren
 | Secciones de fibra / plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | `sections[].fibers` + barra Euler–Bernoulli con Newton y `steps` | **Parcial** (fase 2): fibras homogéneas, solo control de carga; coincide con OpenSees `dispBeamColumn` en V-NL-002 |
 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores) | `zeroLength`/`twoNodeLink` + materiales | no existe | No implementado (fase 3) |
 | Barras solo tracción / solo compresión | `ElasticPPGap`/`ENT` en cerchas | `frames[].tension_only` / `compression_only` | **Implementado** (decisión 0031, portado de PyNiteFEA); V-TC-001 coincide exactamente con PyNiteFEA 3.3.0 (`match`) |
+| Material elástico asimétrico tracción/compresión | sin ley exacta equivalente | `AsymmetricElastic` (portado de OOFEM `isoasymm1d`) | **Implementado** (decisión 0032); V-MAT-001 con fórmula y bisección independiente; OpenSees `n/a` |
 | Grandes desplazamientos | `geomTransf Corotational` | solo P-Delta | No implementado (fase 4) |
 | Pandeo lineal | montado con rigidez geométrica y autovalores | no existe; solver indefinido pendiente | No implementado (fase 4) |
 | Historia temporal lineal y no lineal | `integrator Newmark`/`HHT`/`GeneralizedAlpha`, `Transient` | no existe | No implementado (fase 5) |

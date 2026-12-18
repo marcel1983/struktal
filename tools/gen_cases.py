@@ -2427,4 +2427,57 @@ write("V-TC-001", "Tension-only and compression-only bars in parallel: active-se
     exp("frame_station", "C", "C", "P", -Ptc / 2, "N", 0.5),
 ])
 
+# ---------------------------------------------------------------- OOFEM isoasymm1d asymmetric elastic (decision 0032)
+Ect, Ett, mat_m = 10e9, 30e9, 15.0
+Amat, Lmat = 0.01, 2.0
+a_mat = 0.02
+fib_mat = [{"area": Amat / 4.0, "y": y, "z": z} for y in (-a_mat, a_mat) for z in (-a_mat, a_mat)]
+
+
+def stress_isoasymm1d(eps, ec=Ect, et=Ett, m=mat_m):
+    x = m * eps
+    ax = abs(x)
+    log_cosh = ax + math.log(0.5 * (1.0 + math.exp(-2.0 * ax)))
+    return 0.5 * (et - ec) * (log_cosh / m) + eps * 0.5 * (ec + et)
+
+
+def strain_for_stress(target):
+    lo, hi = -1.0, 1.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if stress_isoasymm1d(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+Pmat = 100_000.0
+eps_t_mat = strain_for_stress(Pmat / Amat)
+eps_c_mat = strain_for_stress(-Pmat / Amat)
+write("V-MAT-001", "OOFEM isoasymm1d asymmetric elastic material in a fiber bar: tension and compression against the closed-form law", ["F12-001"], model(
+    "V-MAT-001 OOFEM asymmetric elastic bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lmat, 0, 0)],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_mat}], [{"name": "TENS"}, {"name": "COMP"}],
+    materials=[{"name": "S", "e": Ect, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "AsymmetricElastic", "tension_modulus": Ett, "smoothing": mat_m}}],
+    joint_loads=[{"pattern": "TENS", "joint": "2", "values": [Pmat, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "2", "values": [-Pmat, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 5, "max_iterations": 50, "tolerance": 1e-11},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 5, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=11,
+), {"kind": "analytical", "source": "OOFEM IsotropicAsymmetric1DMaterial (isoasymm1d) formula: stress = 0.5(Et-Ec) ln(cosh(m eps))/m + 0.5(Ec+Et) eps; strain by bisection in tools/gen_cases.py",
+    "derivation": ["uniform axial strain in the fiber bar: u = eps L, reaction = -P",
+                   "tension and compression use the same smooth asymmetric law; moduli Ec=10 GPa, Et=30 GPa, m=15"]}, [
+    exp("joint_displacement", "T", "2", "UX", eps_t_mat * Lmat, "m"),
+    exp("joint_reaction", "T", "1", "FX", -Pmat, "N"),
+    exp("joint_displacement", "C", "2", "UX", eps_c_mat * Lmat, "m"),
+    exp("joint_reaction", "C", "1", "FX", Pmat, "N"),
+])
+
 print("cases written to", ROOT)

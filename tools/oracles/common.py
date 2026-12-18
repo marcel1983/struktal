@@ -79,7 +79,10 @@ def load_model(path):
         mat["unit_weight"] = mat.get("unit_weight", 0.0) * f / l**3
         mat["mass_density"] = mat.get("mass_density", 0.0) * f / l**4
         if mat.get("nonlinear") is not None:
-            mat["nonlinear"]["yield_stress"] *= stress
+            if "yield_stress" in mat["nonlinear"]:
+                mat["nonlinear"]["yield_stress"] *= stress
+            if "tension_modulus" in mat["nonlinear"]:
+                mat["nonlinear"]["tension_modulus"] *= stress
     for s in m["sections"]:
         if s.get("shape"):
             raise SystemExit("parametric sections are not translated: their properties would only repeat the same formulas")

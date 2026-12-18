@@ -131,7 +131,12 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
     let has_tc = raw.get("frames").and_then(|v| v.as_array()).is_some_and(|frames| {
         frames.iter().any(|f| f.get("tension_only").is_some() || f.get("compression_only").is_some())
     });
-    if ver < 11 && has_tc {
+    let has_asymmetric = raw.get("materials").and_then(|v| v.as_array()).is_some_and(|items| {
+        items.iter().any(|m| {
+            m.get("nonlinear").and_then(|n| n.get("kind")).and_then(|k| k.as_str()) == Some("AsymmetricElastic")
+        })
+    });
+    if ver < 11 && (has_tc || has_asymmetric) {
         return Err(LoadError::UnsupportedSchema { found: ver });
     }
     if ver < 6 {
@@ -583,6 +588,31 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                 }
                 UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
                     check_positive(yield_stress, &e, "nonlinear.yield_stress", &mut issues);
+                }
+                UniaxialLaw::AsymmetricElastic {
+                    tension_modulus,
+                    tension_failure_strain,
+                    compression_failure_strain,
+                    smoothing,
+                } => {
+                    check_positive(tension_modulus, &e, "nonlinear.tension_modulus", &mut issues);
+                    if !smoothing.is_finite() || smoothing <= 0.0 {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.smoothing",
+                            format!("must be finite and > 0, got {smoothing}"),
+                        ));
+                    }
+                    if let Some(v) = tension_failure_strain
+                        && (!v.is_finite() || v <= 0.0)
+                    {
+                        issues.push(issue(&e, "nonlinear.tension_failure_strain", "must be finite and > 0"));
+                    }
+                    if let Some(v) = compression_failure_strain
+                        && (!v.is_finite() || v >= 0.0)
+                    {
+                        issues.push(issue(&e, "nonlinear.compression_failure_strain", "must be finite and < 0"));
+                    }
                 }
             }
         }
@@ -1961,6 +1991,55 @@ mod tests {
         assert_eq!(*steps, 1);
         v["load_cases"][1]["steps"] = 2.into();
         assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 9 })));
+    }
+
+    #[test]
+    fn asymmetric_elastic_law_validation_and_schema() {
+        let valid = || {
+            let mut m = fiber_cantilever();
+            m.materials[0].nonlinear = Some(UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: Some(0.02),
+                compression_failure_strain: Some(-0.03),
+                smoothing: 15.0,
+            });
+            m
+        };
+        assert!(validate(&valid()).is_ok());
+        let bad_cases = [
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 0.0,
+                tension_failure_strain: None,
+                compression_failure_strain: None,
+                smoothing: 15.0,
+            },
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: None,
+                compression_failure_strain: None,
+                smoothing: 0.0,
+            },
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: Some(-0.01),
+                compression_failure_strain: None,
+                smoothing: 15.0,
+            },
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus: 30e9,
+                tension_failure_strain: None,
+                compression_failure_strain: Some(0.01),
+                smoothing: 15.0,
+            },
+        ];
+        for law in bad_cases {
+            let mut m = valid();
+            m.materials[0].nonlinear = Some(law);
+            assert!(validate(&m).is_err(), "{law:?}");
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&valid())).expect("json");
+        v["schema_version"] = 10.into();
+        assert!(matches!(model_from_json(&v.to_string()), Err(LoadError::UnsupportedSchema { found: 10 })));
     }
 
     #[test]

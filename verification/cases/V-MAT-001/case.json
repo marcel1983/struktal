@@ -1,0 +1,58 @@
+{
+  "case_id": "V-MAT-001",
+  "title": "OOFEM isoasymm1d asymmetric elastic material in a fiber bar: tension and compression against the closed-form law",
+  "feature_ids": [
+    "F12-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "9dbf0e2d57014f0adbd803de49f016ae83112638d1f2ff8da0be868f66016a77",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "OOFEM IsotropicAsymmetric1DMaterial (isoasymm1d) formula: stress = 0.5(Et-Ec) ln(cosh(m eps))/m + 0.5(Ec+Et) eps; strain by bisection in tools/gen_cases.py",
+    "derivation": [
+      "uniform axial strain in the fiber bar: u = eps L, reaction = -P",
+      "tension and compression use the same smooth asymmetric law; moduli Ec=10 GPa, Et=30 GPa, m=15"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "T",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.0009981320158449145,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "T",
+      "entity": "1",
+      "component": "FX",
+      "value": -100000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "C",
+      "entity": "2",
+      "component": "UX",
+      "value": -0.0010018820466056455,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "C",
+      "entity": "1",
+      "component": "FX",
+      "value": 100000.0,
+      "unit": "N"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

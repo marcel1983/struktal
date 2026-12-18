@@ -7,6 +7,11 @@
 //! Material state is the committed plastic strain of every fiber at every
 //! integration point; trials are evaluated from it and only committed when a
 //! load step converges.
+//!
+//! `FiberMaterial::AsymmetricElastic` ports the OOFEM
+//! `IsotropicAsymmetric1DMaterial` (`src/sm/Materials/1D/isoasymm1d.C`,
+//! Copyright (C) 1993-2025 Borek Patzak, LGPL-2.1-or-later; see
+//! THIRD_PARTY_NOTICES.md and LICENSES/LGPL-2.1.txt, decision 0032).
 
 use struktal_core::UniaxialLaw;
 
@@ -26,42 +31,82 @@ pub struct FiberState {
     pub plastic_strain: f64,
 }
 
-/// Uniaxial material with initial modulus, yield stress and hardening ratio.
+/// Uniaxial material law used by the fiber element (decision 0029) plus the
+/// OOFEM `isoasymm1d` asymmetric elastic law (decision 0032).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FiberMaterial {
-    pub e: f64,
-    pub fy: f64,
-    /// Post-yield tangent ratio `Et / E` in `[0, 1)`. Zero is
-    /// elastic-perfectly plastic.
-    pub hardening: f64,
+pub enum FiberMaterial {
+    /// Bilinear kinematic hardening; `hardening` is Et/E in [0, 1). Zero is
+    /// elastic-perfectly plastic; `fy = inf` is linear elastic.
+    Bilinear { e: f64, fy: f64, hardening: f64 },
+    /// OOFEM `isoasymm1d` (LGPL-2.1-or-later): different moduli in tension and
+    /// compression, smooth transition `0.5*(Et-Ec)*ln(cosh(m eps))/m` and
+    /// optional failure strains (stress and tangent zero beyond them).
+    AsymmetricElastic { ec: f64, et: f64, tension_failure: Option<f64>, compression_failure: Option<f64>, m: f64 },
 }
 
 impl FiberMaterial {
+    pub fn elastic(e: f64) -> Self {
+        FiberMaterial::Bilinear { e, fy: f64::INFINITY, hardening: 0.0 }
+    }
+
     pub fn new(e: f64, law: UniaxialLaw) -> Self {
         match law {
-            UniaxialLaw::Bilinear { yield_stress, hardening } => FiberMaterial { e, fy: yield_stress, hardening },
-            UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
-                FiberMaterial { e, fy: yield_stress, hardening: 0.0 }
+            UniaxialLaw::Bilinear { yield_stress, hardening } => {
+                FiberMaterial::Bilinear { e, fy: yield_stress, hardening }
             }
+            UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
+                FiberMaterial::Bilinear { e, fy: yield_stress, hardening: 0.0 }
+            }
+            UniaxialLaw::AsymmetricElastic {
+                tension_modulus,
+                tension_failure_strain,
+                compression_failure_strain,
+                smoothing,
+            } => FiberMaterial::AsymmetricElastic {
+                ec: e,
+                et: tension_modulus,
+                tension_failure: tension_failure_strain,
+                compression_failure: compression_failure_strain,
+                m: smoothing,
+            },
         }
     }
 
     /// Trial stress, tangent and trial state for a total strain, from the
-    /// committed state (linear kinematic hardening return mapping).
+    /// committed state (linear kinematic hardening return mapping, or the
+    /// OOFEM asymmetric elastic law which has no path state).
     pub fn response(&self, strain: f64, committed: FiberState) -> MaterialPoint {
-        let ep = committed.plastic_strain;
-        let sigma_trial = self.e * (strain - ep);
-        let h = if self.hardening > 0.0 { self.hardening * self.e / (1.0 - self.hardening) } else { 0.0 };
-        let eta = sigma_trial - h * ep;
-        if eta.abs() <= self.fy {
-            return MaterialPoint { stress: sigma_trial, tangent: self.e, state: committed };
+        match *self {
+            FiberMaterial::Bilinear { e, fy, hardening } => {
+                let ep = committed.plastic_strain;
+                let sigma_trial = e * (strain - ep);
+                let h = if hardening > 0.0 { hardening * e / (1.0 - hardening) } else { 0.0 };
+                let eta = sigma_trial - h * ep;
+                if eta.abs() <= fy {
+                    return MaterialPoint { stress: sigma_trial, tangent: e, state: committed };
+                }
+                let sign = if eta >= 0.0 { 1.0 } else { -1.0 };
+                let dgamma = (eta.abs() - fy) / (e + h);
+                let new_ep = ep + dgamma * sign;
+                let stress = e * (strain - new_ep);
+                let tangent = if e + h > 0.0 { e * h / (e + h) } else { 0.0 };
+                MaterialPoint { stress, tangent, state: FiberState { plastic_strain: new_ep } }
+            }
+            FiberMaterial::AsymmetricElastic { ec, et, tension_failure, compression_failure, m } => {
+                let failed_tension = strain > 0.0 && tension_failure.is_some_and(|limit| strain > limit);
+                let failed_compression = strain < 0.0 && compression_failure.is_some_and(|limit| strain < limit);
+                if failed_tension || failed_compression {
+                    return MaterialPoint { stress: 0.0, tangent: 0.0, state: committed };
+                }
+                let x = m * strain;
+                let ax = x.abs();
+                // ln(cosh(x)) = |x| + ln((1 + exp(-2|x|)) / 2), stable for large |x|.
+                let log_cosh = ax + ((1.0 + (-2.0 * ax).exp()) * 0.5).ln();
+                let stress = 0.5 * (et - ec) * (log_cosh / m) + strain * 0.5 * (ec + et);
+                let tangent = ec + 0.5 * (1.0 + x.tanh()) * (et - ec);
+                MaterialPoint { stress, tangent, state: committed }
+            }
         }
-        let sign = if eta >= 0.0 { 1.0 } else { -1.0 };
-        let dgamma = (eta.abs() - self.fy) / (self.e + h);
-        let new_ep = ep + dgamma * sign;
-        let stress = self.e * (strain - new_ep);
-        let tangent = if self.e + h > 0.0 { self.e * h / (self.e + h) } else { 0.0 };
-        MaterialPoint { stress, tangent, state: FiberState { plastic_strain: new_ep } }
     }
 }
 
@@ -242,7 +287,7 @@ mod tests {
     fn elastic_fibers_reproduce_the_frame_stiffness_and_end_forces() {
         let fibers = rectangle_fibers(0.3, 0.2, 4, 2);
         let (e, g, j, l) = (200e9, 76.923e9, 3e-4, 4.2);
-        let material = FiberMaterial { e, fy: 1e12, hardening: 0.01 };
+        let material = FiberMaterial::Bilinear { e, fy: 1e12, hardening: 0.01 };
         let committed = vec![FiberState::default(); fiber_state_len(fibers.len())];
         let u: [f64; 12] = [0.01, -0.02, 0.03, 0.004, -0.005, 0.006, -0.007, 0.008, -0.009, -0.002, 0.003, -0.004];
         let r = fiber_element_response(l, material, g, j, &fibers, &committed, &u);
@@ -263,7 +308,7 @@ mod tests {
     #[test]
     fn bilinear_material_yields_hardens_and_unloads_elastically() {
         let (e, fy, b) = (200e9, 250e6, 0.01);
-        let mat = FiberMaterial { e, fy, hardening: b };
+        let mat = FiberMaterial::Bilinear { e, fy, hardening: b };
         let ey = fy / e;
         let elastic = mat.response(0.5 * ey, FiberState::default());
         close(elastic.stress, 0.5 * fy, 1e-6);
@@ -282,6 +327,35 @@ mod tests {
         let again = mat.response(3.0 * ey, yielded.state);
         close(again.stress, yielded.stress, 1e-6);
         close(again.state.plastic_strain, yielded.state.plastic_strain, 1e-12);
+    }
+
+    #[test]
+    fn oofem_asymmetric_elastic_matches_the_formula_and_failure_strains() {
+        let (ec, et, m) = (10e9, 30e9, 15.0);
+        let law = UniaxialLaw::AsymmetricElastic {
+            tension_modulus: et,
+            tension_failure_strain: Some(0.02),
+            compression_failure_strain: Some(-0.03),
+            smoothing: m,
+        };
+        let mat = FiberMaterial::new(ec, law);
+        for eps in [-0.015, -0.002, 0.0, 0.002, 0.01] {
+            let r = mat.response(eps, FiberState::default());
+            let x = m * eps;
+            let stress_ref = 0.5 * (et - ec) * (x.cosh().ln() / m) + eps * 0.5 * (ec + et);
+            let tangent_ref = ec + 0.5 * (1.0 + x.tanh()) * (et - ec);
+            close(r.stress, stress_ref, 1e-6 * stress_ref.abs().max(1.0));
+            close(r.tangent, tangent_ref, 1e-6 * tangent_ref.abs());
+        }
+        let failed_t = mat.response(0.025, FiberState::default());
+        assert_eq!((failed_t.stress, failed_t.tangent), (0.0, 0.0));
+        let failed_c = mat.response(-0.035, FiberState::default());
+        assert_eq!((failed_c.stress, failed_c.tangent), (0.0, 0.0));
+        // Different moduli in tension and compression.
+        let tension = mat.response(0.001, FiberState::default());
+        let compression = mat.response(-0.001, FiberState::default());
+        assert!(tension.tangent > compression.tangent);
+        assert!(tension.stress > -compression.stress);
     }
 
     #[test]

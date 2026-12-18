@@ -35,6 +35,9 @@ def to_ends(fr, span):
 
 
 def check_supported(m):
+    for mat in m["materials"]:
+        if mat.get("nonlinear", {}).get("kind") == "AsymmetricElastic":
+            raise Unsupported(f"material {mat['name']}: OOFEM isoasymm1d asymmetric elastic is not translated to OpenSees")
     for fr in m["frames"]:
         if fr.get("tension_only") or fr.get("compression_only"):
             raise Unsupported(f"frame {fr['orig']}: tension/compression-only is compared with Pynite, not translated to OpenSees")

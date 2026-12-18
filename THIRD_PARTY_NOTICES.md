@@ -40,4 +40,6 @@ SOFTWARE.
 - Copyright: Copyright (C) 1993-2025 Borek Patzak, Czech Technical University, Faculty of Civil Engineering
 - Licencia: GNU Lesser General Public License v2.1 o posterior (LGPL-2.1-or-later), compatible con el proyecto en los términos de la propia LGPL. Los archivos derivados conservarán el aviso de copyright y licencia de OOFEM.
 
-OOFEM se usa como base de referencia para las fases avanzadas del plan (`docs/plan-opensees.md`, decisión 0031): modelos de materiales, elementos, control no lineal y dinámica. En este cambio **no se ha copiado código de OOFEM todavía**; cuando se porte un módulo, se añadirá aquí el archivo de origen y su aviso.
+OOFEM se usa como base para las fases avanzadas del plan (`docs/plan-opensees.md`, decisiones 0031 y 0032).
+
+Código portado: la ley uniaxial `IsotropicAsymmetric1DMaterial` de `src/sm/Materials/1D/isoasymm1d.C` se ha portado a `UniaxialLaw::AsymmetricElastic` en `crates/struktal-core/src/model.rs` y a `FiberMaterial::AsymmetricElastic` en `crates/struktal-elements/src/fibers.rs` (fórmula de tensión y tangente con transición suave y fallo por deformación). El texto de la LGPL-2.1 está en `LICENSES/LGPL-2.1.txt`. Otros módulos de OOFEM se portarán más adelante con el mismo aviso.

@@ -25,9 +25,9 @@ use crate::units::{Dim, UnitSystem};
 /// v10 (2026-12-17): nonlinear uniaxial material laws, fiber sections and
 /// load steps in nonlinear static cases. Older files have none and migrate
 /// unchanged; files with these fields are rejected (decision 0029).
-/// v11 (2026-12-17): tension-only and compression-only frames (decision 0031).
-/// Older files have neither and migrate unchanged; files with these fields
-/// are rejected.
+/// v11 (2026-12-17): tension-only and compression-only frames and the OOFEM
+/// asymmetric elastic uniaxial law (decisions 0031 and 0032). Older files
+/// have none and migrate unchanged; files with these fields are rejected.
 pub const SCHEMA_VERSION: u32 = 11;
 
 pub type Name = String;
@@ -106,14 +106,32 @@ pub enum UniaxialLaw {
     /// Elastic-perfectly plastic: yields at `yield_stress` and keeps the
     /// stress there under further strain in the same direction.
     ElasticPerfectlyPlastic { yield_stress: f64 },
+    /// OOFEM `isoasymm1d` (LGPL-2.1-or-later, decision 0032): smooth transition
+    /// between `tension_modulus` (Et) and the material `e` (Ec) with
+    /// `0.5*(Et-Ec)*ln(cosh(m eps))/m + 0.5*(Ec+Et)*eps`. Optional failure
+    /// strains set the stress and tangent to zero outside the interval.
+    AsymmetricElastic {
+        tension_modulus: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tension_failure_strain: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compression_failure_strain: Option<f64>,
+        #[serde(default = "UniaxialLaw::default_smoothing")]
+        smoothing: f64,
+    },
 }
 
 impl UniaxialLaw {
+    fn default_smoothing() -> f64 {
+        15.0
+    }
+
     pub fn scale_stress(&mut self, factor: f64) {
         match self {
             UniaxialLaw::Bilinear { yield_stress, .. } | UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
                 *yield_stress *= factor
             }
+            UniaxialLaw::AsymmetricElastic { tension_modulus, .. } => *tension_modulus *= factor,
         }
     }
 }

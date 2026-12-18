@@ -25,6 +25,9 @@ def from_pynite(v):
 
 
 def check_supported(m, loads):
+    for mat in m["materials"]:
+        if mat.get("nonlinear") is not None:
+            raise Unsupported(f"material {mat['name']}: nonlinear materials are not translated for Pynite")
     if m.get("constraints"):
         raise Unsupported("no general constraints")
     for j in m["joints"]:
