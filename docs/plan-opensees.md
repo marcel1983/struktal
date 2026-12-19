@@ -1,6 +1,6 @@
 # Plan para alcanzar a OpenSees
 
-Fecha: 2026-12-19. Estado: plan vigente (decisión 0030); integra la hoja de ruta por familia de la rama de áreas planas/axisimétricas. Detalle de la parte no lineal ya ejecutada en `docs/plan-no-lineal.md`; comparativa actual en `docs/comparativa-no-lineal.md`.
+Fecha: 2026-12-19. Estado: plan vigente (decisión 0030); integra la hoja de ruta por familia de las ramas de áreas planas/axisimétricas y de archivos reales. Detalle de la parte no lineal ya ejecutada en `docs/plan-no-lineal.md`; comparativa actual en `docs/comparativa-no-lineal.md`.
 
 ## Objetivo y definición de alcance
 
@@ -24,9 +24,10 @@ Alcanzar **paridad funcional** con OpenSees en el análisis estructural que cubr
 | Dinámica modal y espectro | Implementados modos propios, CQC/SRSS, sismo automático por coeficiente |
 | Lector S2K | Estricto, barras y áreas con malla, masa, modos, espectros y sismo por coeficiente |
 | No lineal | Fase 1 completa: P-Delta en barras (F08-005). Fase 2 parcial: materiales `Bilinear`/`ElasticPerfectlyPlastic` y ley asimétrica OOFEM, secciones de fibra homogéneas, barra Euler–Bernoulli y Newton con pasos de carga (F12-001/F12-002 parciales); barras T/C de PyNiteFEA (F04-009) |
-| Verificación | 77 casos, 77/77 `pass` con ambos backends; 250 pruebas |
+| Verificación | 81 casos, 81/81 `pass` con ambos backends; 255 pruebas |
 | Comparación OpenSeesPy 3.8 | 68 `match` en la suite no lineal previa a la integración; se ampliará con los casos de áreas planas/axisimétricas y láminas de la rama integrada |
 | Bases de terceros | PyNiteFEA 3.3.0 (MIT): barras solo tracción/compresión portadas y verificadas (V-TC-001, `match` exacto). OOFEM (LGPL-2.1-or-later): ley `AsymmetricElastic` portada (V-MAT-001); resto de módulos en la cola de tareas. Oráculos opcionales: CalculiX y Frame3DD (decisiones 0035–0037) |
+| Archivos reales | Contraste local con edificios EDF/EDF2/EDF3/EDF4, ejemplo 2-012a y láminas alabeadas (decisiones 0042–0044); archivos fuera del repo |
 
 **Brecha principal frente a OpenSees:** solver indefinido/no simétrico y control por desplazamiento/arco; catálogo de materiales y secciones; elementos y enlaces no lineales; grandes desplazamientos y pandeo; historia temporal; láminas y sólidos no lineales; etapas y dependencia temporal; análisis avanzados y E/S no lineal.
 
@@ -376,6 +377,7 @@ ejemplo publicado no se marca hecho.
 | F01-004 | Sistemas de coordenadas adicionales y rejillas | specified |
 | F01-005 | Grupos y selecciones | specified |
 | F01-011 | Unidades de masa, tiempo y temperatura | specified |
+| F01-014 | Barras solo carga (load_only), sin rigidez ni masa | verified_independent (decisión 0042) |
 | F02-002 | Secciones paramétricas (T, canal, ángulo, tablas) | partial |
 | F02-004 | Modificadores de rigidez, masa y peso | specified |
 | F02-005 | Secciones variables (no prismáticas) | specified |

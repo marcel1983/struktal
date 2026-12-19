@@ -61,6 +61,8 @@ pub(crate) struct FrameData {
     fiber: Option<FiberFrame>,
     tension_only: bool,
     compression_only: bool,
+    /// No stiffness and no mass; its loads still reach the joints (decision 0042).
+    pub(crate) load_only: bool,
 }
 
 #[derive(Clone)]
@@ -88,6 +90,11 @@ impl FrameStiffness {
     }
 
     fn from_local(fd: &FrameData, k_local: Mat12, name: &str) -> Result<Self, String> {
+        // A load-only frame adds no stiffness: only its fixed-end loads reach the
+        // joints (decision 0042). Validation refuses releases and offsets on it.
+        if fd.load_only {
+            return Ok(Self { k_local, cond: None, k_node: [[0.0; 12]; 12] });
+        }
         let cond = match &fd.release {
             Some((released, springs)) => {
                 Some(Condensation::new(&k_local, *released, *springs).map_err(|e| format!("frame {name}: {e}"))?)
@@ -313,6 +320,10 @@ fn build_case_loads(
             }
             if !axisym.contains(&j) {
                 add_resultant(&mut resultant, s.joint_xyz(j), [0, 1, 2].map(|k| sc * c[k]));
+                // Eccentric moments (decision 0044).
+                for k in 0..3 {
+                    resultant[3 + k] += sc * c[3 + k];
+                }
             }
         }
     }
@@ -1530,6 +1541,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 fiber,
                 tension_only: fr.tension_only,
                 compression_only: fr.compression_only,
+                load_only: fr.load_only,
             })
         })
         .collect::<Result<_, String>>();
@@ -1754,7 +1766,9 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                     let first: &[f64; 12] = &piece_ends[p.pieces[0]];
                     let last: &[f64; 12] = &piece_ends[p.pieces[p.pieces.len() - 1]];
                     let end_forces_local = std::array::from_fn(|k| if k < 6 { first[k] } else { last[k] });
-                    let ns = opts.stations.max(2);
+                    // A load-only frame has no internal actions of its own: only its
+                    // end forces, what it delivers to the joints, are reported.
+                    let ns = if frames[p.pieces[0]].load_only { 0 } else { opts.stations.max(2) };
                     let stations = (0..ns)
                         .map(|i| {
                             let rel = i as f64 / (ns - 1) as f64;

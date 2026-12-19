@@ -233,6 +233,7 @@ pub fn expand(s: &Snapshot) -> Result<(Option<Snapshot>, Mesh), String> {
                 auto_mesh: None,
                 tension_only: fr.tension_only,
                 compression_only: fr.compression_only,
+                load_only: fr.load_only,
             });
             for l in &loads {
                 if let Some(load) = cut_load(&l.load, bounds[k], bounds[k + 1], is_last) {
