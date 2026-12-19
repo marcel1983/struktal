@@ -1,6 +1,6 @@
 # Cola de tareas del plan OpenSees
 
-Estado de la integración (2026-12-19): `main`, el PR #8 y el PR #10 integrados en el esquema v14; 81/81 casos de verificación con ambos backends y 255 pruebas.
+Estado de la integración (2026-12-19): esquema v15; 82/82 casos de verificación con ambos backends y 266 pruebas. Tarea 5 completada (decisión 0045); siguiente: tarea 6.
 
 Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (modelo/validación, cálculo, prueba independiente, comparación externa si aplica, documentación y comprobaciones locales), pasarla a `hecho` en este archivo y en `docs/agent-state.md`, actualizar el PR y repetir con la siguiente. No se abre un PR nuevo apilado sobre otro: se sigue en la rama/PR activos hasta que se integren.
 
@@ -13,8 +13,8 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 4b | Secciones con I33/I22/J nulos (pórticos 2D) y guarda de cargas de vano sin rigidez | F0/F2 | Propia, decisión 0033 | Hecho |
 | 4c | Mallado de áreas, láminas laminadas, áreas planas/axisimétricas y núcleo de sólido (T-001..T-005 de la cola por familias) | F0/F6 | Decisiones 0038–0041 y 0035–0037 | Hecho |
 | 4d | Barras solo carga, sismo automático con W de nudos libres y excentricidad por diafragmas; contraste con 4 archivos reales | F0 | Decisiones 0042–0044 | Hecho |
-| 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Pendiente (siguiente) |
-| 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Pendiente |
+| 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Hecho (decisión 0045) |
+| 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Pendiente (siguiente) |
 | 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Pendiente |
 | 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Pendiente |
 | 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Pendiente |
@@ -145,12 +145,12 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 ## F12 — No lineal
 
 - [ ] **T-054** F12-001 — Materiales uniaxiales (acero y hormigón) con commit/revert. *Criterio*: tracción, compresión y descarga contra el resorte equivalente. *Parcial*: Bilinear, ElasticPerfectlyPlastic y AsymmetricElastic (V-NL-001/002, V-MAT-001, decisiones 0029 y 0032); faltan hormigón e histéresis. *Depende de*: —
-- [ ] **T-055** F12-002 — Rótulas plásticas (momento y axial). *Criterio*: viga con rótula contra el mecanismo plástico. *Siguiente*: tarea 5 (PyNiteFEA). *Depende de*: T-054
-- [ ] **T-056** F12-002 — Interacción P-M-M. *Criterio*: sección con su superficie de interacción. *Parcial*: plasticidad distribuida con fibra (V-NL-002); faltan rótulas concentradas. *Depende de*: T-055
+- [x] **T-055** F12-002 — Rótulas plásticas (momento y axial). *Criterio*: viga con rótula contra el mecanismo plástico. *Cumplido*: rótulas concentradas en extremos con `sections[].plastic` y `LoadCase::Pushover` adaptativo (PyNiteFEA, decisión 0045), V-PUSH-001 contra la superficie P-M; 5 pruebas de plasticidad, 2 de análisis y 4 de validación. *Depende de*: T-054
+- [ ] **T-056** F12-002 — Interacción P-M-M. *Criterio*: sección con su superficie de interacción. *Parcial*: plasticidad distribuida con fibra (V-NL-002) y superficie concentrada `SteelSection.Phi/G` P-M-M (V-PUSH-001, decisión 0045); faltan ciclos/histéresis y superficies personalizadas. *Depende de*: T-055
 - [ ] **T-057** F12-003 — Links no lineales: gap y hook. *Criterio*: ciclo de carga con apertura y cierre. *Depende de*: —
 - [ ] **T-058** F12-003 — Fricción, aisladores y amortiguadores no lineales. *Criterio*: ciclo con histeresis conocida. *Depende de*: T-057
 - [ ] **T-059** F12-004 — Grandes desplazamientos (corotacional). *Criterio*: columna con su pandeo aproximado. *Depende de*: T-035
-- [ ] **T-060** F12-005 — Pushover con control de carga y de desplazamiento. *Criterio*: curva capacidad de un marco. *Parcial*: pushover adaptativo en tarea 5 (PyNiteFEA); control por desplazamiento/arco en tarea 6. *Depende de*: T-055
+- [ ] **T-060** F12-005 — Pushover con control de carga y de desplazamiento. *Criterio*: curva capacidad de un marco. *Parcial*: control de carga adaptativo con rótulas concentradas hecho (decisión 0045, V-PUSH-001); control por desplazamiento/arco y P-Delta en pushover pendientes (tarea 6). *Depende de*: T-055
 - [ ] **T-061** F12 — Casos de no linealidad (material, rótula, links). *Criterio*: `verification/cases/`. *Depende de*: T-054 … T-058
 - [ ] **T-062** F12 — Casos de grandes desplazamientos y pushover. *Criterio*: `verification/cases/`. *Depende de*: T-059, T-060
 

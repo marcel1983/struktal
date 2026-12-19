@@ -258,6 +258,23 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
             return Err(newer("frames[].load_only"));
         }
     }
+    // v15: plastic hinges and pushover cases (decision 0045).
+    if ver < 15 {
+        let has_plastic = raw
+            .get("sections")
+            .and_then(|v| v.as_array())
+            .is_some_and(|secs| secs.iter().any(|s| is_set(s.get("plastic"))));
+        if has_plastic {
+            return Err(newer("sections[].plastic"));
+        }
+        let has_pushover = raw
+            .get("load_cases")
+            .and_then(|v| v.as_array())
+            .is_some_and(|cases| cases.iter().any(|c| c.get("type").and_then(|t| t.as_str()) == Some("Pushover")));
+        if has_pushover {
+            return Err(newer("load_cases[] with type Pushover"));
+        }
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -528,7 +545,7 @@ fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
     }
     for c in &m.load_cases {
         match c {
-            LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. } => {}
+            LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. } | LoadCase::Pushover { .. } => {}
             LoadCase::Modal { name, modes } => {
                 if *modes == 0 {
                     issues.push(issue(format!("load case {name}"), "modes", "must be at least 1"));
@@ -556,7 +573,7 @@ fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
             let Some(c) = m.load_cases.iter().find(|c| c.name() == t.case) else { continue };
             match c {
                 LoadCase::LinearStatic { .. } => {}
-                LoadCase::NonlinearStatic { .. } => issues.push(issue(
+                LoadCase::NonlinearStatic { .. } | LoadCase::Pushover { .. } => issues.push(issue(
                     format!("combination {}", combo.name()),
                     "cases",
                     format!("'{}' is a nonlinear static case: combining it is not supported yet", t.case),
@@ -1053,6 +1070,7 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
     }
     let mut m = input.to_si();
     derive_section_properties(&mut m, &mut issues);
+    let has_pushover = m.load_cases.iter().any(|c| matches!(c, LoadCase::Pushover { .. }));
 
     let mat_idx = index_unique("material", m.materials.iter().map(|x| x.name.as_str()), &mut issues);
     let sec_idx = index_unique("section", m.sections.iter().map(|x| x.name.as_str()), &mut issues);
@@ -1135,6 +1153,14 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         if s.fibers.is_some() && (s.as2 != 0.0 || s.as3 != 0.0) {
             issues.push(issue(&e, "as2/as3", "fiber sections are Euler-Bernoulli: shear areas are not supported yet"));
         }
+        if let Some(plastic) = &s.plastic {
+            check_positive(plastic.yield_stress, &e, "plastic.yield_stress", &mut issues);
+            check_positive(plastic.z22, &e, "plastic.z22", &mut issues);
+            check_positive(plastic.z33, &e, "plastic.z33", &mut issues);
+            if s.fibers.is_some() {
+                issues.push(issue(&e, "plastic", "plastic hinges and fiber sections cannot be used together"));
+            }
+        }
         match mat_idx.get(&s.material) {
             Some(&k) => {
                 if s.fibers.is_none() && m.materials[k].nonlinear.is_some() {
@@ -1191,6 +1217,20 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         check_finite(f.angle_deg, &e, "angle_deg", &mut issues);
         if f.load_only && (f.releases.is_some() || f.offsets.is_some()) {
             issues.push(issue(&e, "load_only", "a load-only frame cannot have releases or offsets"));
+        }
+        if has_pushover {
+            if f.load_only {
+                issues.push(issue(&e, "load_only", "pushover with load-only frames is not supported yet"));
+            }
+            if f.releases.is_some() {
+                issues.push(issue(&e, "releases", "pushover with end releases is not supported yet"));
+            }
+            if f.offsets.is_some() {
+                issues.push(issue(&e, "offsets", "pushover with rigid end offsets is not supported yet"));
+            }
+            if sk.and_then(|s| m.sections.get(s)).is_some_and(|s| s.fibers.is_some()) {
+                issues.push(issue(&e, "section", "pushover with fiber sections is not supported yet"));
+            }
         }
         if let Some(r) = &f.releases {
             for (end, rel, springs) in [("i", &r.i, &r.i_springs), ("j", &r.j, &r.j_springs)] {
@@ -1452,9 +1492,21 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         ));
     }
     check_mass_and_spectra(&m, &mut issues);
+    if has_pushover {
+        if !m.areas.is_empty() {
+            issues.push(issue("model", "areas", "pushover with area elements is not supported yet"));
+        }
+        if !m.joint_displacements.is_empty() {
+            issues.push(issue(
+                "model",
+                "joint_displacements",
+                "pushover with imposed joint displacements is not supported yet",
+            ));
+        }
+    }
     for c in &m.load_cases {
-        let (name, loads) = match c {
-            LoadCase::LinearStatic { name, loads } => (name, loads),
+        let (name, loads): (&str, Vec<&ScaledPattern>) = match c {
+            LoadCase::LinearStatic { name, loads } => (name, loads.iter().collect()),
             LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps } => {
                 let e = format!("load case {name}");
                 if *max_iterations == 0 {
@@ -1479,7 +1531,27 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                         "load steps only apply to material nonlinearity with fiber sections",
                     ));
                 }
-                (name, loads)
+                (name, loads.iter().collect())
+            }
+            LoadCase::Pushover { name, preload, push, steps, max_iterations, mechanism_tol } => {
+                let e = format!("load case {name}");
+                if *steps == 0 {
+                    issues.push(issue(&e, "steps", "must be at least 1"));
+                }
+                if *max_iterations == 0 {
+                    issues.push(issue(&e, "max_iterations", "must be at least 1"));
+                }
+                if !mechanism_tol.is_finite() || *mechanism_tol <= 0.0 || *mechanism_tol >= 1.0 {
+                    issues.push(issue(
+                        &e,
+                        "mechanism_tol",
+                        format!("must be finite and in (0, 1), got {mechanism_tol}"),
+                    ));
+                }
+                if push.is_empty() {
+                    issues.push(issue(&e, "push", "needs at least one load pattern"));
+                }
+                (name, preload.iter().chain(push.iter()).collect())
             }
             _ => continue,
         };
@@ -1596,6 +1668,7 @@ mod tests {
                 as2: 0.0,
                 as3: 0.0,
                 fibers: None,
+                plastic: None,
             }],
             joints: vec![
                 Joint {
@@ -2781,6 +2854,7 @@ mod tests {
             as2: 0.0,
             as3: 0.0,
             fibers: None,
+            plastic: None,
         };
         mm.joints[1].x = 3000.0;
         mm.joint_loads[0].values[2] = -10.0;
@@ -3075,5 +3149,182 @@ mod tests {
             model_from_json(&v.to_string()),
             Err(LoadError::NewerField { found: 11, ref field }) if field.contains("Centrifugal")
         ));
+    }
+
+    fn plastic_section() -> PlasticSection {
+        PlasticSection { yield_stress: 250e6, z22: 2e-4, z33: 2e-4 }
+    }
+
+    fn pushover_model() -> Model {
+        let mut m = cantilever();
+        m.sections[0].plastic = Some(plastic_section());
+        m.load_patterns.push(LoadPattern { name: "H".into(), self_weight_multiplier: 0.0, auto_seismic: None });
+        m.joint_loads = vec![
+            JointLoad { pattern: "P".into(), joint: "2".into(), values: [0.0, 0.0, -7.5e5, 0.0, 0.0, 0.0] },
+            JointLoad { pattern: "H".into(), joint: "2".into(), values: [2.0e4, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ];
+        m.load_cases = vec![LoadCase::Pushover {
+            name: "PO".into(),
+            preload: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            push: vec![ScaledPattern { pattern: "H".into(), scale: 1.0 }],
+            steps: 20,
+            max_iterations: 30,
+            mechanism_tol: 1e-3,
+        }];
+        m
+    }
+
+    #[test]
+    fn plastic_sections_and_pushover_validate_round_trip_and_need_schema_15() {
+        let m = pushover_model();
+        assert!(validate(&m).is_ok());
+        let text = model_to_json(&m);
+        let back = model_from_json(&text).expect("parse");
+        assert_eq!(m, back);
+        assert!(matches!(&back.load_cases[0], LoadCase::Pushover { steps: 20, .. }));
+        assert!(validate(&back).is_ok());
+
+        // An older file cannot carry either new field.
+        let mut v: serde_json::Value = serde_json::from_str(&text).expect("json");
+        v["schema_version"] = 14.into();
+        assert!(matches!(
+            model_from_json(&v.to_string()),
+            Err(LoadError::NewerField { found: 14, ref field }) if field.contains("sections[].plastic")
+        ));
+        let mut plain = pushover_model();
+        plain.sections[0].plastic = None;
+        let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&plain)).expect("json");
+        v["schema_version"] = 14.into();
+        assert!(matches!(
+            model_from_json(&v.to_string()),
+            Err(LoadError::NewerField { found: 14, ref field }) if field.contains("Pushover")
+        ));
+
+        // A v14 file without the new fields migrates unchanged.
+        let mut old: serde_json::Value = serde_json::from_str(&model_to_json(&cantilever())).expect("json");
+        old["schema_version"] = 14.into();
+        let migrated = model_from_json(&old.to_string()).expect("migrates");
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+        assert!(migrated.sections[0].plastic.is_none());
+    }
+
+    #[test]
+    fn plastic_hinge_section_properties_are_positive_and_not_combined_with_fibers() {
+        for (field, mutate) in [
+            ("plastic.yield_stress", (|p: &mut PlasticSection| p.yield_stress = 0.0) as fn(&mut PlasticSection)),
+            ("plastic.z22", |p| p.z22 = -1.0),
+            ("plastic.z33", |p| p.z33 = f64::NAN),
+        ] {
+            let mut m = pushover_model();
+            mutate(m.sections[0].plastic.as_mut().expect("plastic"));
+            let errs = validate(&m).expect_err("must fail");
+            assert!(errs.iter().any(|i| i.field == field), "{field}: {errs:?}");
+        }
+        let mut m = pushover_model();
+        m.sections[0].fibers = Some(vec![Fiber { area: 0.01, y: 0.0, z: 0.0 }]);
+        let errs = validate(&m).expect_err("must fail");
+        assert!(errs.iter().any(|i| i.field == "plastic" && i.cause.contains("fiber")), "{errs:?}");
+    }
+
+    #[test]
+    fn pushover_refuses_unsupported_features_and_bad_parameters() {
+        // Unsupported model features.
+        for (label, mutate) in [
+            ("releases", (|m: &mut Model| m.frames[0].releases = Some(EndReleases::default())) as fn(&mut Model)),
+            ("offsets", |m| m.frames[0].offsets = Some(EndOffsets::default())),
+            ("load_only", |m| m.frames[0].load_only = true),
+            ("joint_displacements", |m| {
+                m.joint_displacements.push(JointDisplacement {
+                    pattern: "P".into(),
+                    joint: "2".into(),
+                    values: [0.001, 0.0, 0.0, 0.0, 0.0, 0.0],
+                })
+            }),
+        ] {
+            let mut m = pushover_model();
+            mutate(&mut m);
+            let errs = validate(&m).expect_err(label);
+            assert!(errs.iter().any(|i| i.cause.contains("pushover")), "{label}: {errs:?}");
+        }
+        // Fiber sections are refused both as a section conflict and as a pushover scope limit.
+        let mut fiber = pushover_model();
+        fiber.sections[0].plastic = None;
+        fiber.sections[0].area = 0.0;
+        fiber.sections[0].i33 = 0.0;
+        fiber.sections[0].i22 = 0.0;
+        fiber.sections[0].fibers = Some(vec![Fiber { area: 0.01, y: 0.0, z: 0.0 }]);
+        let errs = validate(&fiber).expect_err("fibers");
+        assert!(errs.iter().any(|i| i.cause.contains("pushover with fiber sections")), "{errs:?}");
+
+        // Bad parameters.
+        type Mutation = fn(&mut LoadCase);
+        let mutations: [(Mutation, &str); 5] = [
+            (
+                |c| {
+                    if let LoadCase::Pushover { steps, .. } = c {
+                        *steps = 0
+                    }
+                },
+                "steps",
+            ),
+            (
+                |c| {
+                    if let LoadCase::Pushover { max_iterations, .. } = c {
+                        *max_iterations = 0
+                    }
+                },
+                "max_iterations",
+            ),
+            (
+                |c| {
+                    if let LoadCase::Pushover { mechanism_tol, .. } = c {
+                        *mechanism_tol = 0.0
+                    }
+                },
+                "mechanism_tol",
+            ),
+            (
+                |c| {
+                    if let LoadCase::Pushover { push, .. } = c {
+                        push.clear()
+                    }
+                },
+                "push",
+            ),
+            (
+                |c| {
+                    if let LoadCase::Pushover { push, .. } = c {
+                        push[0].pattern = "NOPE".into();
+                    }
+                },
+                "loads",
+            ),
+        ];
+        for (mutate, field) in mutations {
+            let mut m = pushover_model();
+            mutate(&mut m.load_cases[0]);
+            let errs = validate(&m).expect_err(field);
+            assert!(errs.iter().any(|i| i.field == field), "{field}: {errs:?}");
+        }
+    }
+
+    #[test]
+    fn plastic_properties_and_pushover_steps_scale_from_units_to_si() {
+        let mut m = pushover_model();
+        m.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        m.materials[0].e = 200.0;
+        m.sections[0].area = 1e4;
+        m.sections[0].i33 = 1e8;
+        m.sections[0].i22 = 1e8;
+        m.sections[0].j = 2e8;
+        m.sections[0].plastic = Some(PlasticSection { yield_stress: 0.25, z22: 2e5, z33: 2e5 });
+        m.joints[1].x = 3000.0;
+        m.joint_loads[0].values = [0.0, 0.0, -750.0, 0.0, 0.0, 0.0];
+        m.joint_loads[1].values = [20.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let s = validate(&m).expect("valid");
+        let p = s.model.sections[0].plastic.expect("plastic");
+        assert!((p.yield_stress - 250e6).abs() <= 1e-3, "{}", p.yield_stress);
+        assert!((p.z22 - 2e-4).abs() <= 1e-12, "{}", p.z22);
+        assert!((p.z33 - 2e-4).abs() <= 1e-12, "{}", p.z33);
     }
 }

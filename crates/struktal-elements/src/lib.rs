@@ -5,6 +5,7 @@ pub mod axisym;
 pub mod fibers;
 pub mod frame3d;
 pub mod plane;
+pub mod plasticity;
 pub mod release;
 pub mod shell3;
 pub mod shell4;

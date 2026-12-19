@@ -375,6 +375,7 @@ impl Importer<'_> {
                 as2: self.num_or(T, row, "AS2", 0.0) * a2,
                 as3: self.num_or(T, row, "AS3", 0.0) * a3,
                 fibers: None,
+                plastic: None,
             };
             let section = with_unit_factors(section, w_mod / a_mod, m_mod / a_mod, materials);
             out.insert(name, (section, a_mod));

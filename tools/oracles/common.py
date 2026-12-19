@@ -103,6 +103,10 @@ def load_model(path):
                 s[k] *= l**4
             s["as2"] = s.get("as2", 0.0) * l**2
             s["as3"] = s.get("as3", 0.0) * l**2
+        if s.get("plastic") is not None:
+            s["plastic"]["yield_stress"] *= stress
+            s["plastic"]["z22"] *= l**3
+            s["plastic"]["z33"] *= l**3
     for j in m["joints"]:
         for k in "xyz":
             j[k] *= l
@@ -479,13 +483,24 @@ def combine(results, m):
             results[c["name"]] = {"status": "ok", "joints": joints}
 
 
-def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None):
+def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, solve_pushover=None):
     """Usage: runner.py model.json output.json. Engines also print to stdout."""
     m = load_model(sys.argv[1])
     results = {}
     for case in m.get("load_cases", []):
         if m.get("unsupported"):
             results[case["name"]] = {"status": "unsupported", "reason": m["unsupported"]}
+            continue
+        if case["type"] == "Pushover":
+            if solve_pushover is None:
+                results[case["name"]] = {"status": "skipped", "reason": "Pushover is not translated for this engine"}
+                continue
+            try:
+                results[case["name"]] = {"status": "ok", **solve_pushover(m, case)}
+            except Unsupported as e:
+                results[case["name"]] = {"status": "unsupported", "reason": str(e)}
+            except Exception as e:  # noqa: BLE001
+                results[case["name"]] = {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
             continue
         if case["type"] in ("Modal", "ResponseSpectrum"):
             solve = solve_modes if case["type"] == "Modal" else solve_spectrum

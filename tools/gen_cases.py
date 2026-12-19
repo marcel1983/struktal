@@ -2867,4 +2867,57 @@ write("V-SEIS-005", "Automatic seismic: accidental eccentricity through a diaphr
                       "sum of base MZ = B V/2 + e B V",
                       "u = V/(2k) -/+ theta B/2, theta = -e B V/(2 k (B/2)^2 + 2 G J/L), k = 3 E I/L^3"]}, exp_e)
 
+
+# ---------------------------------------------------------------- pushover with concentrated plastic hinges
+# Bottom-fixed cantilever column under a constant axial preload P and a lateral
+# push load H applied at the tip. The base section yields when its force point
+# reaches the PyNiteFEA SteelSection interaction surface
+#   Phi = p^2 + mz^2 + 3.5 p^2 mz^2 = 1   (p = P/(fy A), mz = M/(fy z33), my = 0)
+# Since my = 0, the collapse moment is solved in closed form:
+#   mz = sqrt((1 - p^2)/(1 + 3.5 p^2)),  H_cap = fy z33 mz / L.
+# Before the hinge the response is linear elastic, so the tip displacement and
+# reactions at the collapse load factor are the linear formulas at H_cap.
+Lpo, Ppo, Hpo = 4.0, 750_000.0, 20_000.0
+fypo, Apo, I33po, z22po, z33po = 250e6, 0.01, 1e-4, 2e-4, 2e-4
+ppo = Ppo / (fypo * Apo)
+mzpo = math.sqrt((1.0 - ppo**2) / (1.0 + 3.5 * ppo**2))
+Mcap_po = fypo * z33po * mzpo
+Hcap_po = Mcap_po / Lpo
+lambda_po = Hcap_po / Hpo
+ux_po = Hcap_po * Lpo**3 / (3 * E * I33po)
+uz_po = -Ppo * Lpo / (E * Apo)
+ry_po = Hcap_po * Lpo**2 / (2 * E * I33po)
+SEC_po = {"name": "B", "material": "STEEL", "area": Apo, "i33": I33po, "i22": I33po, "j": 2e-4,
+          "plastic": {"yield_stress": fypo, "z22": z22po, "z33": z33po}}
+write("V-PUSH-001", "Concentrated plastic hinge: cantilever under axial preload and lateral pushover, P-M interaction surface",
+      ["F12-002", "F12-005"], model(
+    "V-PUSH-001 pushover cantilever",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lpo)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B"}],
+    [SEC_po], [{"name": "P"}, {"name": "H"}],
+    joint_loads=[{"pattern": "P", "joint": "T", "values": [0.0, 0.0, -Ppo, 0.0, 0.0, 0.0]},
+                 {"pattern": "H", "joint": "T", "values": [Hpo, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "Pushover", "name": "PO",
+            "preload": [{"pattern": "P", "scale": 1.0}],
+            "push": [{"pattern": "H", "scale": 1.0}],
+            "steps": 20, "max_iterations": 30, "mechanism_tol": 1e-3}],
+    schema=15,
+), {"kind": "analytical",
+    "source": "PyNiteFEA SteelSection P-M yield surface (McGuire Eq. 10.18) on a cantilever with axial preload and lateral tip load; linear elastic response up to the base hinge",
+    "derivation": [
+        "p = P/(fy A) = 0.3; with my = 0, Phi = p^2 + mz^2 + 3.5 p^2 mz^2 = 1 gives mz = sqrt((1-p^2)/(1+3.5 p^2))",
+        "base moment magnitude M = H L equals fy z33 mz at the base hinge, so load factor = (fy z33 mz / L) / H_full",
+        f"mz = {mzpo:.12g}; collapse load factor = {lambda_po:.12g}",
+        "before the hinge, u_x = H L^3/(3 E I33), u_z = -P L/(E A), r_y = H L^2/(2 E I33)",
+        "reactions at base: FX = -H, FZ = +P, MY = -H L"]}, [
+    exp("pushover_load_factor", "PO", "", "", lambda_po, "1"),
+    exp("pushover_active_hinges", "PO", "", "", 1.0, "1"),
+    exp("joint_displacement", "PO", "T", "UX", ux_po, "m"),
+    exp("joint_displacement", "PO", "T", "UZ", uz_po, "m"),
+    exp("joint_displacement", "PO", "T", "RY", ry_po, "rad"),
+    exp("joint_reaction", "PO", "A", "FX", -Hcap_po, "N"),
+    exp("joint_reaction", "PO", "A", "FZ", Ppo, "N"),
+    exp("joint_reaction", "PO", "A", "MY", -Mcap_po, "N*m"),
+])
+
 print("cases written to", ROOT)

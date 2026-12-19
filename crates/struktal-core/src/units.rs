@@ -88,6 +88,7 @@ impl Dim {
     pub const LENGTH: Dim = Dim { force: 0, length: 1 };
     pub const AREA: Dim = Dim { force: 0, length: 2 };
     pub const INERTIA: Dim = Dim { force: 0, length: 4 };
+    pub const SECTION_MODULUS: Dim = Dim { force: 0, length: 3 };
     pub const FORCE: Dim = Dim { force: 1, length: 0 };
     pub const MOMENT: Dim = Dim { force: 1, length: 1 };
     pub const STRESS: Dim = Dim { force: 1, length: -2 };

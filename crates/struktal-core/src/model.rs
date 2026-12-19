@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v14.
+//! Canonical physical model, schema v15.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -39,7 +39,11 @@ use crate::units::{Dim, UnitSystem};
 /// eccentricity of automatic seismic loads (decisions 0042 and 0044).
 /// v14 (2026-12-19): integration of all branches into one schema; v1 to v13
 /// migrate unchanged and each branch keeps its meaning.
-pub const SCHEMA_VERSION: u32 = 14;
+/// v15 (2026-12-19): concentrated plastic hinges (`sections[].plastic`) and
+/// `Pushover` load cases (decision 0045, ported from PyNiteFEA). Older files
+/// have neither and migrate unchanged; carrying them in an older version is
+/// rejected.
+pub const SCHEMA_VERSION: u32 = 15;
 
 pub type Name = String;
 
@@ -190,6 +194,21 @@ pub struct FrameSection {
     /// (decision 0029). Not with a parametric shape; shear areas must be 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fibers: Option<Vec<Fiber>>,
+    /// Concentrated plastic hinge surface: yield stress and plastic section
+    /// moduli about local axes 2 and 3 (PyNiteFEA `SteelSection.Phi`, decision
+    /// 0045). Mutually exclusive with `fibers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plastic: Option<PlasticSection>,
+}
+
+/// Plastic properties of a frame section for concentrated hinges: fy in stress
+/// units, z22 and z33 in length³ (plastic moduli about local axes 2 and 3).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlasticSection {
+    pub yield_stress: f64,
+    pub z22: f64,
+    pub z33: f64,
 }
 
 /// One fiber of a frame section. `y` is along local axis 2 and `z` along
@@ -702,6 +721,25 @@ pub enum LoadCase {
         #[serde(default = "LoadCase::one_step")]
         steps: u32,
     },
+    /// Adaptive pushover analysis with concentrated plastic hinges (decision
+    /// 0045, ported from PyNiteFEA). `preload` is applied in full; `push` is
+    /// added in `steps` base increments, cut back adaptively when a hinge
+    /// forms. First-order only; the model must not contain areas, fibers,
+    /// releases, offsets, load-only or tension/compression-only frames.
+    Pushover {
+        name: Name,
+        #[serde(default)]
+        preload: Vec<ScaledPattern>,
+        push: Vec<ScaledPattern>,
+        #[serde(default = "LoadCase::pushover_steps")]
+        steps: u32,
+        #[serde(default = "LoadCase::default_max_iterations")]
+        max_iterations: u32,
+        /// Relative tangent stiffness along the push pattern (against the
+        /// first step) below which a collapse mechanism is declared.
+        #[serde(default = "LoadCase::default_mechanism_tol")]
+        mechanism_tol: f64,
+    },
     /// Natural modes (decision 0020).
     Modal {
         name: Name,
@@ -740,10 +778,19 @@ impl LoadCase {
         1
     }
 
+    fn pushover_steps() -> u32 {
+        10
+    }
+
+    fn default_mechanism_tol() -> f64 {
+        1e-3
+    }
+
     pub fn name(&self) -> &str {
         match self {
             LoadCase::LinearStatic { name, .. }
             | LoadCase::NonlinearStatic { name, .. }
+            | LoadCase::Pushover { name, .. }
             | LoadCase::Modal { name, .. }
             | LoadCase::ResponseSpectrum { name, .. } => name,
         }
@@ -827,6 +874,11 @@ impl Model {
                     fiber.y *= l;
                     fiber.z *= l;
                 }
+            }
+            if let Some(plastic) = &mut s.plastic {
+                plastic.yield_stress *= u.factor(Dim::STRESS);
+                plastic.z22 *= u.factor(Dim::SECTION_MODULUS);
+                plastic.z33 *= u.factor(Dim::SECTION_MODULUS);
             }
         }
         for s in &mut m.area_sections {

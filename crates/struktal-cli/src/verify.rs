@@ -161,6 +161,19 @@ fn lookup(r: &RunResult, e: &Expected) -> Result<f64, String> {
             Ok(st.actions[comp(&STATION_COMPONENTS)?])
         }
         "external_work" => c.checks.as_ref().map(|k| k.external_work).ok_or_else(|| "no checks in case".into()),
+        "pushover_load_factor" => {
+            c.pushover.as_ref().map(|p| p.load_factor).ok_or_else(|| "case has no pushover result".into())
+        }
+        "pushover_push_steps" => {
+            c.pushover.as_ref().map(|p| p.push_steps).ok_or_else(|| "case has no pushover result".into())
+        }
+        "pushover_active_hinges" => {
+            c.pushover.as_ref().map(|p| p.active_hinges as f64).ok_or_else(|| "case has no pushover result".into())
+        }
+        "pushover_stiffness_ratio" => {
+            let p = c.pushover.as_ref().ok_or_else(|| "case has no pushover result".to_string())?;
+            p.stiffness_ratio.ok_or_else(|| "pushover result has no stiffness ratio".into())
+        }
         "modal_period" | "modal_mass_ratio" => {
             let modal = c.modal.as_ref().ok_or("case has no modes")?;
             let n: usize = e.entity.parse().map_err(|_| format!("mode number, got '{}'", e.entity))?;

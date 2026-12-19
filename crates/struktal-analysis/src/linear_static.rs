@@ -1,11 +1,12 @@
 //! Linear static analysis of 3D frames (P02/P04 scope).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use std::time::Instant;
 use struktal_core::{Combination, FrameLoadKind, GeometricNonlinearity, LoadCase, LoadDirection, Snapshot};
 use struktal_elements::fibers::{self, FiberMaterial, FiberPoint, FiberState};
 use struktal_elements::frame3d::{self, LinearSegment, LocalSpanLoads, Mat12, SectionProps, Vec3};
+use struktal_elements::plasticity::{self, PLASTIC_TOL, SteelYield};
 use struktal_elements::release::Condensation;
 
 use struktal_math::nullspace::{self, NullSpaceOptions, NullVector};
@@ -63,6 +64,8 @@ pub(crate) struct FrameData {
     compression_only: bool,
     /// No stiffness and no mass; its loads still reach the joints (decision 0042).
     pub(crate) load_only: bool,
+    /// Concentrated plastic hinge yield surface, when the section carries one (decision 0045).
+    plastic: Option<SteelYield>,
 }
 
 #[derive(Clone)]
@@ -855,6 +858,7 @@ fn failed_case(name: &str, kind: &str, c: Completion, p: PhysicalStatus, message
         modal: None,
         envelope: None,
         nonlinear: None,
+        pushover: None,
     }
 }
 
@@ -1431,6 +1435,496 @@ fn run_material_case(
     Ok(MaterialOutcome { u: u_full, fiber_ends, residual_relative, iterations: total_iters, external_work })
 }
 
+#[derive(Default)]
+struct PushoverTimings {
+    assembly_s: f64,
+    factorization_s: f64,
+    solve_s: f64,
+}
+
+struct PushoverStop {
+    status: &'static str,
+    message: String,
+    stiffness_ratio: Option<f64>,
+}
+
+enum PushoverFailure {
+    Collapse(PushoverStop),
+    Numerical(String),
+}
+
+struct PushoverOutcome {
+    u: Vec<f64>,
+    f_ends: Vec<[f64; 12]>,
+    load_factor: f64,
+    push_steps: f64,
+    status: String,
+    active_hinges: usize,
+    stiffness_ratio: Option<f64>,
+    hinge_events: Vec<HingeEvent>,
+    external_work: f64,
+    message: String,
+    warnings: Vec<String>,
+    timings: PushoverTimings,
+}
+
+struct PushoverProblem<'a> {
+    s: &'a Snapshot,
+    map: &'a DofMap,
+    frames: &'a [FrameData],
+    area_data: &'a [AreaData],
+    opts: &'a Options,
+    /// Reduced global nodal force vector of one unit of the push pattern.
+    push_red: &'a [f64],
+    /// Local equivalent nodal loads of the full push pattern per frame.
+    feq_push: &'a [[f64; 12]],
+}
+
+fn active_hinge_set(frames: &[FrameData], f_ends: &[[f64; 12]]) -> BTreeSet<(usize, u8)> {
+    let mut out = BTreeSet::new();
+    for (f, fd) in frames.iter().enumerate() {
+        let Some(y) = fd.plastic else { continue };
+        for end in 0..2u8 {
+            if y.is_plastic_end(&f_ends[f], end as usize) {
+                out.insert((f, end));
+            }
+        }
+    }
+    out
+}
+
+/// Active hinge gradient columns for one frame end pair, in end order (I then J).
+fn active_hinge_columns(y: &SteelYield, f_end: &[f64; 12], reverse_i: bool, reverse_j: bool) -> Vec<(u8, [f64; 12])> {
+    let mut out = Vec::with_capacity(2);
+    if !reverse_i && y.is_plastic_end(f_end, 0) {
+        let [fx, my, mz] = plasticity::end_forces(f_end, 0);
+        out.push((0, plasticity::gradient_column(y.gradient6(fx, my, mz), 0)));
+    }
+    if !reverse_j && y.is_plastic_end(f_end, 1) {
+        let [fx, my, mz] = plasticity::end_forces(f_end, 1);
+        out.push((1, plasticity::gradient_column(y.gradient6(fx, my, mz), 1)));
+    }
+    out
+}
+
+fn dot_vec(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// One adaptive pushover increment, ported from PyNiteFEA 3.3.0
+/// `Analysis._pushover_step` (MIT license, decision 0045). Returns the
+/// accepted fraction of the attempted increment. The tentative force and
+/// displacement updates are committed only when no hinge unloads and no
+/// force point overshoots the yield surface.
+#[allow(clippy::too_many_arguments)]
+fn pushover_step(
+    p: &PushoverProblem,
+    f_ends: &mut [[f64; 12]],
+    u_state: &mut [f64],
+    reverse_i: &mut [bool],
+    reverse_j: &mut [bool],
+    attempt_scale: f64,
+    max_iterations: u32,
+    mechanism_tol: f64,
+    k0: &mut Option<f64>,
+    last_ratio: &mut Option<f64>,
+    timings: &mut PushoverTimings,
+) -> Result<f64, PushoverFailure> {
+    // Every hinge starts each step free to continue plastic flow; hinges that
+    // unload during a trial stay flagged elastic until the step is accepted.
+    reverse_i.fill(false);
+    reverse_j.fill(false);
+    let mut step_ratio = 1.0_f64;
+    let mut iter_count = 0u32;
+    let mut last_reasons: Vec<String> = Vec::new();
+
+    loop {
+        iter_count += 1;
+        if iter_count > max_iterations {
+            let reasons = if last_reasons.is_empty() {
+                "non-convergent step validation checks".to_string()
+            } else {
+                last_reasons.join("; ")
+            };
+            return Err(PushoverFailure::Numerical(format!(
+                "pushover step did not converge after {max_iterations} retries ({reasons})"
+            )));
+        }
+
+        // Hinge gradients and tangent stiffness (elastic + plastic reduction).
+        let mut active_cols: Vec<Vec<(u8, [f64; 12])>> = Vec::with_capacity(p.frames.len());
+        let mut tangent_fst: Vec<FrameStiffness> = Vec::with_capacity(p.frames.len());
+        for (f, fd) in p.frames.iter().enumerate() {
+            let active = match fd.plastic {
+                Some(y) => active_hinge_columns(&y, &f_ends[f], reverse_i[f], reverse_j[f]),
+                None => Vec::new(),
+            };
+            let cols: Vec<[f64; 12]> = active.iter().map(|(_, g)| *g).collect();
+            let ke = &fd.k_local;
+            let km = plasticity::plastic_reduction(ke, &cols);
+            let mut kt = *ke;
+            for i in 0..12 {
+                for j in 0..12 {
+                    kt[i][j] += km[i][j];
+                }
+            }
+            tangent_fst.push(FrameStiffness { k_local: kt, cond: None, k_node: kt });
+            active_cols.push(active);
+        }
+
+        let t_asm = Instant::now();
+        let k_tan =
+            assemble_stiffness(p.s, p.map, p.frames, &tangent_fst, p.area_data).map_err(PushoverFailure::Numerical)?;
+        timings.assembly_s += t_asm.elapsed().as_secs_f64();
+
+        let scale = step_ratio * attempt_scale;
+        let delta_p: Vec<f64> = p.push_red.iter().map(|v| scale * v).collect();
+        let dx = if p.map.n == 0 {
+            Vec::new()
+        } else {
+            let t_fact = Instant::now();
+            let factor = match struktal_math::factorize(p.opts.backend, &k_tan, MatrixClass::Spd, p.opts.memory_budget)
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    return match &err {
+                        SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. } => {
+                            Err(PushoverFailure::Collapse(PushoverStop {
+                                status: "mechanism",
+                                message: format!(
+                                    "plastic hinges formed a collapse mechanism: the tangent stiffness became singular ({err})"
+                                ),
+                                stiffness_ratio: None,
+                            }))
+                        }
+                        other => Err(PushoverFailure::Numerical(format!("pushover factorization failed: {other}"))),
+                    };
+                }
+            };
+            timings.factorization_s += t_fact.elapsed().as_secs_f64();
+            let t_solve = Instant::now();
+            let x = factor.solve(&delta_p);
+            timings.solve_s += t_solve.elapsed().as_secs_f64();
+            if x.iter().any(|v| !v.is_finite()) {
+                return Err(PushoverFailure::Numerical("non-finite pushover displacement increment".into()));
+            }
+            x
+        };
+
+        // Stiffness along the pushover pattern (PyNiteFEA
+        // `Analysis._check_pushover_stiffness`, McGuire Eq. 12.26).
+        let load_norm = dot_vec(&delta_p, &delta_p);
+        if load_norm > 0.0 {
+            let work = dot_vec(&delta_p, &dx);
+            if work <= 0.0 {
+                let ratio = k0.map(|v| (load_norm / work) / v);
+                return Err(PushoverFailure::Collapse(PushoverStop {
+                    status: "limit_point",
+                    message: "the structure reached a stability limit point (its tangent stiffness along the \
+                              pushover load pattern is no longer positive)"
+                        .into(),
+                    stiffness_ratio: ratio.or(*last_ratio),
+                }));
+            }
+            let k_along = load_norm / work;
+            match *k0 {
+                None => *k0 = Some(k_along),
+                Some(k0_value) => {
+                    let ratio = k_along / k0_value;
+                    *last_ratio = Some(ratio);
+                    if ratio < mechanism_tol {
+                        return Err(PushoverFailure::Collapse(PushoverStop {
+                            status: "mechanism",
+                            message: format!(
+                                "plastic hinges formed a collapse mechanism (its tangent stiffness along the \
+                                 pushover load pattern dropped to {ratio:.2e} of its initial value)"
+                            ),
+                            stiffness_ratio: Some(ratio),
+                        }));
+                    }
+                }
+            }
+        }
+
+        let du_trial = p.map.expand(&dx);
+
+        // Trial local force increments and the plastic flow magnitudes of hinges.
+        let mut df_trial = vec![[0.0; 12]; p.frames.len()];
+        let mut reversal_locations: Vec<String> = Vec::new();
+        for (f, fd) in p.frames.iter().enumerate() {
+            let ue: [f64; 12] = fd.dofs.map(|d| du_trial[d]);
+            let ul = frame3d::mat_vec(&fd.t, &ue);
+            let mut df = frame3d::mat_vec(&tangent_fst[f].k_node, &ul);
+            for (k, slot) in df.iter_mut().enumerate() {
+                *slot -= scale * p.feq_push[f][k];
+            }
+            df_trial[f] = df;
+            if !active_cols[f].is_empty() {
+                let cols: Vec<[f64; 12]> = active_cols[f].iter().map(|(_, g)| *g).collect();
+                let lambdas = plasticity::plastic_deformation(&fd.k_local, &cols, &ul);
+                for (idx, &(end, _)) in active_cols[f].iter().enumerate() {
+                    if lambdas[idx] < 0.0 {
+                        if end == 0 {
+                            reverse_i[f] = true;
+                        } else {
+                            reverse_j[f] = true;
+                        }
+                        reversal_locations.push(format!("{} {}-end", fd.name, if end == 0 { "i" } else { "j" }));
+                    }
+                }
+            }
+        }
+        if !reversal_locations.is_empty() {
+            last_reasons = vec![format!("plastic hinge unloading at {}", reversal_locations.join(", "))];
+            continue;
+        }
+
+        // Yield surface overshoot: shrink the step so the hinge forms at its end.
+        let mut tau_min = 1.01_f64;
+        for (f, fd) in p.frames.iter().enumerate() {
+            let Some(y) = fd.plastic else { continue };
+            for end in 0..2 {
+                let f0 = plasticity::end_forces(&f_ends[f], end);
+                let df_end = plasticity::end_forces(&df_trial[f], end);
+                let old_phi = y.phi(f0[0], f0[1], f0[2]);
+                let new_phi = y.phi(f0[0] + df_end[0], f0[1] + df_end[1], f0[2] + df_end[2]);
+                if old_phi < 1.0 - PLASTIC_TOL && new_phi > 1.0 {
+                    let tau = plasticity::yield_fraction(&y, f0, df_end);
+                    if tau < tau_min {
+                        tau_min = tau;
+                    }
+                }
+            }
+        }
+        if tau_min <= 1.0 && (tau_min * 1000.0).round() / 1000.0 < 1.0 {
+            step_ratio *= tau_min;
+            last_reasons = vec!["yield surface overshoot".into()];
+            if step_ratio < 1e-12 {
+                return Err(PushoverFailure::Numerical(format!(
+                    "pushover step shrank to a zero increment (yield fraction {tau_min:e})"
+                )));
+            }
+            continue;
+        }
+
+        // Trial accepted: commit.
+        for f in 0..p.frames.len() {
+            for k in 0..12 {
+                f_ends[f][k] += df_trial[f][k];
+            }
+        }
+        for (i, v) in u_state.iter_mut().enumerate() {
+            *v += du_trial[i];
+        }
+        return Ok(step_ratio);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn run_pushover_case(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    linear_fst: &[FrameStiffness],
+    area_data: &[AreaData],
+    opts: &Options,
+    name: &str,
+    preload_pats: &[(usize, f64)],
+    push_pats: &[(usize, f64)],
+    steps: u32,
+    max_iterations: u32,
+    mechanism_tol: f64,
+    auto_forces: &HashMap<usize, Vec<f64>>,
+) -> Result<PushoverOutcome, CaseResult> {
+    let mut timings = PushoverTimings::default();
+
+    let cl_pre = build_case_loads(s, frames, linear_fst, area_data, preload_pats, auto_forces);
+    let cl_push = build_case_loads(s, frames, linear_fst, area_data, push_pats, auto_forces);
+    let feq_from = |cl: &CaseLoads| -> Vec<[f64; 12]> {
+        frames
+            .iter()
+            .enumerate()
+            .map(|(f, fd)| frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl.span[f]))
+            .collect()
+    };
+    let feq_pre = feq_from(&cl_pre);
+    let feq_push = feq_from(&cl_push);
+    let push_red = map.reduce(&cl_push.f_full);
+
+    // Preload in full, first order.
+    let mut pre_rhs = map.reduce(&cl_pre.f_full);
+    for v in &mut pre_rhs {
+        if !v.is_finite() {
+            return Err(failed_case(
+                name,
+                "pushover",
+                Completion::Error,
+                PhysicalStatus::Indeterminate,
+                vec!["pushover preload contains non-finite values".into()],
+            ));
+        }
+    }
+    let t_asm = Instant::now();
+    let k_pre = match assemble_stiffness(s, map, frames, linear_fst, area_data) {
+        Ok(k) => k,
+        Err(msg) => {
+            return Err(failed_case(name, "pushover", Completion::Error, PhysicalStatus::Indeterminate, vec![msg]));
+        }
+    };
+    timings.assembly_s += t_asm.elapsed().as_secs_f64();
+    let x0 = if map.n == 0 {
+        Vec::new()
+    } else {
+        let t_fact = Instant::now();
+        let factor = match struktal_math::factorize(opts.backend, &k_pre, MatrixClass::Spd, opts.memory_budget) {
+            Ok(f) => f,
+            Err(err) => {
+                return Err(failed_case(
+                    name,
+                    "pushover",
+                    Completion::Error,
+                    PhysicalStatus::Indeterminate,
+                    vec![format!("pushover preload factorization failed: {err}")],
+                ));
+            }
+        };
+        timings.factorization_s += t_fact.elapsed().as_secs_f64();
+        let t_solve = Instant::now();
+        let x = factor.solve(&pre_rhs);
+        timings.solve_s += t_solve.elapsed().as_secs_f64();
+        x
+    };
+    let mut u_state = map.expand(&x0);
+    let mut f_ends = vec![[0.0; 12]; frames.len()];
+    for (f, fd) in frames.iter().enumerate() {
+        let ue: [f64; 12] = fd.dofs.map(|d| u_state[d]);
+        let ul = frame3d::mat_vec(&fd.t, &ue);
+        let ku = frame3d::mat_vec(&fd.k_local, &ul);
+        for k in 0..12 {
+            f_ends[f][k] = ku[k] - feq_pre[f][k];
+        }
+    }
+
+    let p = PushoverProblem { s, map, frames, area_data, opts, push_red: &push_red, feq_push: &feq_push };
+
+    let mut hinges = active_hinge_set(frames, &f_ends);
+    let mut hinge_events: Vec<HingeEvent> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    if !hinges.is_empty() {
+        warnings.push(format!(
+            "the preload yields {} member end(s) before any pushover load is applied; they are treated as plastic hinges from the start",
+            hinges.len()
+        ));
+    }
+
+    let base = steps as f64;
+    let mut step_num = 1u32;
+    let mut lambda = 0.0_f64;
+    let mut k0: Option<f64> = None;
+    let mut last_ratio: Option<f64> = None;
+    let mut reverse_i = vec![false; frames.len()];
+    let mut reverse_j = vec![false; frames.len()];
+    let mut external_work = 0.5 * dot_vec(&u_state, &cl_pre.f_full);
+    let mut status = "completed".to_string();
+    let mut message = "Full pushover load applied.".to_string();
+    let mut collapse_ratio: Option<f64> = None;
+
+    'outer: while (lambda * 1e8).round() / 1e8 < 1.0 {
+        let mut cumulative = 0.0_f64;
+        loop {
+            let remaining = 1.0 - cumulative;
+            let attempt_scale = remaining / base;
+            let u_before = u_state.clone();
+            let step_res = pushover_step(
+                &p,
+                &mut f_ends,
+                &mut u_state,
+                &mut reverse_i,
+                &mut reverse_j,
+                attempt_scale,
+                max_iterations,
+                mechanism_tol,
+                &mut k0,
+                &mut last_ratio,
+                &mut timings,
+            );
+            match step_res {
+                Ok(accepted_ratio) => {
+                    cumulative += remaining * accepted_ratio;
+                    let lambda_old = lambda;
+                    let lambda_new = ((step_num - 1) as f64 + cumulative) / base;
+                    lambda = lambda_new;
+                    let du: Vec<f64> = u_state.iter().zip(&u_before).map(|(a, b)| a - b).collect();
+                    let work_inc =
+                        dot_vec(&cl_pre.f_full, &du) + 0.5 * (lambda_old + lambda_new) * dot_vec(&cl_push.f_full, &du);
+                    external_work += work_inc;
+                    let new_hinges = active_hinge_set(frames, &f_ends);
+                    for (f, end) in new_hinges.difference(&hinges) {
+                        hinge_events.push(HingeEvent {
+                            frame: frames[*f].name.clone(),
+                            end: if *end == 0 { "i".into() } else { "j".into() },
+                            event: "formed".into(),
+                            load_factor: lambda_new,
+                        });
+                    }
+                    for (f, end) in hinges.difference(&new_hinges) {
+                        hinge_events.push(HingeEvent {
+                            frame: frames[*f].name.clone(),
+                            end: if *end == 0 { "i".into() } else { "j".into() },
+                            event: "unloaded".into(),
+                            load_factor: lambda_new,
+                        });
+                    }
+                    hinges = new_hinges;
+                    if (cumulative * 1e4).round() / 1e4 == 1.0 {
+                        break;
+                    }
+                }
+                Err(PushoverFailure::Collapse(stop)) => {
+                    status = stop.status.to_string();
+                    collapse_ratio = stop.stiffness_ratio;
+                    message = format!("Stopped pushover at load factor {:.4} because {}.", lambda, stop.message);
+                    break 'outer;
+                }
+                Err(PushoverFailure::Numerical(why)) => {
+                    return Err(failed_case(
+                        name,
+                        "pushover",
+                        Completion::Error,
+                        PhysicalStatus::NumericalNonConvergence,
+                        vec![why],
+                    ));
+                }
+            }
+        }
+        step_num += 1;
+        if step_num > steps.saturating_add(1) {
+            // Guard against a rounding-stalled inner loop; the exact full load
+            // is normally reached at step_num == steps + 1.
+            break;
+        }
+    }
+    if status == "completed" {
+        lambda = 1.0;
+    }
+    let load_factor = lambda.clamp(0.0, 1.0);
+    let active_hinges = hinges.len();
+    Ok(PushoverOutcome {
+        u: u_state,
+        f_ends,
+        load_factor,
+        push_steps: load_factor * base,
+        status,
+        active_hinges,
+        stiffness_ratio: collapse_ratio,
+        hinge_events,
+        external_work,
+        message,
+        warnings,
+        timings,
+    })
+}
+
 /// The analysis mesh could not be built: every case fails with the reason.
 fn mesh_failure(s: &Snapshot, opts: &Options, msg: String) -> RunResult {
     let mut manifest = base_manifest(s, opts);
@@ -1528,6 +2022,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 dofs[d] = 6 * i + d;
                 dofs[6 + d] = 6 * j + d;
             }
+            let plastic = sc.plastic.as_ref().map(|p| SteelYield::new(p.yield_stress, props.area, p.z22, p.z33));
             Ok(FrameData {
                 name: fr.name.clone(),
                 length,
@@ -1542,6 +2037,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 tension_only: fr.tension_only,
                 compression_only: fr.compression_only,
                 load_only: fr.load_only,
+                plastic,
             })
         })
         .collect::<Result<_, String>>();
@@ -1832,8 +2328,9 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work }
         };
 
-    let dynamic =
-        m.load_cases.iter().any(|c| !matches!(c, LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. }));
+    let dynamic = m.load_cases.iter().any(|c| {
+        !matches!(c, LoadCase::LinearStatic { .. } | LoadCase::NonlinearStatic { .. } | LoadCase::Pushover { .. })
+    });
     let seismic = m.load_patterns.iter().any(|p| p.auto_seismic.is_some());
     let no_auto = HashMap::new();
     let lumped = (dynamic || seismic).then(|| {
@@ -1863,6 +2360,137 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
     let has_fibers = frames.iter().any(|fd| fd.fiber.is_some());
     let has_tc = frames.iter().any(|fd| fd.tension_only || fd.compression_only);
     for case in &m.load_cases {
+        if let LoadCase::Pushover { name, preload, push, steps, max_iterations, mechanism_tol } = case {
+            let pats_pre: Vec<(usize, f64)> =
+                preload.iter().map(|sp| (s.pattern_index[&sp.pattern], sp.scale)).collect();
+            let pats_push: Vec<(usize, f64)> = push.iter().map(|sp| (s.pattern_index[&sp.pattern], sp.scale)).collect();
+            let mut messages = Vec::new();
+            let mut refused = Vec::new();
+            for (p, _) in pats_pre.iter().chain(pats_push.iter()).filter(|(_, sc)| *sc != 0.0) {
+                match auto.get(p) {
+                    Some(Ok((_, note))) => messages.push(format!("{}: {note}", m.load_patterns[*p].name)),
+                    Some(Err(why)) => refused.push(format!("{}: {why}", m.load_patterns[*p].name)),
+                    None => {}
+                }
+            }
+            if !refused.is_empty() {
+                out.push(failed_case(name, "pushover", Completion::Error, PhysicalStatus::Indeterminate, refused));
+                continue;
+            }
+            let outcome = match run_pushover_case(
+                s,
+                &map,
+                &frames,
+                &linear_fst,
+                &area_data,
+                opts,
+                name,
+                &pats_pre,
+                &pats_push,
+                *steps,
+                *max_iterations,
+                *mechanism_tol,
+                &auto_forces,
+            ) {
+                Ok(o) => o,
+                Err(cr) => {
+                    out.push(cr);
+                    continue;
+                }
+            };
+            manifest.timings.assembly_s += outcome.timings.assembly_s;
+            manifest.timings.factorization_s += outcome.timings.factorization_s;
+            manifest.timings.solve_s += outcome.timings.solve_s;
+
+            let combined: Vec<(usize, f64)> = pats_pre
+                .iter()
+                .copied()
+                .chain(pats_push.iter().map(|(p, sc)| (*p, sc * outcome.load_factor)))
+                .collect();
+            let cl_total = build_case_loads(s, &frames, &linear_fst, &area_data, &combined, &auto_forces);
+            let ends_for_response: Vec<Option<[f64; 12]>> = frames
+                .iter()
+                .enumerate()
+                .map(|(f, fd)| {
+                    let feq = frame3d::equivalent_nodal_loads(fd.length, &fd.props, &cl_total.span[f]);
+                    Some(std::array::from_fn(|k| outcome.f_ends[f][k] + feq[k]))
+                })
+                .collect();
+            let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work: _ } =
+                respond(&linear_fst, Some(&ends_for_response), &cl_total, &outcome.u);
+
+            // Total equilibrium residual on the free/constrained independent DOFs:
+            // the element end forces and joint springs balance the joint loads.
+            let mut internal_full = vec![0.0; 6 * nj];
+            for (f, fd) in frames.iter().enumerate() {
+                let fg = frame3d::mat_t_vec(&fd.t, &outcome.f_ends[f]);
+                for (k, &d) in fd.dofs.iter().enumerate() {
+                    internal_full[d] += fg[k];
+                }
+            }
+            for (j, joint) in m.joints.iter().enumerate() {
+                for (d, &kd) in joint.springs.iter().enumerate() {
+                    if kd != 0.0 {
+                        internal_full[6 * j + d] += kd * outcome.u[6 * j + d];
+                    }
+                }
+            }
+            let residual_full: Vec<f64> = cl_total.joint_loads.iter().zip(&internal_full).map(|(p, i)| p - i).collect();
+            let r_red = map.reduce(&residual_full);
+            let scale = norm2(&map.reduce(&cl_total.joint_loads))
+                .max(norm2(&map.reduce(&internal_full)))
+                .max(f64::MIN_POSITIVE);
+            let residual_relative = norm2(&r_red) / scale;
+            let applied_resultant = cl_total.resultant;
+            let fmag = applied_resultant[..3].iter().chain(&reaction_res[..3]).fold(gross[0], |a, v| a.max(v.abs()));
+            let mmag = applied_resultant[3..].iter().chain(&reaction_res[3..]).fold(gross[1], |a, v| a.max(v.abs()));
+            let (fmag, mmag) = (fmag.max(mmag / model_size), mmag.max(fmag * model_size));
+            let ferr = (0..3).map(|k| (applied_resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
+            let merr = (3..6).map(|k| (applied_resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
+            let checks = Checks {
+                residual_relative,
+                applied_resultant,
+                reaction_resultant: reaction_res,
+                equilibrium_force_error: if fmag > 0.0 { ferr / fmag } else { ferr },
+                equilibrium_moment_error: if mmag > 0.0 { merr / mmag } else { merr },
+                external_work: outcome.external_work,
+            };
+            let unbalanced = !restrained_joint.iter().any(|&r| r) && n > 0;
+            if unbalanced {
+                messages.push("no restrained joints".into());
+            }
+            messages.extend(outcome.warnings.iter().cloned());
+            messages.push(format!(
+                "pushover ({}): {} base step(s), load factor {:.6}, {} active hinge(s); {}",
+                outcome.status, steps, outcome.load_factor, outcome.active_hinges, outcome.message
+            ));
+            let cr = CaseResult {
+                name: name.clone(),
+                kind: "pushover".into(),
+                status: CaseStatus::engine(Completion::Complete, PhysicalStatus::ResponseComputed),
+                messages,
+                joints,
+                frames: frame_results,
+                checks: Some(checks),
+                areas: area_results,
+                modal: None,
+                envelope: None,
+                nonlinear: None,
+                pushover: Some(PushoverResult {
+                    status: outcome.status.clone(),
+                    load_factor: outcome.load_factor,
+                    push_steps: outcome.push_steps,
+                    requested_steps: *steps,
+                    active_hinges: outcome.active_hinges,
+                    stiffness_ratio: outcome.stiffness_ratio,
+                    hinge_events: outcome.hinge_events.clone(),
+                    message: outcome.message.clone(),
+                }),
+            };
+            by_name.insert(name.clone(), cr.clone());
+            out.push(cr);
+            continue;
+        }
         let (name, loads, nonlinear_opts) = match case {
             LoadCase::LinearStatic { name, loads } => (name, loads, None),
             LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps } => {
@@ -1876,6 +2504,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 out.push(cr.0);
                 continue;
             }
+            LoadCase::Pushover { .. } => unreachable!("handled above"),
             LoadCase::ResponseSpectrum { name, modal_case, function, direction, scale, combination, damping } => {
                 let f = m.response_spectra.iter().find(|f| f.name == *function).expect("validated function");
                 let cr = match modal_cache.get(modal_case.as_str()) {
@@ -2312,6 +2941,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             modal: None,
             envelope: None,
             nonlinear: nonlinear_result,
+            pushover: None,
         };
         by_name.insert(name.clone(), cr.clone());
         out.push(cr);
@@ -2431,6 +3061,7 @@ fn combine(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         modal: None,
         envelope: None,
         nonlinear: None,
+        pushover: None,
     }
 }
 
@@ -2522,6 +3153,7 @@ fn envelope(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         modal: None,
         envelope: Some(Envelope { joints, frames }),
         nonlinear: None,
+        pushover: None,
     }
 }
 
@@ -2758,6 +3390,96 @@ mod tests {
                 assert!(p(if case == "T" { "C" } else { "T" }).abs() < 1e-6);
             }
         }
+    }
+
+    fn pushover_cantilever(steps: u32) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 15,
+            "title": "pushover cantilever",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": 200e9, "nu": 0.3}],
+            "sections": [{
+                "name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 2e-4,
+                "plastic": {"yield_stress": 250e6, "z22": 2e-4, "z33": 2e-4}
+            }],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "T", "x": 0.0, "y": 0.0, "z": 4.0}
+            ],
+            "frames": [{"name": "COL", "i": "A", "j": "T", "section": "B"}],
+            "load_patterns": [{"name": "P"}, {"name": "H"}],
+            "joint_loads": [
+                {"pattern": "P", "joint": "T", "values": [0.0, 0.0, -7.5e5, 0.0, 0.0, 0.0]},
+                {"pattern": "H", "joint": "T", "values": [2.0e4, 0.0, 0.0, 0.0, 0.0, 0.0]}
+            ],
+            "load_cases": [{
+                "type": "Pushover", "name": "PO",
+                "preload": [{"pattern": "P", "scale": 1.0}],
+                "push": [{"pattern": "H", "scale": 1.0}],
+                "steps": steps, "max_iterations": 30, "mechanism_tol": 1e-3
+            }]
+        })
+    }
+
+    #[test]
+    fn pushover_cantilever_matches_the_pm_surface_and_collapses_at_the_base_hinge() {
+        let r = run_model(pushover_cantilever(20));
+        let c = r.cases.first().expect("one case");
+        assert_eq!(c.status.completion(), Completion::Complete, "{:?}", c.messages);
+        assert_eq!(c.kind, "pushover");
+        let po = c.pushover.as_ref().expect("pushover result");
+        assert_eq!(po.status, "mechanism");
+        assert_eq!(po.active_hinges, 1);
+        assert_eq!(po.hinge_events.len(), 1);
+        assert_eq!(po.hinge_events[0].event, "formed");
+        assert_eq!(po.hinge_events[0].frame, "COL");
+        assert_eq!(po.hinge_events[0].end, "i");
+
+        // Interaction surface Phi = p^2 + mz^2 + 3.5 p^2 mz^2 = 1 (my = 0).
+        let p: f64 = 7.5e5 / (250e6 * 0.01);
+        let mz = ((1.0 - p * p) / (1.0 + 3.5 * p * p)).sqrt();
+        let m_cap = 250e6 * 2e-4 * mz;
+        let h_cap = m_cap / 4.0;
+        let lambda = h_cap / 2.0e4;
+        let close = |a: f64, b: f64, rel: f64| assert!((a - b).abs() <= rel * b.abs().max(1.0), "{a} vs {b}");
+        close(po.load_factor, lambda, 1e-8);
+        close(po.hinge_events[0].load_factor, lambda, 1e-8);
+        assert!(po.push_steps < 20.0 && po.push_steps > 10.0, "cut back adaptively: {}", po.push_steps);
+
+        let e = 200e9;
+        let ux = h_cap * 4.0_f64.powi(3) / (3.0 * e * 1e-4);
+        let uz = -7.5e5 * 4.0 / (e * 0.01);
+        let ry = h_cap * 4.0_f64.powi(2) / (2.0 * e * 1e-4);
+        let t = c.joints.iter().find(|j| j.joint == "T").expect("T");
+        close(t.displacement[0], ux, 1e-8);
+        close(t.displacement[2], uz, 1e-8);
+        close(t.displacement[4], ry, 1e-8);
+        let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("reaction");
+        close(a[0], -h_cap, 1e-8);
+        close(a[2], 7.5e5, 1e-12);
+        close(a[4], -h_cap * 4.0, 1e-8);
+        let k = c.checks.as_ref().expect("checks");
+        assert!(k.residual_relative < 1e-12, "{k:?}");
+        assert!(k.equilibrium_force_error < 1e-12 && k.equilibrium_moment_error < 1e-12, "{k:?}");
+    }
+
+    #[test]
+    fn pushover_without_plastic_sections_applies_the_full_push_load_elastically() {
+        let mut model = pushover_cantilever(10);
+        model["sections"][0].as_object_mut().expect("obj").remove("plastic");
+        let r = run_model(model);
+        let c = r.cases.first().expect("one case");
+        assert_eq!(c.status.completion(), Completion::Complete, "{:?}", c.messages);
+        let po = c.pushover.as_ref().expect("pushover result");
+        assert_eq!(po.status, "completed");
+        assert_eq!(po.load_factor, 1.0);
+        assert_eq!(po.active_hinges, 0);
+        assert_eq!(po.hinge_events.len(), 0);
+        let t = c.joints.iter().find(|j| j.joint == "T").expect("T");
+        let ux = 2.0e4 * 4.0_f64.powi(3) / (3.0 * 200e9 * 1e-4);
+        let uz = -7.5e5 * 4.0 / (200e9 * 0.01);
+        assert!((t.displacement[0] - ux).abs() <= 1e-10 * ux);
+        assert!((t.displacement[2] - uz).abs() <= 1e-10 * uz.abs());
     }
 }
 

@@ -170,6 +170,17 @@ def main():
                         any_diff = True
                     else:
                         checks, worst, what, diffs = compare_case(s, r, joints_model, rtol, ENGINE_ATOL.get(engine, 0.0))
+                        if "load_factor" in r and s.get("pushover"):
+                            a = s["pushover"]["load_factor"]
+                            b = r["load_factor"]
+                            checks += 1
+                            allowed = rtol * max(abs(a), abs(b)) + 1e-12
+                            err = abs(a - b)
+                            ratio = err / allowed if allowed > 0 else (0.0 if err == 0 else float("inf"))
+                            if ratio > worst:
+                                worst, what = ratio, "pushover load factor"
+                            if ratio > 1.0:
+                                diffs.append(f"load_factor: struktal {a:.8e}, engine {b:.8e}")
                         # At a mesh, formulations legitimately differ: the case's
                         # own reference judges it, so this is shown but not a failure.
                         state = ("FORM-DIFF" if discretized else "DIFF") if diffs else "match"

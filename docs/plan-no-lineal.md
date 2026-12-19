@@ -17,8 +17,8 @@ Cubrir con Struktal las capacidades de análisis no lineal de OpenSees que sirve
 | P-Delta en barras | `geomTransf PDelta` | F08-005 | 1 | **Implementado y verificado** (barras; sin láminas) |
 | Estática no lineal con Newton, control de carga/desplazamiento/arco | `algorithm Newton`/`ModifiedNewton`, `integrator LoadControl`/`DisplacementControl`/`ArcLength`, `test` | F12-001, F12-005 | 2, 8 | Parcial: Newton con pasos de carga (`steps`) para materiales con fibras; sin control por desplazamiento ni arco; P-Delta sigue con iteración de punto fijo |
 | Materiales uniaxiales | `Elastic`, `ElasticPP`, `Steel01/02`, `Concrete01/02`, `Hysteretic`, `ElasticPPGap`, etc. | F12-001 | 2 | Parcial: `Bilinear` (cinemático) y `ElasticPerfectlyPlastic` con commit/revert; sin hormigón ni histéresis |
-| Secciones de fibra y plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | F12-002 | 2 | Parcial: fibras homogéneas (un material) en barras Euler–Bernoulli en desplazamientos con 5 puntos de Gauss; sin rótulas concentradas ni secciones mixtas |
-| Rótulas plásticas concentradas | `beamWithHinges`, rótulas | F12-002 | 3 | No implementado |
+| Secciones de fibra y plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | F12-002 | 2 | Parcial: fibras homogéneas (un material) en barras Euler–Bernoulli en desplazamientos con 5 puntos de Gauss; sin secciones mixtas; rótulas concentradas aparte |
+| Rótulas plásticas concentradas y pushover adaptativo | `beamWithHinges`, rótulas, `Section.SteelSection.Phi/G`, `Member3D.km`, `Analysis._pushover_step` | F12-002, F12-005 | 3 | **Hecho parcial** (decisión 0045, PyNiteFEA): `sections[].plastic` (fy, z22, z33), `LoadCase::Pushover` por control de carga con pasos adaptativos, V-PUSH-001 y comparación PyNite `match`; sin control por desplazamiento/arco ni P-Delta en pushover |
 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores) | `zeroLength`/`twoNodeLink` con materiales uniaxiales, `viscous`, `ViscousDamper`, etc. | F04-007, F12-003 | 3 | No implementado |
 | Grandes desplazamientos | `geomTransf Corotational` | F12-004 | 4 | No implementado (solo P-Delta) |
 | Pandeo lineal | montado a mano con rigidez geométrica y autovalores | F08-006 | 4 | No implementado; requiere solver indefinido |
@@ -28,7 +28,7 @@ Cubrir con Struktal las capacidades de análisis no lineal de OpenSees que sirve
 | Estado estacionario, PSD, FNA, fuerza objetivo | análisis en frecuencia y no lineales rápidos | F14-001..005 | 8 | No implementado |
 | Cargas móviles y líneas de influencia | `MovingLoad` y herramientas asociadas | F15-001..003 | 8 | No implementado |
 
-**Evaluación honesta:** de los requisitos no lineales del inventario (familias F08-005/006, F11, F12, F13, F14, F15 y partes de F03/F04), hoy F08-005 está verificado y F12-001/F12-002 están parciales (leyes básicas y fibras en barras con control de carga). **No se iguala todavía el alcance no lineal de OpenSees.** Las fases 2 (resto) a 8 son el camino pendiente.
+**Evaluación honesta:** de los requisitos no lineales del inventario (familias F08-005/006, F11, F12, F13, F14, F15 y partes de F03/F04), hoy F08-005 está verificado y F12-001/F12-002/F12-005 están parciales (leyes básicas, fibras en barras con control de carga y pushover adaptativo con rótulas plásticas concentradas). **No se iguala todavía el alcance no lineal de OpenSees.** Las fases 2 (resto) a 8 son el camino pendiente.
 
 ## Arquitectura propuesta
 
@@ -68,7 +68,7 @@ Cada cambio de esquema sube la versión y añade la migración o el rechazo expl
 | 0 | Plan, decisiones 0027/0028 y esquema v9 con `NonlinearStatic` | F08-005 | S | — | **Hecho** (2026-12-17) |
 | 1 | P-Delta en barras: rigidez geométrica consistente de Hermite, iteración hasta converger, comprobación de equilibrio en geometría deformada, límite físico por pérdida de definición positiva, V-PD-001/002 y comparación con OpenSees | F08-005 | M | 0 | **Hecho** (2026-12-17) |
 | 2 | Materiales uniaxiales (`Bilinear`, `ElasticPerfectlyPlastic`), secciones de fibra homogéneas, barra no lineal Euler–Bernoulli en desplazamientos, Newton con pasos de carga y V-NL-001/002; **hecho**. Faltan hormigón/histéresis, secciones mixtas, control de desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales y S2K | F12-001, F12-002 | XL | 0, solver indefinido para ablandamiento/colapso | **Parcial** (2026-12-17) |
-| 3 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores viscosos) y rótulas plásticas concentradas; casos de apertura/cierre y ciclo histéresis | F04-007, F12-003, F12-002 | L | 2 | Planificado |
+| 3 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores viscosos) y rótulas plásticas concentradas; casos de apertura/cierre y ciclo histéresis | F04-007, F12-003, F12-002 | L | 2 | **Parcial** (2026-12-19): rótulas plásticas concentradas y pushover adaptativo por control de carga hechos (decisión 0045, V-PUSH-001); faltan enlaces no lineales, control por desplazamiento/arco y ciclos |
 | 4 | Grandes desplazamientos (corotacional), pandeo lineal y P-Delta en láminas; casos de viga-columna con gran giro y carga crítica de Euler | F12-004, F08-006 | L | 2, solver indefinido | Planificado |
 | 5 | Historia temporal: modal lineal, integración directa lineal y no lineal, Newmark/HHT/Generalized-alpha, excitación de base y multi-apoyo, amortiguamiento; casos de oscilador y pórtico | F11-001..004 | XL | 2 | Planificado |
 | 6 | Láminas y sólidos no lineales: secciones por capas con materiales uniaxiales, membrana/placa no lineales, sólidos si el perfil lo pide | F03-004..006, F12-001 | XL | 2 | Planificado |
