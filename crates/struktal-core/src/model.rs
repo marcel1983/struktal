@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v11.
+//! Canonical physical model, schema v13.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::laminate::Layer;
 use crate::units::{Dim, UnitSystem};
 
 /// v2 (2026-10-30): shear areas `as2`, `as3` on frame sections. v1 files are
@@ -20,15 +21,23 @@ use crate::units::{Dim, UnitSystem};
 /// v7 (2026-11-06): mass_source. Older files have none (decision 0022).
 /// v8 (2026-11-09): auto_seismic on load patterns. Older files have none
 /// (decision 0024).
-/// v9 (2026-12-17): nonlinear static load cases with P-Delta. Older files
-/// have none and migrate unchanged (decision 0028).
-/// v10 (2026-12-17): nonlinear uniaxial material laws, fiber sections and
-/// load steps in nonlinear static cases. Older files have none and migrate
-/// unchanged; files with these fields are rejected (decision 0029).
+/// v9 (2026-12-17): nonlinear static load cases with P-Delta (decision 0028);
+/// in the parallel branch, also `areas[].auto_mesh` (decision 0038). Older
+/// files have none and migrate unchanged.
+/// v10 (2026-12-17): nonlinear uniaxial material laws, fiber sections and load
+/// steps (decision 0029); in the parallel branch, also `area_sections[].layers`
+/// (decision 0039). Older files migrate unchanged; files carrying these fields
+/// in an earlier version are rejected.
 /// v11 (2026-12-17): tension-only and compression-only frames and the OOFEM
-/// asymmetric elastic uniaxial law (decisions 0031 and 0032). Older files
-/// have none and migrate unchanged; files with these fields are rejected.
-pub const SCHEMA_VERSION: u32 = 11;
+/// asymmetric elastic uniaxial law (decisions 0031 and 0032); in the parallel
+/// branch, also the `Plane` area behaviour (decision 0040). Older files with
+/// these fields are rejected.
+/// v12 (2026-11-16, parallel branch): axisymmetric area behaviour and the
+/// centrifugal direction (decision 0041).
+/// v13 (2026-12-19): integration of both branches into one schema: the union
+/// of the fields above. Every older version migrates to v13; a file from
+/// either branch keeps its meaning.
+pub const SCHEMA_VERSION: u32 = 13;
 
 pub type Name = String;
 
@@ -279,6 +288,12 @@ pub enum AreaBehavior {
     Shell,
     Membrane,
     Plate,
+    /// Plane stress: two degrees of freedom per node, in a global coordinate
+    /// plane (decision 0040).
+    Plane,
+    /// Axisymmetric: two degrees of freedom per node, the radial and the
+    /// axial one, in a plane that contains the z axis (decision 0041).
+    Axisymmetric,
 }
 
 /// Homogeneous isotropic area section (decision 0019).
@@ -293,6 +308,22 @@ pub struct AreaSection {
     pub bending_thickness: Option<f64>,
     #[serde(default)]
     pub behavior: AreaBehavior,
+    /// Layers of a laminated section, from the −3 face to the +3 one
+    /// (decision 0039). Their thicknesses add up to `thickness`; with layers
+    /// present `bending_thickness` does not apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+}
+
+/// Subdivision of an area for the analysis, in its own natural coordinates
+/// (decision 0038).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AreaMesh {
+    /// Divisions along the first natural coordinate.
+    pub m: u32,
+    /// Divisions along the second one.
+    pub n: u32,
 }
 
 /// Flat four-node area, its joints counterclockwise seen from local axis 3.
@@ -303,6 +334,9 @@ pub struct Area {
     /// Three or four, in order around the area.
     pub joints: Vec<Name>,
     pub section: Name,
+    /// Subdivide the area for the analysis; the model keeps one object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_mesh: Option<AreaMesh>,
 }
 
 /// Uniform force per unit area. Local 3 is the normal; Gravity is global −Z.
@@ -548,6 +582,10 @@ pub enum LoadDirection {
     GlobalZ,
     /// Global −Z.
     Gravity,
+    /// Centrifugal body force `ρ ω² r` of an axisymmetric area, radial, with
+    /// `value` as the angular velocity ω in rad/s (decision 0041). It is not a
+    /// direction: only an area with an axisymmetric section can carry it.
+    Centrifugal,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -776,6 +814,9 @@ impl Model {
         for s in &mut m.area_sections {
             s.thickness *= l;
             s.bending_thickness = s.bending_thickness.map(|t| t * l);
+            for layer in &mut s.layers {
+                layer.thickness *= l;
+            }
         }
         for a in &mut m.area_loads {
             a.value *= u.factor(Dim::STRESS);
