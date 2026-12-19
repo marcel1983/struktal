@@ -70,9 +70,9 @@ el centro del área: `εθ = u/r` necesita el radio de verdad.
   consistentes de la cara interior. Con una malla recta y funciones de forma
   lineales en el borde, `p · 2π r · L / 2` en cada extremo es exacto.
 
-## Esquema v12 (integrado en v13)
+## Esquema v12 (integrado en v14)
 
-Integrada con la rama principal el 2026-12-19: el esquema combinado es v13 y
+Integrada con la rama principal el 2026-12-19: el esquema combinado es v14 y
 esta decisión conserva el número 0041 tras la renumeración de la rama
 (0034–0041).
 

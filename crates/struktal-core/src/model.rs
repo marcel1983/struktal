@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v13.
+//! Canonical physical model, schema v14.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -34,10 +34,12 @@ use crate::units::{Dim, UnitSystem};
 /// these fields are rejected.
 /// v12 (2026-11-16, parallel branch): axisymmetric area behaviour and the
 /// centrifugal direction (decision 0041).
-/// v13 (2026-12-19): integration of both branches into one schema: the union
-/// of the fields above. Every older version migrates to v13; a file from
-/// either branch keeps its meaning.
-pub const SCHEMA_VERSION: u32 = 13;
+/// v13 (2026-12-19): union of the two branches above (the fields of v9–v12);
+/// in the second parallel branch, also load-only frames and accidental
+/// eccentricity of automatic seismic loads (decisions 0042 and 0044).
+/// v14 (2026-12-19): integration of all branches into one schema; v1 to v13
+/// migrate unchanged and each branch keeps its meaning.
+pub const SCHEMA_VERSION: u32 = 14;
 
 pub type Name = String;
 
@@ -279,6 +281,11 @@ pub struct Frame {
     /// compression (decision 0031, ported from PyNiteFEA).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compression_only: bool,
+    /// A frame with no stiffness and no mass that only delivers its loads to
+    /// its joints, as the fixed-end forces of a prismatic member with its
+    /// section (decision 0042). Used to apply line loads along other elements.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub load_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,8 +546,9 @@ pub struct LoadPattern {
     pub auto_seismic: Option<AutoSeismic>,
 }
 
-/// Base shear V = C W, with W the weight of the mass along `direction`, shared
-/// among the joints as F = V m h^k / Σ m h^k, h measured from the lowest joint.
+/// Base shear V = C W, with W the weight of the mass along `direction` on
+/// joints free in that direction, shared among the joints as
+/// F = V m h^k / Σ m h^k, h measured from the lowest joint (decision 0044).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoSeismic {
@@ -549,6 +557,16 @@ pub struct AutoSeismic {
     pub coefficient: f64,
     /// k: 1 gives a linear distribution with height.
     pub exponent: f64,
+    /// Accidental eccentricity as a ratio of the diaphragm size normal to the
+    /// load. Each joint of a horizontal diaphragm also takes MZ = −e B F (X
+    /// loads) or +e B F (Y loads): the load shifted +e B along the normal axis.
+    /// It acts only on joints of diaphragms (decision 0044).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub eccentricity: f64,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// Concentrated joint load in global axes: [FX, FY, FZ, MX, MY, MZ].

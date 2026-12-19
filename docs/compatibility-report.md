@@ -2,22 +2,22 @@
 
 Fecha: 2026-12-19. Motor struktal 0.1.0, licencia AGPL-3.0 (decisión 0026). **Estado del perfil: specified_not_verified.** Plan para alcanzar a OpenSees en `docs/plan-opensees.md`; plan no lineal detallado en `docs/plan-no-lineal.md`; comparativa con OpenSees en `docs/comparativa-no-lineal.md`.
 
-Se ha ejecutado SAP2000 una vez, el 2026-11-15, para contrastar el **camino estático lineal** con tres modelos escritos a mano (11 casos, 276 valores, sin diferencias; constancia en `verification/oracle/2026-11-15-campana-sap2000.md`). Ningún requisito pasa a `verified_sap`: la campaña no cubre cada contrato, y no se afirma compatibilidad con SAP2000 más allá de lo que esa constancia dice.
+Se ha ejecutado SAP2000 una vez, el 2026-11-15, para contrastar el **camino estático lineal** con tres modelos escritos a mano (11 casos, 276 valores, sin diferencias; constancia en `verification/oracle/2026-11-15-campana-sap2000.md`). Ningún requisito pasa a `verified_sap`: la campaña no cubre cada contrato, y no se afirma compatibilidad con SAP2000 más allá de lo que esa constancia dice. Los contrastes con archivos reales del usuario no cambian estados.
 
 ## Inventario (spec/features.csv, no congelado: P00 sigue abierto hasta disponer de la instalación)
 
-Denominador: 125 requisitos atómicos, 20 familias.
+Denominador: 126 requisitos atómicos, 20 familias.
 
 | Estado global | Requisitos |
 |---|---|
-| verified_independent | 37 |
+| verified_independent | 38 |
 | implemented | 3 |
 | partial | 20 |
 | specified | 63 |
 | blocked | 2 |
 | verified_sap | 0 |
 
-Cobertura verificada independientemente: 37/125 (30 %). Cobertura contrastada con SAP2000: 0/125 (0 %) como requisitos, con 11 comparaciones de casos (276 valores) sobre 3 modelos como evidencia parcial del camino estático. El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
+Cobertura verificada independientemente: 38/126 (30 %). Cobertura contrastada con SAP2000: 0/126 (0 %) como requisitos, con 11 comparaciones de casos (276 valores) sobre 3 modelos como evidencia parcial del camino estático. El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
 
 ## Lo que la campaña del 2026-11-15 establece
 
@@ -29,7 +29,7 @@ Con SAP2000 27.1.0 Ultimate y los modelos `C01-signos`, `C02-ejes` y `C03-seccio
 - **Signos de `V2`, `V3`, `M2` y `M3`.** La pregunta que abría la decisión 0003: ningún componente salió con el signo cambiado.
 - **Restricciones.** Los apoyos y las reacciones coinciden.
 
-Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, temperatura, cargas proyectadas, mallas ni diseño. Y nada sobre el resto de los 125 requisitos.
+Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, temperatura, cargas proyectadas, mallas ni diseño. Y nada sobre el resto de los 126 requisitos.
 
 ## Lo que existe (subconjunto H0/H1 parcial)
 
@@ -37,9 +37,10 @@ Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, 
 - Backend por defecto `faer-sparse-ldlt` (decisión 0005); `skyline-ldlt` como referencia.
 - Diagnóstico de mecanismo con vectores del espacio nulo verificados: nulidad exacta cuando hay hueco espectral, modos con DOF dominantes y nudos afectados (decisión 0006); rechazo explícito de clases de matriz no admitidas.
 - CLI con manifiesto, hash de snapshot y estados por caso.
-- Láminas de 3 y 4 nudos para losas y muros, con taladro sin rigidez ficticia (decisiones 0019 y 0021); mallado de áreas para el análisis (decisión 0038); secciones de área laminadas con `A` y `D` sin acoplamiento `b` (decisión 0039); áreas planas y axisimétricas con 2 GDL por nudo (decisiones 0040 y 0041, esquema v13); núcleo de sólido de 8 nudos aún sin ensamblar.
+- Láminas de 3 y 4 nudos para losas y muros, con taladro sin rigidez ficticia (decisiones 0019 y 0021); mallado de áreas para el análisis (decisión 0038); secciones de área laminadas con `A` y `D` sin acoplamiento `b` (decisión 0039); áreas planas y axisimétricas con 2 GDL por nudo (decisiones 0040 y 0041, esquema v14); núcleo de sólido de 8 nudos aún sin ensamblar; láminas alabeadas rechazadas por encima del 0,1 % (decisión 0043).
 - Masas concentradas, fuente de masa con elementos, masas añadidas y patrones, modos propios y espectro de respuesta con CQC y SRSS (decisiones 0020 y 0022).
-- Carga sísmica automática por coeficiente de usuario, desde la masa del modelo (decisión 0024).
+- Carga sísmica automática por coeficiente de usuario: `W` con los nudos libres en la dirección y excentricidad accidental por diafragmas (decisiones 0024 y 0044); funciones de norma tabuladas leídas como curva dada.
+- Barras «solo carga», sin rigidez ni masa, desde secciones S2K con modificadores de rigidez nulos (decisión 0042).
 - Mecanismos que las liberaciones dejan con solo redondeo en la diagonal, detectados aparte del control de pivotes (decisión 0025).
 - Estático no lineal con P-Delta en barras: rigidez geométrica consistente de Hermite, iteración hasta converger, límite físico por pérdida de definición positiva y equilibrio en geometría deformada (decisión 0028, fase 1 del plan no lineal).
 - Materiales uniaxiales no lineales (bilineal con endurecimiento cinemático y elastoplástico perfecto) en secciones de fibra homogéneas, con elemento de barra Euler–Bernoulli en desplazamientos, Newton con pasos de carga y estado confirmado por fibra (decisión 0029, fase 2 parcial del plan no lineal); ley asimétrica elástica portada de OOFEM `isoasymm1d` (decisión 0032, V-MAT-001). Faltan hormigón, leyes histéricas, control por desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales, secciones mixtas, grandes desplazamientos, historia temporal, enlaces no lineales y láminas/sólidos no lineales.
@@ -47,7 +48,7 @@ Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, 
 - Secciones generales con `i33`, `i22` o `j` nulos (decisión 0033): V-ZERO-001 con un pórtico 2D de I22 = J = 0 y grados fuera del plano restringidos; cargas de vano en un plano sin rigidez devuelven reacciones nulas sin NaN.
 - Mallado de áreas para el análisis (decisión 0038): `auto_mesh {m, n}` sustituye el objeto por `m × n` sub-áreas (o `n²` triángulos), reutiliza nudos y conserva la resultante de la carga.
 - Áreas planas y axisimétricas con 2 GDL por nudo (decisiones 0040 y 0041): `behavior: "Plane"` es tensión plana en un plano paralelo a uno global y `behavior: "Axisymmetric"` revuelve la sección meridiana alrededor del eje z con peso `2π r` (sin espesor); validación de planos, mezclas, cargas fuera de plano, radio, orden y centrífuga; resultados como tensiones; las fuerzas generalizadas de nudos axisimétricos quedan fuera de las resultantes globales. Casos V-PLANE-001 (solución exacta), V-AXI-001 (Lamé) y V-AXI-002 (disco).
-- Banco de 77 casos, 76 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
+- Banco de 81 casos, 80 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
 
 ## Discrepancias y riesgos conocidos frente a SAP2000
 
@@ -57,10 +58,12 @@ Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, 
 | Ejes locales de barras verticales/casi verticales | Implementado según la ayuda [S06]; umbral sin confirmar. Contrastados en C02 para verticales, inclinadas y oblicuas, sin diferencias en los casos probados. |
 | Deformación por cortante | Implementada (decisión 0007). Con una forma, As es automática por reglas de ingeniería (decisión 0017), sin contrastar con los valores de SAP2000; una sección general sin As se comporta como Euler–Bernoulli. |
 | Láminas | MITC4 y MITC3 en lugar de una formulación delgada propia; el triángulo es rígido en flexión en su plano y pide mallas finas en muros (decisión 0021); secciones laminadas con `A` y `D`, sin acoplamiento `b` (decisión 0039); taladro y membrana distintos de lo que pueda usar SAP2000; ejes locales y signos sin confirmar. |
+| Láminas alabeadas | Se rechazan por encima del 0,1 % de alabeo. Con el taladro G/1000, una viga torcida es un 30 % más flexible incluso con malla fina; pendiente de decidir con PAS (decisión 0043). |
 | Áreas planas y axisimétricas | Tensión plana en un plano paralelo a un global y revolución de 4 nudos; sin triángulos axisimétricos, carga de borde ni mapeo en S2K; los oráculos externos no las traducen (`n/a`). |
 | Mallado de áreas | El objeto se sustituye por `m × n` sub-áreas o `n²` triángulos con nudos compartidos; sin caso de verificación formal con referencia independiente ni contraste SAP2000 (decisión 0038). |
-| Dinámica | Masa concentrada; la masa desde patrones reparte por fuerzas de empotramiento, con g y direcciones sin confirmar (decisión 0022); sin masa faltante, combinación direccional ni excentricidad accidental; sin ajuste de la curva por amortiguamiento; sin recuento de Sturm. |
-| Sismo automático | Solo coeficiente de usuario. Peso, reparto con la altura y origen de las alturas recordados de la documentación, sin contrastar; la excentricidad se deja fuera cuando no hay diafragmas, y con diafragmas el patrón se rechaza (decisión 0024). |
+| Dinámica | Masa concentrada; la masa desde patrones reparte por fuerzas de empotramiento, con g y direcciones sin confirmar (decisión 0022); sin masa faltante, combinación direccional ni ajuste de la curva por amortiguamiento; sin recuento de Sturm. |
+| Sismo automático | Solo coeficiente de usuario. En 4 edificios reales del usuario, las reacciones basales coinciden con SAP2000 en fuerza y momento, con excentricidad por diafragmas. La excentricidad se deja fuera cuando no hay diafragmas, y su sustitución manual se rechaza (decisión 0044). Sin normas. |
+| Excentricidad en espectros | No implementada. SAP2000 suma un torsor estático por diafragma en valor absoluto. El tamaño encaja en Y, pero no en X, donde el ancho efectivo no se explica sin el manual (decisión 0044). |
 | Secciones paramétricas | J de pared delgada y As por reglas de ingeniería; sin acuerdos de perfiles laminados, sin T, canal, ángulo ni tablas. C03 contrasta las propiedades de las formas que sí existen. |
 | Carga uniforme en barras inclinadas | Por longitud real; las opciones de proyección no están implementadas. |
 | Malla analítica | Subdivisión de barras por número de tramos y en nudos (decisión 0015); sin longitud máxima, y la tolerancia frente a SAP2000 está sin confirmar. |
@@ -68,7 +71,8 @@ Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, 
 | Restricciones | Un apoyo sobre una componente atada se rechaza; body sin selección de componentes; locales y weld no implementados. |
 | Desplazamientos impuestos | Un valor sobre una componente sin apoyo ni resorte es un error en Struktal; se cree que SAP2000 lo ignora. Sin confirmar. |
 | Resortes de nudo | Solo lineales y en ejes globales. |
-| Intercambio S2K/OAPI | Lector S2K estricto de barras y áreas, con su malla de análisis, fuente de masa, modos, espectros y sismo por coeficiente (decisiones 0018, 0021, 0022, 0024 y 0034): un caso que no puede representar es un problema y solo se deja fuera con `--allow-partial`, declarándolo; **contrastado con SAP2000 en estático lineal** (11 casos), sin probar con una malla o un espectro completos reales; sin escritura ni OAPI. |
+| Barras solo carga | Sin rigidez ni masa, solo entregan cargas de vano; sin liberaciones, offsets, estaciones propias ni combinación con materiales de fibra/T-C; solo se generan desde S2K con los seis modificadores de rigidez nulos (decisión 0042). |
+| Intercambio S2K/OAPI | Lector S2K estricto de barras y áreas, con su malla de análisis, fuente de masa, modos, espectros, sismo por coeficiente y secciones sin rigidez como barras solo carga (decisiones 0018, 0021, 0022, 0024, 0034, 0042 y 0044): un caso que no puede representar es un problema y solo se deja fuera con `--allow-partial`, declarándolo; **contrastado con SAP2000 en estático lineal** (11 casos), sin probar con una malla o un espectro completos reales; sin escritura ni OAPI. |
 | Recuento de modos de mecanismo | Exacto con hueco espectral; por encima de ~10⁵ ecuaciones puede quedar como cota inferior (F08-007, decisión 0006). Formato de aviso de SAP2000 no comparado. |
 | P-Delta | Implementado solo en barras (F08-005, decisión 0028): rigidez geométrica de Hermite con axil medio, sin láminas, sin combinaciones y sin grandes desplazamientos. Frente a OpenSees `PDelta` la convergencia con la malla es O(h⁴) frente a O(h²); Struktal detecta la pérdida de definición positiva en la carga crítica y OpenSees devuelve números. `oracle_pending` frente a SAP2000. |
 | Materiales no lineales y fibras | Fase 2 parcial (decisiones 0029 y 0032): Bilinear, ElasticPerfectlyPlastic y AsymmetricElastic (OOFEM isoasymm1d) en secciones de fibra homogéneas, barras Euler–Bernoulli con Newton y pasos de carga; `steps` solo con `geometric: None`; sin hormigón, histéresis, rótulas concentradas, secciones mixtas, control de desplazamiento/arco ni S2K; `oracle_pending` frente a SAP2000. Coincide con OpenSees `Steel01` + `section Fiber` + `dispBeamColumn` en V-NL-001/002. |

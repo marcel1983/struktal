@@ -1,6 +1,6 @@
 # Cola de tareas del plan OpenSees
 
-Estado de la integración (2026-12-19): `main` y la rama del PR #8 integrados en el esquema v13; 77/77 casos de verificación con ambos backends y 250 pruebas. El PR #10 sigue pendiente de retargetear tras esta integración.
+Estado de la integración (2026-12-19): `main`, el PR #8 y el PR #10 integrados en el esquema v14; 81/81 casos de verificación con ambos backends y 255 pruebas.
 
 Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (modelo/validación, cálculo, prueba independiente, comparación externa si aplica, documentación y comprobaciones locales), pasarla a `hecho` en este archivo y en `docs/agent-state.md`, actualizar el PR y repetir con la siguiente. No se abre un PR nuevo apilado sobre otro: se sigue en la rama/PR activos hasta que se integren.
 
@@ -12,6 +12,7 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 4 | Ley uniaxial asimétrica elástica (F12-001 parcial) | F2 | OOFEM `isoasymm1d.C` LGPL-2.1-or-later, decisión 0032 | Hecho |
 | 4b | Secciones con I33/I22/J nulos (pórticos 2D) y guarda de cargas de vano sin rigidez | F0/F2 | Propia, decisión 0033 | Hecho |
 | 4c | Mallado de áreas, láminas laminadas, áreas planas/axisimétricas y núcleo de sólido (T-001..T-005 de la cola por familias) | F0/F6 | Decisiones 0038–0041 y 0035–0037 | Hecho |
+| 4d | Barras solo carga, sismo automático con W de nudos libres y excentricidad por diafragmas; contraste con 4 archivos reales | F0 | Decisiones 0042–0044 | Hecho |
 | 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Pendiente (siguiente) |
 | 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Pendiente |
 | 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Pendiente |
@@ -65,7 +66,7 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 
 - [x] **T-001** F03-005b — Elemento plano en el ensamblaje: 2 GDL/nudo, `AreaBehavior::Plane` y `Axisymmetric`; ADR sobre los 4 GDL que quedan libres. *Criterio*: el modelo resuelve un caso plano y el resto de GDL no aparece en el sistema. *Depende de*: —
 - [x] **T-002** F03-005c — Núcleo axisimétrico de 4 nudos: peso `2πr`, `εθ = u/r`, 2 GDL/nudo. *Criterio*: *patch test* con `u = c r` y energía positiva. *Cumplido*: 7 tests en `axisym.rs` (commit `e9e1fe1`). *Depende de*: —
-- [x] **T-003** F03-005c — Axisimétrico en el ensamblaje y cargas (presión por nudos, peso propio, velocidad angular) y filtrado de las resultantes globales (ADR 0041, esquema v13). *Criterio*: validación, sujeción y análisis medidos en tests propios; las comparaciones con tolerancia (Lamé, disco) las abre T-004. *Cumplido*: 8 tests nuevos (2 validación de esquema, 1 sujeción, 3 análisis, más los del núcleo) y los 67 casos siguen pasando en faer y skyline. *Depende de*: T-001, T-002
+- [x] **T-003** F03-005c — Axisimétrico en el ensamblaje y cargas (presión por nudos, peso propio, velocidad angular) y filtrado de las resultantes globales (ADR 0041, esquema v14). *Criterio*: validación, sujeción y análisis medidos en tests propios; las comparaciones con tolerancia (Lamé, disco) las abre T-004. *Cumplido*: 8 tests nuevos (2 validación de esquema, 1 sujeción, 3 análisis, más los del núcleo) y los 67 casos siguen pasando en faer y skyline. *Depende de*: T-001, T-002
 - [x] **T-004** F03-005 — Casos de verificación de planos y axisimétricos (franja a tracción, Lamé, disco). *Criterio*: `verification/cases/` con referencia independiente y dos backends. *Cumplido*: `V-PLANE-001` (franja 2 × 1 a tracción, 16 comprobaciones, solución exacta), `V-AXI-001` (cilindro de pared gruesa contra Lamé, 15) y `V-AXI-002` (disco sólido girando con los extremos sujetos, 18), los tres con su cerrado en `tools/gen_cases.py`; 77/77 casos con `faer` y `skyline` tras la integración y `check_cases.py` sin diferencias. `mesh-convergence-v1` gana `Pa` en `atol`, que las tensiones axisimétricas no tenían. *Depende de*: T-003
 - [x] **T-005** F03-006 — Núcleo de sólido de 8 nudos: `D` 3D isótropa, 2×2×2 Gauss. *Criterio*: *patch test* 3D y 6 modos rígidos. *Cumplido*: 6 tests en `solid.rs` (commit `48f0b90`): campo lineal completo (con cortantes) a cuatro puntos de un hexaedro distorsionado, simetría y energía positiva, los 6 modos rígidos sin fuerza, volúmenes nodales de una caja y de un elemento afín, y el orden invertido con su jacobiano negativo. Los ítems de la puerta que faltan (aceptación en el modelo, caso en `verification/cases/`, `features.csv`) los abre T-006 y T-007. *Depende de*: —
 - [ ] **T-006** F03-006 — Sólido en el ensamblaje: 3 GDL/nudo, malla de áreas con volumen, caras y cargas. *Criterio*: un bloque resuelve y las reacciones cierran. *Depende de*: T-005

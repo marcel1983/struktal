@@ -30,7 +30,7 @@ El importador es estricto (decisión 0034): si el fichero declara un caso de car
 
 | Ruta | Contenido |
 |---|---|
-| `crates/struktal-core` | Modelo canónico (esquema v13, migra los anteriores), unidades, validación, hash de snapshot |
+| `crates/struktal-core` | Modelo canónico (esquema v14, migra los anteriores), unidades, validación, hash de snapshot |
 | `crates/struktal-math` | Tripletas/CSC, contrato de solver; backends `faer-sparse-ldlt` (por defecto) y `skyline-ldlt` (referencia) |
 | `crates/struktal-elements` | Barra 3D con cortante, liberaciones, offsets, ejes locales, cargas equivalentes, acciones en estaciones; materiales uniaxiales y sección de fibra; láminas, áreas planas/axisimétricas y sólido de 8 nudos |
 | `crates/struktal-analysis` | Estática lineal, restricciones por eliminación, combinaciones, resultados, manifiesto, estados por caso |
