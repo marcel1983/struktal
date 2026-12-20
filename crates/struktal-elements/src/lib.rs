@@ -2,6 +2,7 @@
 //! shell, plane-stress, axisymmetric and solid elements.
 
 pub mod axisym;
+pub mod corotational;
 pub mod fibers;
 pub mod frame3d;
 pub mod plane;

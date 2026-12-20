@@ -195,7 +195,7 @@ def solve_case(m, loads):
         next_ele += 1
 
     ele_of = {}
-    transform = "PDelta" if m.get("_pdelta") else "Linear"
+    transform = "Corotational" if m.get("_corotational") else ("PDelta" if m.get("_pdelta") else "Linear")
     fiber_mat_tags = {}
     fiber_sec_info = {}
     next_section = 1000
@@ -300,7 +300,13 @@ def solve_case(m, loads):
     ops.system("UmfPack")
     ops.numberer("RCM")
     ops.constraints("Transformation")
-    if m.get("_pdelta"):
+    if m.get("_corotational") or (m.get("_pdelta") and m.get("_material")):
+        steps = max(1, int(m.get("_steps", 1)))
+        ops.integrator("LoadControl", 1.0 / steps)
+        ops.algorithm("Newton")
+        ops.test("NormDispIncr", 1e-10, 100)
+        nsteps = steps
+    elif m.get("_pdelta"):
         ops.integrator("LoadControl", 1.0)
         ops.algorithm("Newton")
         ops.test("NormDispIncr", 1e-10, 100)

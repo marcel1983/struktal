@@ -85,11 +85,18 @@ impl FiberMaterial {
                 // (-1, 1): h = 0 is perfect plasticity and b < 0 softens.
                 let h = hardening * e / (1.0 - hardening);
                 let eta = sigma_trial - h * ep;
-                if eta.abs() <= fy {
+                // At the yield surface the return mapping has a one-sided
+                // tangent: continued loading is plastic, unloading is elastic.
+                // Taking the plastic tangent at the boundary itself keeps the
+                // Newton tangent on the active plastic branch after a step has
+                // committed a yielded state; points strictly inside the elastic
+                // domain still get the elastic tangent.
+                let boundary_tol = 1e-12 * fy.abs().max(1.0);
+                if fy.is_infinite() || eta.abs() < fy - boundary_tol {
                     return MaterialPoint { stress: sigma_trial, tangent: e, state: committed };
                 }
                 let sign = if eta >= 0.0 { 1.0 } else { -1.0 };
-                let dgamma = (eta.abs() - fy) / (e + h);
+                let dgamma = ((eta.abs() - fy) / (e + h)).max(0.0);
                 let new_ep = ep + dgamma * sign;
                 let stress = e * (strain - new_ep);
                 let tangent = if e + h > 0.0 { e * h / (e + h) } else { 0.0 };

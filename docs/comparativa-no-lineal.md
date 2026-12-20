@@ -1,27 +1,27 @@
 # Comparativa no lineal Struktal / OpenSees
 
-Fecha: 2026-12-20. Struktal 0.1.0 con esquema v17 (fases 1 y 2 parciales del plan no lineal: P-Delta, materiales/fibras, control por desplazamiento y arco, pandeo lineal) frente a OpenSeesPy 3.8.0.0 (repositorio OpenSees/OpenSees, rama `master`). OpenSees es segunda opinión externa (decisión 0013), no referencia de los casos. Las referencias de Struktal son las soluciones cerradas de `verification/cases/`.
+Fecha: 2026-12-20. Struktal 0.1.0 con esquema v18 (fases 1, 2 parcial y 4 parcial del plan no lineal: P-Delta, P-Delta con fibras, materiales/fibras, control por desplazamiento y arco, pandeo lineal y grandes desplazamientos corotacionales) frente a OpenSeesPy 3.8.0.0 (repositorio OpenSees/OpenSees, rama `master`). OpenSees es segunda opinión externa (decisión 0013), no referencia de los casos. Las referencias de Struktal son las soluciones cerradas de `verification/cases/`.
 
 ## Resumen
 
 | Capacidad no lineal | OpenSees | Struktal | Estado |
 |---|---|---|---|
-| P-Delta en barras | `geomTransf PDelta` + `elasticBeamColumn` | `NonlinearStatic` con `geometric: PDelta` | **Implementado**; verificado con solución exacta; `FORM-DIFF` frente a OpenSees por orden de convergencia |
+| P-Delta en barras y con fibras | `geomTransf PDelta` + `elasticBeamColumn`/`dispBeamColumn` | `NonlinearStatic` con `geometric: PDelta` (barras y fibras, pasos de carga) | **Implementado**; verificado con solución exacta (V-PD-001 y V-CORO-002); `FORM-DIFF` frente a OpenSees por orden de convergencia |
 | Detección de pérdida de estabilidad P-Delta | devuelve números por encima de la carga crítica | `partial / physical_limit` con mensaje | Struktal más estricto |
 | Materiales uniaxiales elastoplásticos | `uniaxialMaterial Steel01`, `ElasticPP`, `Concrete01`, ... | `materials[].nonlinear`: `Bilinear` (endurecimiento o ablandamiento lineal), `ElasticPerfectlyPlastic` | **Parcial** (fase 2): sin hormigón ni histéresis; coincide con OpenSees `Steel01` en V-NL-001 y V-CTRL-002 |
-| Secciones de fibra / plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | `sections[].fibers` + barra Euler–Bernoulli con Newton y `steps` | **Parcial** (fase 2): fibras homogéneas y control de carga/desplazamiento/arco; coincide con OpenSees `dispBeamColumn` en V-NL-002 y V-CTRL-001/002 |
+| Secciones de fibra / plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | `sections[].fibers` + barra Euler–Bernoulli con Newton y `steps`; P-Delta y corotacional | **Parcial** (fases 2 y 4): fibras homogéneas y control de carga/desplazamiento/arco, P-Delta con fibras y corotacional; coincide con OpenSees `dispBeamColumn` en V-NL-002 y V-CTRL-001/002 |
 | Control por desplazamiento y longitud de arco | `integrator DisplacementControl`, `ArcLength`, `algorithm Newton/ModifiedNewton` | `NonlinearControl` (`Displacement`, `ArcLength` CALM de OOFEM) con LU indefinido/no simétrico | **Implementado** para `geometric: None` en `NonlinearStatic` (decisión 0046); V-CTRL-001/002 coinciden con OpenSees `match`; sin búsqueda de línea ni control en P-Delta/pushover concentrado |
 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores) | `zeroLength`/`twoNodeLink` + materiales | no existe | No implementado (fase 3) |
 | Barras solo tracción / solo compresión | `ElasticPPGap`/`ENT` en cerchas | `frames[].tension_only` / `compression_only` | **Implementado** (decisión 0031, portado de PyNiteFEA); V-TC-001 coincide exactamente con PyNiteFEA 3.3.0 (`match`) |
 | Material elástico asimétrico tracción/compresión | sin ley exacta equivalente | `AsymmetricElastic` (portado de OOFEM `isoasymm1d`) | **Implementado** (decisión 0032); V-MAT-001 con fórmula y bisección independiente; OpenSees `n/a` |
-| Grandes desplazamientos | `geomTransf Corotational` | solo P-Delta | No implementado (fase 4) |
+| Grandes desplazamientos | `geomTransf Corotational` | `NonlinearStatic` con `geometric: Corotational` (tríada media nodal, tangente consistente por números duales, pasos con recorte adaptativo) | **Implementado** (decisión 0048) para barras elásticas y con fibra con cargas nodales; V-CORO-001 (OpenSees `match`), V-CORO-003 (OpenSees no converge al entrar en fluencia); sin áreas, láminas, liberaciones, offsets, T/C, cargas de vano ni control no lineal |
 | Pandeo lineal | `linearstability.C` de OOFEM como base | `LoadCase::Buckling` (`K φ = λ G φ`) | **Implementado** (decisión 0047) para barras elásticas; V-BUCK-001/002 contra soluciones cerradas/estabilidad continua; oráculos del arnés `n/a`; sin post-pandeo/imperfecciones |
 | Historia temporal lineal y no lineal | `integrator Newmark`/`HHT`/`GeneralizedAlpha`, `Transient` | no existe | No implementado (fase 5) |
 | Láminas/sólidos no lineales, capas | `ShellMITC4`/`ASDShell`/`LayeredShell`, sólidos | láminas lineales | No implementado (fase 6) |
 | Construcción por etapas, fluencia, retracción, pretensado | activar/desactivar, materiales dependientes del tiempo | no existe | No implementado (fase 7) |
 | Estado estacionario, PSD, FNA, fuerza objetivo, cargas móviles | comandos de frecuencia y carga móvil | no existe | No implementado (fase 8) |
 
-**Conclusión de alcance:** Struktal cubre la fase 1 (P-Delta y pandeo lineal en barras) y la fase 2 está parcial (materiales bilineal —con ablandamiento lineal opcional—/elastoplástico perfecto/ley asimétrica, secciones de fibra homogéneas, Newton con control de carga, desplazamiento y longitud de arco CALM). **No iguala el alcance no lineal de OpenSees**: faltan hormigón e histéresis, búsqueda de línea/variantes de Newton, control en P-Delta/pushover concentrado, grandes desplazamientos, post-pandeo/imperfecciones, enlaces no lineales, historia temporal y láminas/sólidos no lineales; las fases 2 (resto) a 8 están en `docs/plan-no-lineal.md`.
+**Conclusión de alcance:** Struktal cubre la fase 1 (P-Delta en barras), parte de la fase 4 (pandeo lineal, grandes desplazamientos corotacionales y P-Delta con fibras) y la fase 2 está parcial (materiales bilineal —con ablandamiento lineal opcional—/elastoplástico perfecto/ley asimétrica, secciones de fibra homogéneas, Newton con control de carga, desplazamiento y longitud de arco CALM). **No iguala el alcance no lineal de OpenSees**: faltan hormigón e histéresis, búsqueda de línea/variantes de Newton, control en P-Delta/pushover concentrado, P-Delta en láminas, post-pandeo/imperfecciones, enlaces no lineales, historia temporal y láminas/sólidos no lineales; las fases 2 (resto) a 8 están en `docs/plan-no-lineal.md`.
 
 ## Ejemplo 1 — P-Delta en voladizo (implementado en ambos)
 
@@ -159,7 +159,7 @@ ops.geomTransf("Linear", 1); ops.element("dispBeamColumn", 1, 1, 2, 1, 1)
 | OpenSees elástico (misma sección) | coincide (`match`) | | |
 
 - `tools/compare_engines.py`: V-NL-001 `LIN/NL` y V-NL-002 `LIN/NL` → `match` (4/4).
-- Límites de Struktal en esta fase: sin hormigón ni histéresis; control por desplazamiento/arco disponible solo con `geometric: None` en `NonlinearStatic` (decisión 0046), no en P-Delta ni en el `Pushover` concentrado; sin P-Delta combinado con fibras; sin liberaciones ni asientos impuestos en barras con fibras no lineales; secciones de un solo material; sin importación S2K de materiales no lineales.
+- Límites de Struktal en esta fase: sin hormigón ni histéresis; control por desplazamiento/arco disponible solo con `geometric: None` en `NonlinearStatic` (decisión 0046), no en P-Delta ni en el `Pushover` concentrado; P-Delta con fibras y corotacional desde la decisión 0048; sin P-Delta en láminas; sin liberaciones ni asientos impuestos en barras con fibras no lineales; secciones de un solo material; sin importación S2K de materiales no lineales.
 
 ## Ejemplo 3b — Control por desplazamiento y longitud de arco (implementado en ambos)
 
@@ -175,9 +175,15 @@ Barra axial de un solo GDL libre en `UX` (nudo 2), `A = 1e-3 m²`, `L = 2 m`, `E
 - **`V-BUCK-002`**: pórtico de dos columnas empotradas (`H = 4 m`) con viga (`B = 6 m`), carga vertical igual en ambos nudos superiores (`P_ref = 1 MN`) y grados fuera del plano restringidos. La referencia independiente es la primera pérdida de definición positiva del determinante continuo de viga-columna con funciones de estabilidad (`φ = L√(P/EI)`) en el plano X-Z, resuelto por bisección en `tools/gen_cases.py`: `λ = 8.247882873`; Struktal (64 tramos) da error relativo ~2,5e-9.
 - `tools/oracles/opensees_runner.py`/`common.py` marcan `Buckling` como `n/a`: el script de OpenSees usado no traduce un problema de autovalores de pandeo (no hay una traducción directa y fiel con los elementos actuales). La validación es contra las referencias analíticas/continuas; `oracle_pending` frente a SAP2000.
 
-## Ejemplo 4 — Grandes desplazamientos (solo OpenSees)
+## Ejemplo 3d — Grandes desplazamientos corotacionales y P-Delta con fibras (implementado en Struktal)
 
-Voladizo horizontal de 5 m, `E = 200 GPa`, `I = 1e-4 m⁴`, `A = 0.01 m²`, carga vertical en punta `P = 600 kN`.
+- **`V-CORO-001`**: voladizo elástico de 5 m con momento puro en punta que produce `θ = M L/(E I) = 1 rad` (16 tramos). Contra el arco circular continuo: `UX = L sin θ/θ − L`, `UZ = L(1−cos θ)/θ`, `RY = −θ`, `MY = M`; Struktal da errores de malla ~0,09 % en UX y ~0,02 % en UZ (`mesh-convergence-v1`), residual ~1,8e-12 y equilibrio ~2e-14; OpenSees `Corotational` + `elasticBeamColumn` coincide (`match`, 18 valores).
+- **`V-CORO-002`**: columna con `P = 20 kN`, `H = 100 N`, sección de cuatro fibras (`A = 0.01 m²`, `I33 = I22 = 4e-6 m⁴`, `Bilinear` con `fy = 1 GPa`), 32 tramos y `geometric: PDelta` en 4 pasos. Contra las funciones exactas de estabilidad de viga-columna: errores relativos ~7e-10 en UX, RY y MY base; pasa con ambos backends; OpenSees P-Delta con `dispBeamColumn` y fibras da `FORM-DIFF` por la convergencia O(h²)/O(h⁴) de la transformación P-Delta.
+- **`V-CORO-003`**: voladizo plano de 8 tramos con 80 fibras `Bilinear` (`fy = 250 MPa`, `E = 200 GPa`, `b = 0.01`) y momento puro `M = 1 293 300 N·m` de la suma independiente de fibras para `κ = 0.2 1/m`; comprueba `RY = −1 rad`, el desplazamiento del arco continuo con error ~0,35 % en UX (`mesh-convergence-v1`), `MY = M` y equilibrio; pasa con ambos backends. OpenSees `Corotational` + `dispBeamColumn`/`forceBeamColumn` no converge al entrar en fluencia (fallo del motor, no diferencia de resultados), por lo que no se usa como oráculo de este caso; `oracle_pending` SAP2000.
+
+## Ejemplo 4 — Grandes desplazamientos corotacionales (implementado en ambos)
+
+Voladizo horizontal de 5 m, `E = 200 GPa`, `I = 1e-4 m⁴`, `A = 0.01 m²`, carga vertical en punta `P = 600 kN`; el mismo modelo puede compararse con OpenSees:
 
 ```python
 import openseespy.opensees as ops
@@ -196,9 +202,10 @@ print(ops.nodeDisp(2))
 |---|---:|---:|---:|
 | OpenSees `Linear` / `PDelta` | 0 | −1,2500 | −0,3750 |
 | OpenSees `Corotational` | −0,1462 | −1,2017 | −0,3640 |
-| Struktal | 0 (solo P-Delta, que no actúa sin axil; sin corotacional) | −1,2500 | −0,3750 |
+| Struktal `LinearStatic` / `PDelta` (sin axil P-Delta no actúa) | 0 | −1,2500 | −0,3750 |
+| Struktal `NonlinearStatic` `geometric: Corotational` | implementado (decisión 0048); `V-CORO-001/003` verificados contra arco circular y suma de fibras | | |
 
-Struktal no tiene transformación corotacional ni grandes desplazamientos (F12-004, fase 4).
+Struktal ya tiene transformación corotacional y grandes desplazamientos (F12-004, decisión 0048); el ejemplo de la tabla sirve para contrastar con OpenSees, mientras que las referencias independientes de Struktal son `V-CORO-001` (arco circular elástico) y `V-CORO-003` (sección de fibra elastoplástica).
 
 ## Ejemplo 5 — Historia temporal no lineal y enlaces no lineales (solo OpenSees)
 
@@ -222,7 +229,7 @@ ops.integrator("Newmark", 0.5, 0.25); ops.analysis("Transient")
 cargo build --release
 ./target/release/struktal verify --backend faer verification/cases/*/case.json
 ./target/release/struktal verify --backend skyline verification/cases/*/case.json
-python3 tools/compare_engines.py --struktal target/release/struktal --engine opensees=/ruta/al/python/con/openseespy V-PD-001 V-PD-002 V-NL-001 V-NL-002 V-CTRL-001 V-CTRL-002 V-BUCK-001 V-BUCK-002
+python3 tools/compare_engines.py --struktal target/release/struktal --engine opensees=/ruta/al/python/con/openseespy V-PD-001 V-PD-002 V-NL-001 V-NL-002 V-CTRL-001 V-CTRL-002 V-BUCK-001 V-BUCK-002 V-CORO-001 V-CORO-002 V-CORO-003
 ```
 
-Salida esperada de `compare_engines.py`: `V-PD-001 LIN` `match`, `V-PD-001 PD` `FORM-DIFF`, `V-PD-002 LIN` `match`, `V-PD-002 PD` `ONLY-ST` (Struktal `physical_limit`, OpenSees devuelve números), `V-NL-001` y `V-NL-002` (lineal y no lineal) `match`, `V-CTRL-001` y `V-CTRL-002` `match`, y `V-BUCK-001`/`V-BUCK-002` `n/a` (pandeo lineal no traducido).
+Salida esperada de `compare_engines.py`: `V-PD-001 LIN` `match`, `V-PD-001 PD` `FORM-DIFF`, `V-PD-002 LIN` `match`, `V-PD-002 PD` `ONLY-ST` (Struktal `physical_limit`, OpenSees devuelve números), `V-NL-001` y `V-NL-002` (lineal y no lineal) `match`, `V-CTRL-001` y `V-CTRL-002` `match`, `V-BUCK-001`/`V-BUCK-002` `n/a` (pandeo lineal no traducido), `V-CORO-001` `match`, `V-CORO-002` `FORM-DIFF` y `V-CORO-003` `ENG-FAIL` (OpenSees no converge al entrar en fluencia).

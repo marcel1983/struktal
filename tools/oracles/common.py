@@ -534,10 +534,12 @@ def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, sol
                 results[case["name"]] = {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
             continue
         try:
-            m["_pdelta"] = case.get("type") == "NonlinearStatic" and case.get("geometric") == "PDelta"
-            m["_material"] = (
+            geometric = case.get("geometric")
+            m["_pdelta"] = case.get("type") == "NonlinearStatic" and geometric == "PDelta"
+            m["_corotational"] = case.get("type") == "NonlinearStatic" and geometric == "Corotational"
+            m["_material"] = bool(
                 case.get("type") == "NonlinearStatic"
-                and case.get("geometric") == "None"
+                and geometric in ("None", "PDelta", "Corotational")
                 and any(s.get("fibers") is not None for s in m["sections"])
             )
             m["_steps"] = int(case.get("steps", 1))

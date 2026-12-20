@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v17.
+//! Canonical physical model, schema v18.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -53,7 +53,10 @@ use crate::units::{Dim, UnitSystem};
 /// tolerance }`, from OOFEM `linearstability.C`, decision 0047). Older files
 /// have no buckling cases and migrate unchanged; carrying one in an older
 /// version is rejected.
-pub const SCHEMA_VERSION: u32 = 17;
+/// v18 (2026-12-20): co-rotational large-displacement frames (`geometric:
+/// Corotational` on `NonlinearStatic`, decision 0048). Older files migrate
+/// unchanged; carrying that value in an older version is rejected.
+pub const SCHEMA_VERSION: u32 = 18;
 
 pub type Name = String;
 
@@ -706,6 +709,10 @@ pub enum GeometricNonlinearity {
     /// Iterative P-Delta on frames: geometric stiffness from each frame's
     /// axial force, updated until displacements converge.
     PDelta,
+    /// Co-rotational large-displacement frames (decision 0048): the current
+    /// chord and mean nodal rotation define the local triad, and Newton load
+    /// stepping follows the finite-rotation equilibrium path.
+    Corotational,
 }
 
 /// One of the six global joint components, in the model's result naming.
@@ -816,7 +823,10 @@ pub enum LoadCase {
     },
     /// Nonlinear static case (decision 0028). With `geometric: PDelta` the
     /// frames get geometric stiffness from their axial force, iterated until
-    /// the displacements converge.
+    /// the displacements converge; fiber sections and load `steps` are
+    /// allowed with P-Delta too (decision 0048). With `geometric:
+    /// Corotational` a co-rotational frame formulation follows large rotations
+    /// by Newton load stepping (decision 0048).
     NonlinearStatic {
         name: Name,
         loads: Vec<ScaledPattern>,

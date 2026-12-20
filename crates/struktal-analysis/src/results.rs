@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 6;
+pub const RESULTS_SCHEMA_VERSION: u32 = 7;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
@@ -197,10 +197,10 @@ pub struct HingeEvent {
     pub load_factor: f64,
 }
 
-/// Convergence record of a nonlinear static case (decisions 0028 and 0046).
+/// Convergence record of a nonlinear static case (decisions 0028, 0046 and 0048).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NonlinearResult {
-    /// "none" or "p_delta".
+    /// "none", "p_delta" or "corotational".
     pub geometric: String,
     /// Iterations performed, including the initial elastic solve (1 when
     /// there is no geometric nonlinearity).

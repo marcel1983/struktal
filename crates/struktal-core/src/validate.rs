@@ -296,6 +296,18 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
             return Err(newer("load_cases[] with type Buckling"));
         }
     }
+    // v18: co-rotational geometric nonlinearity (decision 0048).
+    if ver < 18 {
+        let has_corotational = raw.get("load_cases").and_then(|v| v.as_array()).is_some_and(|cases| {
+            cases.iter().any(|c| {
+                c.get("type").and_then(|t| t.as_str()) == Some("NonlinearStatic")
+                    && c.get("geometric").and_then(|g| g.as_str()) == Some("Corotational")
+            })
+        });
+        if has_corotational {
+            return Err(newer("NonlinearStatic.geometric: Corotational"));
+        }
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -1107,6 +1119,10 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
     derive_section_properties(&mut m, &mut issues);
     let has_pushover = m.load_cases.iter().any(|c| matches!(c, LoadCase::Pushover { .. }));
     let has_buckling = m.load_cases.iter().any(|c| matches!(c, LoadCase::Buckling { .. }));
+    let has_corotational = m
+        .load_cases
+        .iter()
+        .any(|c| matches!(c, LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::Corotational, .. }));
 
     let mat_idx = index_unique("material", m.materials.iter().map(|x| x.name.as_str()), &mut issues);
     let sec_idx = index_unique("section", m.sections.iter().map(|x| x.name.as_str()), &mut issues);
@@ -1274,6 +1290,17 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         }
         if has_buckling && f.releases.is_some() {
             issues.push(issue(&e, "releases", "buckling with end releases is not supported yet"));
+        }
+        if has_corotational {
+            if f.releases.is_some() {
+                issues.push(issue(&e, "releases", "corotational analysis with end releases is not supported yet"));
+            }
+            if f.offsets.is_some() {
+                issues.push(issue(&e, "offsets", "corotational analysis with rigid end offsets is not supported yet"));
+            }
+            if f.load_only {
+                issues.push(issue(&e, "load_only", "corotational analysis with load-only frames is not supported yet"));
+            }
         }
         if let Some(r) = &f.releases {
             for (end, rel, springs) in [("i", &r.i, &r.i_springs), ("j", &r.j, &r.j_springs)] {
@@ -1563,6 +1590,43 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
             ));
         }
     }
+    if has_corotational {
+        if !m.areas.is_empty() {
+            issues.push(issue(
+                "model",
+                "areas",
+                "corotational analysis with area elements is not supported yet: the formulation is implemented for frames only",
+            ));
+        }
+        if !m.joint_displacements.is_empty() {
+            issues.push(issue(
+                "model",
+                "joint_displacements",
+                "corotational analysis with imposed joint displacements is not supported yet",
+            ));
+        }
+        if !m.frame_loads.is_empty() {
+            issues.push(issue(
+                "model",
+                "frame_loads",
+                "corotational analysis with frame span loads is not supported yet: use joint loads",
+            ));
+        }
+        if m.load_patterns.iter().any(|p| p.self_weight_multiplier != 0.0) {
+            issues.push(issue(
+                "model",
+                "load_patterns",
+                "corotational analysis with self-weight is not supported yet: use joint loads",
+            ));
+        }
+        if m.frames.iter().any(|f| f.tension_only || f.compression_only) {
+            issues.push(issue(
+                "model",
+                "frames",
+                "corotational analysis with tension/compression-only frames is not supported yet",
+            ));
+        }
+    }
     for c in &m.load_cases {
         let (name, loads): (&str, Vec<&ScaledPattern>) = match c {
             LoadCase::LinearStatic { name, loads } => (name, loads.iter().collect()),
@@ -1578,14 +1642,15 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                     issues.push(issue(&e, "steps", "must be at least 1"));
                 }
                 let load_control = matches!(control, NonlinearControl::Load);
-                if *geometric == GeometricNonlinearity::PDelta && *steps != 1 {
-                    issues.push(issue(&e, "steps", "load steps with P-Delta are not supported yet"));
+                let has_any_fibers = m.sections.iter().any(|s| s.fibers.is_some());
+                if *geometric == GeometricNonlinearity::PDelta && *steps != 1 && !has_any_fibers {
+                    issues.push(issue(
+                        &e,
+                        "steps",
+                        "load steps with P-Delta need fiber sections; use 1 step without them",
+                    ));
                 }
-                if load_control
-                    && *steps != 1
-                    && *geometric == GeometricNonlinearity::None
-                    && !m.sections.iter().any(|s| s.fibers.is_some())
-                {
+                if load_control && *steps != 1 && *geometric == GeometricNonlinearity::None && !has_any_fibers {
                     issues.push(issue(
                         &e,
                         "steps",
@@ -1597,7 +1662,11 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                     NonlinearControl::Load => {}
                     NonlinearControl::Displacement { joint, component, target } => {
                         if *geometric != GeometricNonlinearity::None {
-                            issues.push(issue(&e, "control", "displacement control with P-Delta is not supported yet"));
+                            issues.push(issue(
+                                &e,
+                                "control",
+                                "displacement control requires geometric None: it is not supported with P-Delta or Corotational yet",
+                            ));
                         }
                         if !target.is_finite() || *target == 0.0 {
                             issues.push(issue(
@@ -1639,7 +1708,11 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                         max_restarts,
                     } => {
                         if *geometric != GeometricNonlinearity::None {
-                            issues.push(issue(&e, "control", "arc-length control with P-Delta is not supported yet"));
+                            issues.push(issue(
+                                &e,
+                                "control",
+                                "arc-length control requires geometric None: it is not supported with P-Delta or Corotational yet",
+                            ));
                         }
                         if !psi.is_finite() || *psi < 0.0 {
                             issues.push(issue(&e, "control.psi", format!("must be finite and >= 0, got {psi}")));
@@ -2857,6 +2930,7 @@ mod tests {
             control: NonlinearControl::Load,
         });
         assert!(validate(&steps).is_ok());
+        // P-Delta with fiber sections admits load steps (decision 0048).
         steps.load_cases[1] = LoadCase::NonlinearStatic {
             name: "NL".into(),
             loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
@@ -2866,7 +2940,19 @@ mod tests {
             steps: 4,
             control: NonlinearControl::Load,
         };
-        assert!(validate(&steps).expect_err("fail").iter().any(|i| i.field == "steps"));
+        assert!(validate(&steps).is_ok());
+        // Without fiber sections, P-Delta keeps the single load step.
+        let mut pdelta_steps = cantilever();
+        pdelta_steps.load_cases.push(LoadCase::NonlinearStatic {
+            name: "NL".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::PDelta,
+            max_iterations: 20,
+            tolerance: 1e-9,
+            steps: 4,
+            control: NonlinearControl::Load,
+        });
+        assert!(validate(&pdelta_steps).expect_err("fail").iter().any(|i| i.field == "steps"));
         let mut no_fibers = cantilever();
         no_fibers.load_cases.push(LoadCase::NonlinearStatic {
             name: "NL".into(),
@@ -3839,5 +3925,110 @@ mod tests {
         assert!((p.yield_stress - 250e6).abs() <= 1e-3, "{}", p.yield_stress);
         assert!((p.z22 - 2e-4).abs() <= 1e-12, "{}", p.z22);
         assert!((p.z33 - 2e-4).abs() <= 1e-12, "{}", p.z33);
+    }
+    #[test]
+    fn corotational_validation_schema_18_and_rejections() {
+        let coro_case = || LoadCase::NonlinearStatic {
+            name: "C".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::Corotational,
+            max_iterations: 50,
+            tolerance: 1e-9,
+            steps: 4,
+            control: NonlinearControl::Load,
+        };
+        let mut m = cantilever();
+        m.load_cases = vec![coro_case()];
+        validate(&m).expect("valid corotational case");
+        let text = model_to_json(&m);
+        let back = model_from_json(&text).expect("round trip");
+        assert_eq!(m, back);
+
+        // Schema 17 cannot carry the new geometric value; older files without it migrate.
+        let mut old: serde_json::Value = serde_json::from_str(&text).expect("json");
+        old["schema_version"] = 17.into();
+        assert!(matches!(
+            model_from_json(&old.to_string()),
+            Err(LoadError::NewerField { found: 17, ref field }) if field.contains("Corotational")
+        ));
+        let mut plain = cantilever();
+        plain.load_cases = vec![LoadCase::LinearStatic {
+            name: "LC".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+        }];
+        let mut old_plain: serde_json::Value = serde_json::from_str(&model_to_json(&plain)).expect("json");
+        old_plain["schema_version"] = 17.into();
+        let migrated = model_from_json(&old_plain.to_string()).expect("v17 migrates");
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+
+        // Unsupported features are refused with their own reason.
+        let mut areas = with_area([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+        areas.areas[0].joints = vec!["A0".into(), "A1".into(), "A2".into(), "A3".into()];
+        areas.load_cases = vec![coro_case()];
+        let errs = validate(&areas).expect_err("areas");
+        assert!(errs.iter().any(|i| i.field == "areas" && i.cause.contains("corotational")), "{errs:?}");
+
+        let mut rel = cantilever();
+        rel.load_cases = vec![coro_case()];
+        rel.frames[0].releases = Some(EndReleases::default());
+        let errs = validate(&rel).expect_err("releases");
+        assert!(errs.iter().any(|i| i.field == "releases" && i.cause.contains("corotational")), "{errs:?}");
+
+        let mut off = cantilever();
+        off.load_cases = vec![coro_case()];
+        off.frames[0].offsets = Some(EndOffsets::default());
+        let errs = validate(&off).expect_err("offsets");
+        assert!(errs.iter().any(|i| i.field == "offsets" && i.cause.contains("corotational")), "{errs:?}");
+
+        let mut load_only = cantilever();
+        load_only.load_cases = vec![coro_case()];
+        load_only.frames[0].load_only = true;
+        let errs = validate(&load_only).expect_err("load only");
+        assert!(errs.iter().any(|i| i.field == "load_only" && i.cause.contains("corotational")), "{errs:?}");
+
+        let mut tc = cantilever();
+        tc.load_cases = vec![coro_case()];
+        tc.frames[0].tension_only = true;
+        let errs = validate(&tc).expect_err("tc");
+        assert!(errs.iter().any(|i| i.cause.contains("corotational")), "{errs:?}");
+
+        let mut jd = cantilever();
+        jd.load_cases = vec![coro_case()];
+        jd.joint_displacements.push(JointDisplacement {
+            pattern: "P".into(),
+            joint: "1".into(),
+            values: [0.001, 0.0, 0.0, 0.0, 0.0, 0.0],
+        });
+        let errs = validate(&jd).expect_err("imposed");
+        assert!(errs.iter().any(|i| i.field == "joint_displacements" && i.cause.contains("corotational")), "{errs:?}");
+
+        let mut span = cantilever();
+        span.load_cases = vec![coro_case()];
+        span.frame_loads = vec![FrameLoad {
+            pattern: "P".into(),
+            frame: "F1".into(),
+            load: FrameLoadKind::Uniform { direction: LoadDirection::Local2, value: -1.0 },
+        }];
+        let errs = validate(&span).expect_err("frame loads");
+        assert!(errs.iter().any(|i| i.field == "frame_loads" && i.cause.contains("corotational")), "{errs:?}");
+
+        let mut self_weight = cantilever();
+        self_weight.load_cases = vec![coro_case()];
+        self_weight.load_patterns[0].self_weight_multiplier = 1.0;
+        let errs = validate(&self_weight).expect_err("self weight");
+        assert!(errs.iter().any(|i| i.field == "load_patterns" && i.cause.contains("corotational")), "{errs:?}");
+
+        let mut control = cantilever();
+        control.load_cases = vec![LoadCase::NonlinearStatic {
+            name: "C".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::Corotational,
+            max_iterations: 50,
+            tolerance: 1e-9,
+            steps: 1,
+            control: NonlinearControl::Displacement { joint: "2".into(), component: DofComponent::Uz, target: 0.01 },
+        }];
+        let errs = validate(&control).expect_err("control");
+        assert!(errs.iter().any(|i| i.field == "control" && i.cause.contains("geometric None")), "{errs:?}");
     }
 }

@@ -1,0 +1,62 @@
+{
+  "case_id": "V-CORO-003",
+  "title": "Co-rotational fiber cantilever with yielding fibers under pure moment: circular arc against the independent fiber sum",
+  "feature_ids": [
+    "F12-004",
+    "F12-002",
+    "F12-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "d4be59857611083c2557de028d753602d89982fecb1b2f2315c895547e91dfaa",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "mesh-convergence-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Bilinear fiber section under constant pure moment: independent fiber stress sum in tools/gen_cases.py gives kappa and M; circular arc elastica of length L and angle theta = kappa L",
+    "derivation": [
+      "fiber strain eps = -y kappa; bilinear stress from fy = 250 MPa, E = 200 GPa, b = 0.01",
+      "M = sum(-y stress A); with M applied at the tip every section has this moment and curvature kappa = 0.2 1/m",
+      "continuum circular arc: tip RY = -kappa L = -1 rad, UX = L sin(theta)/theta - L, UZ = L (1-cos(theta))/theta",
+      "8 co-rotational planar segments with out-of-plane DOFs restrained; mesh error below the declared 1 % tolerance"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "CORO",
+      "entity": "J8",
+      "component": "UX",
+      "value": -0.7926450759605173,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "CORO",
+      "entity": "J8",
+      "component": "UZ",
+      "value": 2.298488470659301,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "CORO",
+      "entity": "J8",
+      "component": "RY",
+      "value": -1.0,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "CORO",
+      "entity": "J0",
+      "component": "MY",
+      "value": 1293300.0,
+      "unit": "N*m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

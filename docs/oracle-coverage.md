@@ -1,14 +1,14 @@
 # Cobertura de los oráculos externos
 
-Fecha: 2026-11-17 (actualizado el 2026-12-20 con V-CTRL-001/002 y V-BUCK-001/002). `struktal 0.1.0`, `openseespy 3.8.0.0`, CalculiX 2.23,
-Frame3DD 20140514+. Casos: tabla histórica de 70 casos de `verification/cases/`; los casos posteriores (V-PD, V-NL, V-MAT, V-TC, V-PUSH, V-CTRL) se detallan en `docs/comparativa-no-lineal.md`. Salida de
+Fecha: 2026-11-17 (actualizado el 2026-12-20 con V-CTRL-001/002, V-BUCK-001/002 y V-CORO-001/002/003). `struktal 0.1.0`, `openseespy 3.8.0.0`, CalculiX 2.23,
+Frame3DD 20140514+. Casos: tabla histórica de 70 casos de `verification/cases/`; los casos posteriores (V-PD, V-NL, V-MAT, V-TC, V-PUSH, V-CTRL, V-BUCK, V-CORO) se detallan en `docs/comparativa-no-lineal.md`. Salida de
 `tools/compare_engines.py` sobre cada motor, con la tolerancia del caso. Una
 fila es el peor estado entre los casos de carga de ese modelo.
 
 `match` = todas las magnitudes dentro de tolerancia · `FORM-DIFF` = diferencia
 de formulación esperada (mallas que convergen, triángulos) · `n/a` = el motor
 no traduce ese caso y lo dice · `DIFF` = diferencia sin explicar · `ENG-FAIL` =
-el motor escribió números que no se pueden comprobar · `parametric` = secciones
+el motor falló o escribió números que no se pueden comprobar · `parametric` = secciones
 paramétricas, que ningún motor traduce · `both-stop` = Struktal para (mecanismo
 o indefinido) y el motor también · `ONLY-ST` = solo Struktal para: el motor
 devuelve números para un modelo que Struktal juzga indeterminado.
@@ -17,6 +17,9 @@ devuelve números para un modelo que Struktal juzga indeterminado.
 |---|---|---|---|---|
 | `V-BUCK-001` | n/a | n/a | n/a | n/a |
 | `V-BUCK-002` | n/a | n/a | n/a | n/a |
+| `V-CORO-001` | match | match | n/a | n/a |
+| `V-CORO-002` | FORM-DIFF | FORM-DIFF | n/a | n/a |
+| `V-CORO-003` | ENG-FAIL | ENG-FAIL | n/a | n/a |
 | `V-CTRL-001` | match | match | n/a | n/a |
 | `V-CTRL-002` | match | match | n/a | n/a |
 | `V-AXI-001` | n/a | n/a | n/a | n/a |
@@ -92,7 +95,7 @@ devuelve números para un modelo que Struktal juzga indeterminado.
 
 ## Recuento
 
-Recuento de la tabla histórica de 70 casos (sin las filas `V-CTRL-001/002` añadidas el 2026-12-20).
+Recuento de la tabla histórica de 70 casos (sin las filas `V-CTRL-001/002`, `V-BUCK-001/002` y `V-CORO-001/002/003` añadidas el 2026-12-20).
 
 | Estado | opensees-mitc4 | opensees-dkgq | calculix | frame3dd |
 |---|---|---|---|---|

@@ -3185,4 +3185,140 @@ write("V-CTRL-002", "Cylindrical arc-length on a softening fiber bar: post-peak 
     exp("frame_station", "NL", "BAR", "P", fint_arc, "N", 0.5),
 ])
 
+# ---------------------------------------------------------------- co-rotational large displacements and P-Delta with fibers (decision 0048)
+# 1) Elastic cantilever under a tip moment: constant curvature circular arc.
+Lco = 5.0
+Ico = 1e-4
+Aco = 0.01
+theta_co = 1.0
+Mco = theta_co * E * Ico / Lco
+ux_co = Lco * math.sin(theta_co) / theta_co - Lco
+uz_co = Lco * (1.0 - math.cos(theta_co)) / theta_co
+coro_seg = 16
+write("V-CORO-001", "Co-rotational cantilever under a tip moment: large-rotation circular arc", ["F12-004", "F08-001", "F18"], model(
+    "V-CORO-001 co-rotational cantilever",
+    [J("A", 0, 0, 0, FIX), J("T", Lco, 0, 0)],
+    [{"name": "BEAM", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": coro_seg}}],
+    [{"name": "B", "material": "STEEL", "area": Aco, "i33": Ico, "i22": 2 * Ico, "j": 2e-4}],
+    [{"name": "M"}],
+    joint_loads=[{"pattern": "M", "joint": "T", "values": [0.0, 0.0, 0.0, 0.0, -Mco, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "CORO", "loads": [{"pattern": "M", "scale": 1.0}],
+            "geometric": "Corotational", "steps": 8, "max_iterations": 80, "tolerance": 1e-10}],
+    schema=18,
+), {"kind": "analytical",
+    "source": "Euler-Bernoulli beam under a pure end moment: constant curvature kappa = M/(E I), circular arc of angle theta = M L/(E I)",
+    "derivation": [
+        f"theta = M L/(E I) = {theta_co:g} rad; tip rotation RY = -theta",
+        "tip displacement of the circular arc of length L: UX = L sin(theta)/theta - L, UZ = L (1-cos(theta))/theta",
+        "base reaction moment MY = M; 16 equal co-rotational segments, mesh error below the declared 1 % tolerance",
+    ]}, [
+    exp("joint_displacement", "CORO", "T", "UX", ux_co, "m"),
+    exp("joint_displacement", "CORO", "T", "UZ", uz_co, "m"),
+    exp("joint_displacement", "CORO", "T", "RY", -theta_co, "rad"),
+    exp("joint_reaction", "CORO", "A", "MY", Mco, "N*m"),
+], tol=MESH_TOL)
+
+# 2) P-Delta with a fiber section: cantilever column with compression and tip lateral load.
+Lpd = 5.0
+Apd = 0.01
+Ipd = 4e-6
+Ppd = 20_000.0
+Hpd = 100.0
+Epd = E
+kpd = math.sqrt(Ppd / (Epd * Ipd))
+w_pd_f = Hpd / (Ppd * kpd) * (math.tan(kpd * Lpd) - kpd * Lpd)
+rot_pd_f = Hpd / Ppd * (1.0 / math.cos(kpd * Lpd) - 1.0)
+M0_pd_f = Hpd * math.tan(kpd * Lpd) / kpd
+uz_pd_f = -Ppd * Lpd / (Epd * Apd)
+fib_pd = [
+    {"area": 0.0025, "y": -0.02, "z": -0.02},
+    {"area": 0.0025, "y": 0.02, "z": -0.02},
+    {"area": 0.0025, "y": -0.02, "z": 0.02},
+    {"area": 0.0025, "y": 0.02, "z": 0.02},
+]
+write("V-CORO-002", "P-Delta with a fiber section: beam-column cantilever against the exact stability functions",
+      ["F12-004", "F08-005", "F12-002"], model(
+    "V-CORO-002 P-Delta fiber column",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lpd)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 32}}],
+    [{"name": "B", "material": "STEEL", "j": 1e-6, "fibers": fib_pd}],
+    [{"name": "L"}],
+    materials=[{"name": "STEEL", "e": Epd, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": 1e9, "hardening": 0.01}}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [Hpd, 0.0, -Ppd, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}],
+            "geometric": "PDelta", "steps": 4, "max_iterations": 50, "tolerance": 1e-11}],
+    schema=18,
+), {"kind": "analytical",
+    "source": "Beam-column with constant axial compression and tip lateral load: exact Euler-Bernoulli stability functions, fibers all elastic (fy = 1 GPa)",
+    "derivation": [
+        "EI w_xxxx + P w_xx = 0, k^2 = P/(E I)",
+        "tip deflection H (tan(kL) - kL)/(P k), tip rotation H (sec(kL) - 1)/P",
+        "base moment -H tan(kL)/k; reactions FX = -H, FZ = P; axial shortening -P L/(E A)",
+        "fiber section: four equal fibers give A = 0.01 m^2 and I33 = I22 = 4e-6 m^4; stress stays far below fy",
+    ]}, [
+    exp("joint_displacement", "PD", "T", "UX", w_pd_f, "m"),
+    exp("joint_displacement", "PD", "T", "UZ", uz_pd_f, "m"),
+    exp("joint_displacement", "PD", "T", "RY", rot_pd_f, "rad"),
+    exp("joint_reaction", "PD", "A", "FX", -Hpd, "N"),
+    exp("joint_reaction", "PD", "A", "FZ", Ppd, "N"),
+    exp("joint_reaction", "PD", "A", "MY", -M0_pd_f, "N*m"),
+])
+
+# 3) Co-rotational fiber cantilever with yielding fibers under a pure end moment.
+Lcf = 5.0
+depth_cf, width_cf = 0.3, 0.2
+ny_cf, nz_cf = 20, 4
+dy_cf, dz_cf = depth_cf / ny_cf, width_cf / nz_cf
+fib_cf = []
+for iy in range(ny_cf):
+    y = -depth_cf / 2 + (iy + 0.5) * dy_cf
+    for iz in range(nz_cf):
+        z = -width_cf / 2 + (iz + 0.5) * dz_cf
+        fib_cf.append({"area": dy_cf * dz_cf, "y": y, "z": z})
+kappa_cf = 0.2
+theta_cf = kappa_cf * Lcf
+
+
+def stress_cf(eps):
+    ey = fynl / E
+    if abs(eps) <= ey:
+        return E * eps
+    return math.copysign(fynl + bnl * E * (abs(eps) - ey), eps)
+
+
+M_cf = sum(-f["y"] * stress_cf(-f["y"] * kappa_cf) * f["area"] for f in fib_cf)
+nseg_cf = 8
+joints_cf = [J("J0", 0.0, 0.0, 0.0, FIX)]
+for k in range(1, nseg_cf + 1):
+    joints_cf.append(J(f"J{k}", Lcf * k / nseg_cf, 0.0, 0.0, [False, True, False, True, False, True]))
+frames_cf = [{"name": f"B{k}", "i": f"J{k}", "j": f"J{k + 1}", "section": "B"} for k in range(nseg_cf)]
+ux_cf = Lcf * math.sin(theta_cf) / theta_cf - Lcf
+uz_cf = Lcf * (1.0 - math.cos(theta_cf)) / theta_cf
+write("V-CORO-003", "Co-rotational fiber cantilever with yielding fibers under pure moment: circular arc against the independent fiber sum",
+      ["F12-004", "F12-002", "F12-001"], model(
+    "V-CORO-003 co-rotational nonlinear fiber cantilever",
+    joints_cf, frames_cf,
+    [{"name": "B", "material": "S", "j": 1e-4, "fibers": fib_cf}],
+    [{"name": "M"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "M", "joint": f"J{nseg_cf}", "values": [0.0, 0.0, 0.0, 0.0, -M_cf, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "CORO", "loads": [{"pattern": "M", "scale": 1.0}],
+            "geometric": "Corotational", "steps": 8, "max_iterations": 80, "tolerance": 1e-8}],
+    schema=18,
+), {"kind": "analytical",
+    "source": "Bilinear fiber section under constant pure moment: independent fiber stress sum in tools/gen_cases.py gives kappa and M; circular arc elastica of length L and angle theta = kappa L",
+    "derivation": [
+        "fiber strain eps = -y kappa; bilinear stress from fy = 250 MPa, E = 200 GPa, b = 0.01",
+        "M = sum(-y stress A); with M applied at the tip every section has this moment and curvature kappa = 0.2 1/m",
+        "continuum circular arc: tip RY = -kappa L = -1 rad, UX = L sin(theta)/theta - L, UZ = L (1-cos(theta))/theta",
+        "8 co-rotational planar segments with out-of-plane DOFs restrained; mesh error below the declared 1 % tolerance",
+    ]}, [
+    exp("joint_displacement", "CORO", f"J{nseg_cf}", "UX", ux_cf, "m"),
+    exp("joint_displacement", "CORO", f"J{nseg_cf}", "UZ", uz_cf, "m"),
+    exp("joint_displacement", "CORO", f"J{nseg_cf}", "RY", -theta_cf, "rad"),
+    exp("joint_reaction", "CORO", "J0", "MY", M_cf, "N*m"),
+], tol=MESH_TOL)
+
 print("cases written to", ROOT)

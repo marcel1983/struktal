@@ -1,0 +1,78 @@
+{
+  "case_id": "V-CORO-002",
+  "title": "P-Delta with a fiber section: beam-column cantilever against the exact stability functions",
+  "feature_ids": [
+    "F12-004",
+    "F08-005",
+    "F12-002"
+  ],
+  "model": "model.json",
+  "model_sha256": "048fca3c841b349447b1627dd0bcf456a0b186a06f54d9517f50848f75fcd670",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Beam-column with constant axial compression and tip lateral load: exact Euler-Bernoulli stability functions, fibers all elastic (fy = 1 GPa)",
+    "derivation": [
+      "EI w_xxxx + P w_xx = 0, k^2 = P/(E I)",
+      "tip deflection H (tan(kL) - kL)/(P k), tip rotation H (sec(kL) - 1)/P",
+      "base moment -H tan(kL)/k; reactions FX = -H, FZ = P; axial shortening -P L/(E A)",
+      "fiber section: four equal fibers give A = 0.01 m^2 and I33 = I22 = 4e-6 m^4; stress stays far below fy"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "PD",
+      "entity": "T",
+      "component": "UX",
+      "value": 0.006951538312812636,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "PD",
+      "entity": "T",
+      "component": "UZ",
+      "value": -5e-05,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "PD",
+      "entity": "T",
+      "component": "RY",
+      "value": 0.0021079195278139117,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "PD",
+      "entity": "A",
+      "component": "FX",
+      "value": -100.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "PD",
+      "entity": "A",
+      "component": "FZ",
+      "value": 20000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "PD",
+      "entity": "A",
+      "component": "MY",
+      "value": -639.0307662562527,
+      "unit": "N*m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

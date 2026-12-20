@@ -1,6 +1,6 @@
 # Cola de tareas del plan OpenSees
 
-Estado de la integración (2026-12-20): esquema v17; 86/86 casos de verificación con ambos backends y 279 pruebas. Tareas 5, 6 y 7 completadas (decisiones 0045–0047); siguiente: tarea 8.
+Estado de la integración (2026-12-20): esquema v18; 89/89 casos de verificación con ambos backends y 288 pruebas. Tareas 5, 6, 7 y 8 completadas (decisiones 0045–0048); siguiente: tarea 9.
 
 Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (modelo/validación, cálculo, prueba independiente, comparación externa si aplica, documentación y comprobaciones locales), pasarla a `hecho` en este archivo y en `docs/agent-state.md`, actualizar el PR y repetir con la siguiente. No se abre un PR nuevo apilado sobre otro: se sigue en la rama/PR activos hasta que se integren.
 
@@ -16,7 +16,7 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Hecho (decisión 0045) |
 | 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Hecho (decisión 0046) |
 | 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Hecho (decisión 0047) |
-| 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Pendiente (siguiente) |
+| 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Hecho (decisión 0048) |
 | 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Pendiente |
 | 10 | Enlaces no lineales, cables y tendones (F04-007, F12-003, F05-001/002) | F3 | OpenSees `zeroLength`/`twoNodeLink`; OOFEM | Pendiente |
 | 11 | Historia temporal lineal y no lineal (F11-001..004) | F5 | OOFEM `nlineardynamic.C`, `diidynamic.C` | Pendiente |
@@ -149,10 +149,10 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 - [ ] **T-056** F12-002 — Interacción P-M-M. *Criterio*: sección con su superficie de interacción. *Parcial*: plasticidad distribuida con fibra (V-NL-002) y superficie concentrada `SteelSection.Phi/G` P-M-M (V-PUSH-001, decisión 0045); faltan ciclos/histéresis y superficies personalizadas. *Depende de*: T-055
 - [ ] **T-057** F12-003 — Links no lineales: gap y hook. *Criterio*: ciclo de carga con apertura y cierre. *Depende de*: —
 - [ ] **T-058** F12-003 — Fricción, aisladores y amortiguadores no lineales. *Criterio*: ciclo con histeresis conocida. *Depende de*: T-057
-- [ ] **T-059** F12-004 — Grandes desplazamientos (corotacional). *Criterio*: columna con su pandeo aproximado. *Depende de*: T-035
-- [ ] **T-060** F12-005 — Pushover con control de carga y de desplazamiento. *Criterio*: curva capacidad de un marco. *Parcial*: control de carga adaptativo con rótulas concentradas hecho (decisión 0045, V-PUSH-001); control por desplazamiento y longitud de arco hecho en `NonlinearStatic` con materiales/fibras (decisión 0046, V-CTRL-001/002), pero el `Pushover` concentrado sigue solo por control de carga; P-Delta en pushover pendiente (tarea 8). *Depende de*: T-055
+- [x] **T-059** F12-004 — Grandes desplazamientos (corotacional) y P-Delta con fibras. *Criterio*: columna con su pandeo aproximado. *Cumplido*: `geometric: Corotational` (esquema v18, resultados v7) con tríada media nodal, tangente consistente por números duales y pasos con recorte adaptativo; P-Delta con secciones de fibra; V-CORO-001 (gran giro contra arco circular), V-CORO-002 (P-Delta con fibras contra funciones de estabilidad) y V-CORO-003 (fibra elastoplástica corotacional contra suma de fibras), ambos backends y decisión 0048. *Depende de*: T-035
+- [ ] **T-060** F12-005 — Pushover con control de carga y de desplazamiento. *Criterio*: curva capacidad de un marco. *Parcial*: control de carga adaptativo con rótulas concentradas hecho (decisión 0045, V-PUSH-001); control por desplazamiento y longitud de arco hecho en `NonlinearStatic` con materiales/fibras (decisión 0046, V-CTRL-001/002), pero el `Pushover` concentrado sigue solo por control de carga; P-Delta en el pushover concentrado sigue pendiente. *Depende de*: T-055
 - [ ] **T-061** F12 — Casos de no linealidad (material, rótula, links). *Criterio*: `verification/cases/`. *Depende de*: T-054 … T-058
-- [ ] **T-062** F12 — Casos de grandes desplazamientos y pushover. *Criterio*: `verification/cases/`. *Depende de*: T-059, T-060
+- [ ] **T-062** F12 — Casos de grandes desplazamientos y pushover. *Criterio*: `verification/cases/`. *Parcial*: V-CORO-001/002/003 cubren corotacional y P-Delta con fibras (decisión 0048) y V-PUSH-001 el pushover concentrado; falta el control por desplazamiento/arco en `Pushover` concentrado. *Depende de*: T-059, T-060
 
 ## F13 — Etapas y tiempo
 
