@@ -2920,6 +2920,180 @@ write("V-PUSH-001", "Concentrated plastic hinge: cantilever under axial preload 
     exp("joint_reaction", "PO", "A", "MY", -Mcap_po, "N*m"),
 ])
 
+# ---------------------------------------------------------------- linearized buckling (decision 0047)
+# Independent continuum beam-column stability functions for a 2D portal frame
+# in the X-Z plane (columns vertical +Z, beam horizontal +X, global DOFs
+# [ux, uz, ry]). Columns carry axial compression P = lambda * P_ref; the beam
+# carries no axial force. The 6x6 reduced tangent matrix on the two top joints
+# is exact for beam-column members (not the cubic FE discretization), and its
+# first loss of positive definiteness gives the critical load factor.
+def _matmul(a, b):
+    n, m, q = len(a), len(b), len(b[0])
+    return [[sum(a[i][k] * b[k][j] for k in range(m)) for j in range(q)] for i in range(n)]
+
+
+def _transpose(a):
+    return [list(row) for row in zip(*a)]
+
+
+def _beam_column_local(length, ea, ei, p):
+    k = [[0.0] * 6 for _ in range(6)]
+    k[0][0] = k[3][3] = ea / length
+    k[0][3] = k[3][0] = -ea / length
+    if p > 0.0:
+        phi = length * math.sqrt(p / ei)
+        den = 2.0 * (1.0 - math.cos(phi)) - phi * math.sin(phi)
+        s1 = phi**3 * math.sin(phi) / den
+        s2 = phi**2 * (1.0 - math.cos(phi)) / den
+        s3 = phi * (math.sin(phi) - phi * math.cos(phi)) / den
+        s4 = phi * (phi - math.sin(phi)) / den
+        fac = ei / length**3
+        block = [
+            [s1 * fac, s2 * length * fac, -s1 * fac, s2 * length * fac],
+            [s2 * length * fac, s3 * length**2 * fac, -s2 * length * fac, s4 * length**2 * fac],
+            [-s1 * fac, -s2 * length * fac, s1 * fac, -s2 * length * fac],
+            [s2 * length * fac, s4 * length**2 * fac, -s2 * length * fac, s3 * length**2 * fac],
+        ]
+    else:
+        fac = ei / length**3
+        block = [
+            [12.0 * fac, 6.0 * length * fac, -12.0 * fac, 6.0 * length * fac],
+            [6.0 * length * fac, 4.0 * length**2 * fac, -6.0 * length * fac, 2.0 * length**2 * fac],
+            [-12.0 * fac, -6.0 * length * fac, 12.0 * fac, -6.0 * length * fac],
+            [6.0 * length * fac, 2.0 * length**2 * fac, -6.0 * length * fac, 4.0 * length**2 * fac],
+        ]
+    idx = [1, 2, 4, 5]
+    for a, ia in enumerate(idx):
+        for b, ib in enumerate(idx):
+            k[ia][ib] = block[a][b]
+    return k
+
+
+def _member_global(length, ea, ei, p, t):
+    kl = _beam_column_local(length, ea, ei, p)
+    big = [[0.0] * 6 for _ in range(6)]
+    for node in range(2):
+        for i in range(3):
+            for j in range(3):
+                big[3 * node + i][3 * node + j] = t[i][j]
+    return _matmul(_transpose(big), _matmul(kl, big))
+
+
+def _portal_tangent(lam, pref, h, b, e, area, i33):
+    ea, ei = e * area, e * i33
+    # vertical column: local [u1=uz, u2=ux, r3=ry]; horizontal beam: [ux, uz, -ry]
+    tc = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    tb = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]
+    k = [[0.0] * 6 for _ in range(6)]
+    p = lam * pref
+    for node in range(2):
+        kc = _member_global(h, ea, ei, p, tc)
+        for r in range(3):
+            for c in range(3):
+                k[3 * node + r][3 * node + c] += kc[3 + r][3 + c]
+    kb = _member_global(b, ea, ei, 0.0, tb)
+    for r in range(6):
+        for c in range(6):
+            k[r][c] += kb[r][c]
+    return k
+
+
+def _is_positive_definite(m):
+    a = [row[:] for row in m]
+    n = len(a)
+    for i in range(n):
+        piv = a[i][i]
+        if not (piv > 0.0):
+            return False
+        for r in range(i + 1, n):
+            f = a[r][i] / piv
+            if f != 0.0:
+                for c in range(i + 1, n):
+                    a[r][c] -= f * a[i][c]
+    return True
+
+
+def portal_buckling_factor(pref, h, b, e, area, i33):
+    def pd(lam):
+        return _is_positive_definite(_portal_tangent(lam, pref, h, b, e, area, i33))
+    assert pd(0.0)
+    hi = 1.0
+    while pd(hi):
+        hi *= 2.0
+        if hi > 1e6:
+            raise RuntimeError("no buckling factor found")
+    lo = 0.0
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        if pd(mid):
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+# ---------------------------------------------------------------- linearized buckling cases
+Lb, Ab, Ib33, Ib22, Pb = 5.0, 0.01, 1e-4, 4e-4, 1e6
+buck_seg = 64
+pcr_weak = math.pi**2 * E * Ib33 / (4.0 * Lb**2)
+pcr_strong = math.pi**2 * E * Ib22 / (4.0 * Lb**2)
+write("V-BUCK-001", "Linearized buckling of a fixed-free column: weak and strong axis Euler loads",
+      ["F08-006", "F08-001"], model(
+    "V-BUCK-001 Euler buckling column",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lb)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": buck_seg}}],
+    [{"name": "B", "material": "STEEL", "area": Ab, "i33": Ib33, "i22": Ib22, "j": 1e-4}],
+    [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "T", "values": [0.0, 0.0, -Pb, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "Buckling", "name": "BUCK", "loads": [{"pattern": "P", "scale": 1.0}],
+            "modes": 2, "tolerance": 1e-10}],
+    schema=17,
+), {"kind": "analytical",
+    "source": "Euler buckling of a fixed-free column: P_cr = pi^2 EI/(4 L^2); two bending planes with I33 and I22",
+    "derivation": [
+        "the linear static reference state gives uniform axial compression P_ref in the column",
+        "the critical load factors are P_cr/P_ref for weak (I33) and strong (I22) bending planes",
+        f"P_cr,weak/P_ref = {pcr_weak / Pb:.12g}, P_cr,strong/P_ref = {pcr_strong / Pb:.12g}",
+        "reference linear static tip shortening UZ = -P_ref L/(E A), base reaction FZ = P_ref"]}, [
+    exp("buckling_load_factor", "BUCK", "1", "", pcr_weak / Pb, "1"),
+    exp("buckling_load_factor", "BUCK", "2", "", pcr_strong / Pb, "1"),
+    exp("joint_displacement", "BUCK", "T", "UZ", -Pb * Lb / (E * Ab), "m"),
+    exp("joint_reaction", "BUCK", "A", "FZ", Pb, "N"),
+    exp("frame_station", "BUCK", "COL", "P", -Pb, "N", 0.5),
+])
+
+Hf, Bf, Af, If33, If22, Jf, Pf = 4.0, 6.0, 0.01, 1e-4, 2e-4, 1e-4, 1e6
+lam_frame = portal_buckling_factor(Pf, Hf, Bf, E, Af, If33)
+write("V-BUCK-002", "Linearized buckling of a fixed-base portal frame: sway mode against beam-column stability functions",
+      ["F08-006", "F08-001"], model(
+    "V-BUCK-002 portal frame buckling",
+    [J("BL", 0, 0, 0, FIX), J("BR", Bf, 0, 0, FIX),
+     J("TL", 0, 0, Hf, [False, True, False, True, False, True]),
+     J("TR", Bf, 0, Hf, [False, True, False, True, False, True])],
+    [{"name": "CL", "i": "BL", "j": "TL", "section": "B", "auto_mesh": {"segments": buck_seg}},
+     {"name": "CR", "i": "BR", "j": "TR", "section": "B", "auto_mesh": {"segments": buck_seg}},
+     {"name": "BEAM", "i": "TL", "j": "TR", "section": "B", "auto_mesh": {"segments": buck_seg}}],
+    [{"name": "B", "material": "STEEL", "area": Af, "i33": If33, "i22": If22, "j": Jf}],
+    [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "TL", "values": [0.0, 0.0, -Pf, 0.0, 0.0, 0.0]},
+                 {"pattern": "P", "joint": "TR", "values": [0.0, 0.0, -Pf, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "Buckling", "name": "BUCK", "loads": [{"pattern": "P", "scale": 1.0}],
+            "modes": 1, "tolerance": 1e-10}],
+    schema=17,
+), {"kind": "analytical",
+    "source": "Exact 2D portal-frame tangent stiffness with beam-column stability functions (continuum, no FE mesh); first loss of positive definiteness by bisection in tools/gen_cases.py",
+    "derivation": [
+        "columns of height H and beam of span B, E, A, I33; fixed bases; vertical reference loads P_ref at both top joints -> column compression lambda P_ref",
+        "for each member the exact beam-column stiffness uses phi = kL and s1..s4; the beam has P=0 and the axial EA/L terms are retained",
+        "the 6x6 top-joint matrix K(lambda) (UX, UZ, RY at both tops) is tested for positive definiteness; the first zero eigenvalue gives the critical factor",
+        f"lambda_cr = {lam_frame:.12g}; reference linear static top shortening UZ = -P_ref H/(E A) = {-Pf * Hf / (E * Af):.12g} m"]}, [
+    exp("buckling_load_factor", "BUCK", "1", "", lam_frame, "1"),
+    exp("joint_displacement", "BUCK", "TL", "UZ", -Pf * Hf / (E * Af), "m"),
+    exp("joint_displacement", "BUCK", "TR", "UZ", -Pf * Hf / (E * Af), "m"),
+    exp("joint_reaction", "BUCK", "BL", "FZ", Pf, "N"),
+    exp("joint_reaction", "BUCK", "BR", "FZ", Pf, "N"),
+])
+
 # ---------------------------------------------------------------- path control (decision 0046)
 # A one-degree-of-freedom fiber bar (joint 2 only free in UX): uniform axial
 # strain eps = u/L and four equal fibers, so the internal force is A * sigma(eps).

@@ -243,7 +243,7 @@ fn main() -> ExitCode {
                 "engine_version": env!("CARGO_PKG_VERSION"),
                 "model_schema_version": struktal_core::model::SCHEMA_VERSION,
                 "results_schema_version": struktal_analysis::results::RESULTS_SCHEMA_VERSION,
-                "analysis": ["linear_static", "nonlinear_static (p_delta on frames; fiber material nonlinearity)", "modal", "response_spectrum"],
+                "analysis": ["linear_static", "nonlinear_static (p_delta on frames; fiber material nonlinearity; displacement/arc-length control)", "buckling (linearized, frames)", "modal", "response_spectrum"],
                 "combinations": ["linear_add", "envelope"],
                 "elements": ["frame3d_timoshenko (euler_bernoulli when shear area = 0)", "frame_fiber_section (Euler-Bernoulli, Newton load stepping)", "frame_end_releases_and_partial_fixity", "frame_rigid_end_offsets", "frame_auto_mesh", "shell4 (membrane, plate or both)"],
                 "sections": ["general", "fiber", "rectangle", "circle", "pipe", "box", "i_section"],

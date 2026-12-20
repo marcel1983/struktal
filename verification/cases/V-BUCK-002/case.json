@@ -1,0 +1,69 @@
+{
+  "case_id": "V-BUCK-002",
+  "title": "Linearized buckling of a fixed-base portal frame: sway mode against beam-column stability functions",
+  "feature_ids": [
+    "F08-006",
+    "F08-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "e351d734d810be3304024be2587f15552344503994cc7f093c0eda99be9b2598",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Exact 2D portal-frame tangent stiffness with beam-column stability functions (continuum, no FE mesh); first loss of positive definiteness by bisection in tools/gen_cases.py",
+    "derivation": [
+      "columns of height H and beam of span B, E, A, I33; fixed bases; vertical reference loads P_ref at both top joints -> column compression lambda P_ref",
+      "for each member the exact beam-column stiffness uses phi = kL and s1..s4; the beam has P=0 and the axial EA/L terms are retained",
+      "the 6x6 top-joint matrix K(lambda) (UX, UZ, RY at both tops) is tested for positive definiteness; the first zero eigenvalue gives the critical factor",
+      "lambda_cr = 8.24788287304; reference linear static top shortening UZ = -P_ref H/(E A) = -0.002 m"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "buckling_load_factor",
+      "case": "BUCK",
+      "entity": "1",
+      "component": "",
+      "value": 8.247882873041132,
+      "unit": "1"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "BUCK",
+      "entity": "TL",
+      "component": "UZ",
+      "value": -0.002,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "BUCK",
+      "entity": "TR",
+      "component": "UZ",
+      "value": -0.002,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "BUCK",
+      "entity": "BL",
+      "component": "FZ",
+      "value": 1000000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "BUCK",
+      "entity": "BR",
+      "component": "FZ",
+      "value": 1000000.0,
+      "unit": "N"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

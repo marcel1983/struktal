@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 5;
+pub const RESULTS_SCHEMA_VERSION: u32 = 6;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
@@ -139,6 +139,30 @@ pub struct CaseResult {
     /// Present in pushover cases (decision 0045).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushover: Option<PushoverResult>,
+    /// Present in linear buckling cases (decision 0047).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckling: Option<BucklingResult>,
+}
+
+/// Outcome of a linearized buckling case (decision 0047).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucklingResult {
+    /// Positive critical load factors on the case reference loads, increasing.
+    pub modes: Vec<BucklingMode>,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// One buckling mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucklingMode {
+    /// Multiplier λ on the reference loads (`K φ = λ G φ`).
+    pub load_factor: f64,
+    /// ‖K φ − λ G φ‖ / ‖K φ‖ at the normalized shape.
+    pub residual: f64,
+    /// Mode shape per joint, in the order of the model joints, normalized so
+    /// the largest translation (or rotation if there is no translation) is 1.
+    pub shape: Vec<[f64; 6]>,
 }
 
 /// Outcome of an adaptive pushover case (decision 0045).

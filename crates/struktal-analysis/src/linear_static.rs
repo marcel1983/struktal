@@ -11,6 +11,7 @@ use struktal_elements::frame3d::{self, LinearSegment, LocalSpanLoads, Mat12, Sec
 use struktal_elements::plasticity::{self, PLASTIC_TOL, SteelYield};
 use struktal_elements::release::Condensation;
 
+use struktal_math::eigen;
 use struktal_math::nullspace::{self, NullSpaceOptions, NullVector};
 use struktal_math::{Backend, MatrixClass, SolverError, TripletBuilder, relative_residual};
 
@@ -628,6 +629,260 @@ fn assemble_stiffness(
     Ok(tb.to_csc())
 }
 
+/// Reduced initial-stress matrix `G = -K_g(N_ref)` for linearized buckling.
+/// `N_ref` are the frame axial forces (tension positive) of the reference
+/// linear static solution; compression makes `G` positive on the bending
+/// modes. Only frames have a geometric stiffness (as in P-Delta).
+fn assemble_geometric(map: &DofMap, frames: &[FrameData], axial: &[f64]) -> Result<struktal_math::Csc, String> {
+    let mut tb = TripletBuilder::new(map.n).map_err(|e| e.to_string())?;
+    for (fd, &n) in frames.iter().zip(axial) {
+        if fd.load_only || n == 0.0 {
+            continue;
+        }
+        if fd.release.is_some() {
+            return Err(format!("frame {}: buckling with end releases is not supported yet", fd.name));
+        }
+        let kg_local = frame3d::geometric_stiffness(fd.length, -n);
+        let kg = frame3d::to_global(&kg_local, &fd.t);
+        if map.has_tied_dof(&fd.dofs) {
+            let r = map.reduced_element(&fd.dofs, &kg);
+            let size = r.eqs.len();
+            for (a, &ea) in r.eqs.iter().enumerate() {
+                for (b, &eb) in r.eqs.iter().enumerate() {
+                    let v = r.k[a * size + b];
+                    if v != 0.0 {
+                        tb.add(ea, eb, v).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            continue;
+        }
+        for (row, &da) in kg.iter().zip(&fd.dofs) {
+            for &(ea, ca) in map.terms(da) {
+                for (&kab, &db) in row.iter().zip(&fd.dofs) {
+                    let v = ca * kab;
+                    if v == 0.0 {
+                        continue;
+                    }
+                    for &(eb, cb) in map.terms(db) {
+                        tb.add(ea, eb, v * cb).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(tb.to_csc())
+}
+
+fn normalized_buckling_shape(full: &[f64]) -> Vec<[f64; 6]> {
+    let (mut max_t, mut max_r) = (0.0_f64, 0.0_f64);
+    for c in full.chunks(6) {
+        for v in &c[..3] {
+            max_t = max_t.max(v.abs());
+        }
+        for v in &c[3..6] {
+            max_r = max_r.max(v.abs());
+        }
+    }
+    let (use_translation, scale) = if max_t > 0.0 { (true, max_t) } else { (false, max_r) };
+    if scale == 0.0 {
+        return full.chunks(6).map(|_| [0.0; 6]).collect();
+    }
+    let range = if use_translation { 0..3 } else { 3..6 };
+    let mut sign = 1.0_f64;
+    'search: for c in full.chunks(6) {
+        for d in range.clone() {
+            if c[d].abs() == scale {
+                if c[d] < 0.0 {
+                    sign = -1.0;
+                }
+                break 'search;
+            }
+        }
+    }
+    let factor = sign / scale;
+    full.chunks(6).map(|c| std::array::from_fn(|d| c[d] * factor)).collect()
+}
+
+/// Linearized buckling case (decision 0047, based on OOFEM `linearstability.C`):
+/// solves the linear reference state, assembles `G = -K_g(N_ref)` and computes
+/// the lowest positive critical load factors of `K φ = λ G φ`.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn run_buckling_case<F>(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    linear_fst: &[FrameStiffness],
+    factor: Option<&struktal_math::Factor>,
+    k: &struktal_math::Csc,
+    cl: &CaseLoads,
+    manifest: &mut Manifest,
+    name: &str,
+    modes: u32,
+    tolerance: f64,
+    mut messages: Vec<String>,
+    respond: &F,
+) -> CaseResult
+where
+    F: Fn(&[FrameStiffness], Option<&[Option<[f64; 12]>]>, &CaseLoads, &[f64]) -> Response,
+{
+    const KIND: &str = "buckling";
+    if modes == 0 {
+        return failed_case(
+            name,
+            KIND,
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            vec!["buckling: modes must be at least 1".into()],
+        );
+    }
+    let Some(factor) = factor else {
+        return failed_case(
+            name,
+            KIND,
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            vec!["buckling: no free degrees of freedom".into()],
+        );
+    };
+    let m = &s.model;
+    let nj = m.joints.len();
+    let rhs = map.reduce(&cl.f_full);
+    if rhs.iter().any(|v| !v.is_finite()) {
+        return failed_case(
+            name,
+            KIND,
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            vec!["buckling: reference load vector contains non-finite values".into()],
+        );
+    }
+    let t_solve = Instant::now();
+    let x_ref = factor.solve(&rhs);
+    manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
+    if x_ref.iter().any(|v| !v.is_finite()) {
+        return failed_case(
+            name,
+            KIND,
+            Completion::Error,
+            PhysicalStatus::NumericalNonConvergence,
+            vec!["buckling: non-finite reference displacement".into()],
+        );
+    }
+    let u_ref = map.expand(&x_ref);
+    let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work } =
+        respond(linear_fst, None, cl, &u_ref);
+    let residual_relative = relative_residual(k, &x_ref, &rhs);
+    let model_size = (0..3)
+        .map(|axis| {
+            let coords = (0..nj).map(|j| s.joint_xyz(j)[axis]);
+            coords.clone().fold(f64::MIN, f64::max) - coords.fold(f64::MAX, f64::min)
+        })
+        .fold(0.0, f64::max)
+        .max(1.0);
+    let applied_resultant = cl.resultant;
+    let fmag = applied_resultant[..3].iter().chain(&reaction_res[..3]).fold(gross[0], |a, v| a.max(v.abs()));
+    let mmag = applied_resultant[3..].iter().chain(&reaction_res[3..]).fold(gross[1], |a, v| a.max(v.abs()));
+    let (fmag, mmag) = (fmag.max(mmag / model_size), mmag.max(fmag * model_size));
+    let ferr = (0..3).map(|k| (applied_resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
+    let merr = (3..6).map(|k| (applied_resultant[k] + reaction_res[k]).abs()).fold(0.0, f64::max);
+    let checks = Checks {
+        residual_relative,
+        applied_resultant,
+        reaction_resultant: reaction_res,
+        equilibrium_force_error: if fmag > 0.0 { ferr / fmag } else { ferr },
+        equilibrium_moment_error: if mmag > 0.0 { merr / mmag } else { merr },
+        external_work: 0.5 * (u_ref.iter().zip(&cl.f_full).map(|(a, b)| a * b).sum::<f64>() + reaction_work),
+    };
+
+    let axial = axial_forces(frames, linear_fst, cl, &u_ref);
+    let t_asm = Instant::now();
+    let g = match assemble_geometric(map, frames, &axial) {
+        Ok(g) => g,
+        Err(msg) => {
+            return failed_case(name, KIND, Completion::Error, PhysicalStatus::Indeterminate, vec![msg]);
+        }
+    };
+    manifest.timings.assembly_s += t_asm.elapsed().as_secs_f64();
+    let r = match eigen::buckling_modes(factor, k, &g, modes as usize, tolerance, 400) {
+        Ok(r) => r,
+        Err(e) => {
+            return failed_case(
+                name,
+                KIND,
+                Completion::Error,
+                PhysicalStatus::Indeterminate,
+                vec![format!("buckling: {e}")],
+            );
+        }
+    };
+    if !r.converged {
+        return failed_case(
+            name,
+            KIND,
+            Completion::Error,
+            PhysicalStatus::NumericalNonConvergence,
+            vec![format!("buckling: no convergence in {} iteration(s) with tolerance {tolerance:e}", r.iterations)],
+        );
+    }
+    if let Some((worst_i, worst)) = r
+        .residuals
+        .iter()
+        .scan(0usize, |i, v| {
+            let k = *i;
+            *i += 1;
+            Some((k, *v))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        && worst > 1e-6
+    {
+        return failed_case(
+            name,
+            KIND,
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            vec![format!("buckling: mode {} residual {worst:e} above 1e-6", worst_i + 1)],
+        );
+    }
+    if r.values.len() < modes as usize {
+        messages.push(format!(
+            "{} of {modes} mode(s): only that many positive critical load factors exist",
+            r.values.len()
+        ));
+    }
+    let mut out_modes = Vec::with_capacity(r.values.len());
+    for (i, &lambda) in r.values.iter().enumerate() {
+        let full = map.expand(&r.vectors[i]);
+        out_modes.push(BucklingMode {
+            load_factor: lambda,
+            residual: r.residuals[i],
+            shape: normalized_buckling_shape(&full),
+        });
+    }
+    let names: Vec<String> = m.joints.iter().map(|j| j.name.clone()).collect();
+    messages.push(format!(
+        "buckling: {} positive critical load factor(s), {} iteration(s); shape normalized by largest translation (or rotation), per joint in this order: {}",
+        out_modes.len(),
+        r.iterations,
+        names.len()
+    ));
+    CaseResult {
+        name: name.to_string(),
+        kind: KIND.into(),
+        status: CaseStatus::engine(Completion::Complete, PhysicalStatus::ResponseComputed),
+        messages,
+        joints,
+        frames: frame_results,
+        checks: Some(checks),
+        areas: area_results,
+        modal: None,
+        envelope: None,
+        nonlinear: None,
+        pushover: None,
+        buckling: Some(BucklingResult { modes: out_modes, iterations: r.iterations, converged: r.converged }),
+    }
+}
+
 /// Null-space analysis after a failed SPD factorization (decision 0006).
 fn mechanism_report(
     s: &Snapshot,
@@ -861,6 +1116,8 @@ fn failed_case(name: &str, kind: &str, c: Completion, p: PhysicalStatus, message
         envelope: None,
         nonlinear: None,
         pushover: None,
+
+        buckling: None,
     }
 }
 
@@ -3151,6 +3408,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                     hinge_events: outcome.hinge_events.clone(),
                     message: outcome.message.clone(),
                 }),
+                buckling: None,
             };
             by_name.insert(name.clone(), cr.clone());
             out.push(cr);
@@ -3160,6 +3418,40 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             LoadCase::LinearStatic { name, loads } => (name, loads, None),
             LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps, control } => {
                 (name, loads, Some((*geometric, *max_iterations, *tolerance, *steps, control)))
+            }
+            LoadCase::Buckling { name, loads, modes, tolerance } => {
+                let pats: Vec<(usize, f64)> = loads.iter().map(|sp| (s.pattern_index[&sp.pattern], sp.scale)).collect();
+                let mut messages = Vec::new();
+                let mut refused = Vec::new();
+                for (p, _) in pats.iter().filter(|(_, sc)| *sc != 0.0) {
+                    match auto.get(p) {
+                        Some(Ok((_, note))) => messages.push(format!("{}: {note}", m.load_patterns[*p].name)),
+                        Some(Err(why)) => refused.push(format!("{}: {why}", m.load_patterns[*p].name)),
+                        None => {}
+                    }
+                }
+                if !refused.is_empty() {
+                    out.push(failed_case(name, "buckling", Completion::Error, PhysicalStatus::Indeterminate, refused));
+                    continue;
+                }
+                let cl = build_case_loads(s, &frames, &linear_fst, &area_data, &pats, &auto_forces);
+                let cr = run_buckling_case(
+                    s,
+                    &map,
+                    &frames,
+                    &linear_fst,
+                    factor.as_ref(),
+                    &k,
+                    &cl,
+                    &mut manifest,
+                    name,
+                    *modes,
+                    *tolerance,
+                    messages,
+                    &respond,
+                );
+                out.push(cr);
+                continue;
             }
             LoadCase::Modal { name, modes } => {
                 let cr = dynamics::modal_case(name, *modes as usize, s, &map, &k, factor.as_ref(), mass.as_ref());
@@ -3691,6 +3983,8 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             envelope: None,
             nonlinear: nonlinear_result,
             pushover: None,
+
+            buckling: None,
         };
         by_name.insert(name.clone(), cr.clone());
         out.push(cr);
@@ -3811,6 +4105,8 @@ fn combine(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         envelope: None,
         nonlinear: None,
         pushover: None,
+
+        buckling: None,
     }
 }
 
@@ -3903,6 +4199,8 @@ fn envelope(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         envelope: Some(Envelope { joints, frames }),
         nonlinear: None,
         pushover: None,
+
+        buckling: None,
     }
 }
 
@@ -4276,6 +4574,77 @@ mod tests {
         assert_eq!(c.status.completion(), Completion::Partial);
         assert_eq!(c.status.physical_status(), PhysicalStatus::PhysicalLimit);
         assert!(c.messages.iter().any(|m| m.contains("not positive definite")), "{:?}", c.messages);
+    }
+
+    #[test]
+    fn buckling_euler_column_matches_the_closed_form_on_both_backends() {
+        let e: f64 = 200e9;
+        let (l, a, i33, i22, pref) = (5.0_f64, 0.01_f64, 1e-4_f64, 4e-4_f64, 1e6_f64);
+        let model = serde_json::json!({
+            "schema_version": 17,
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": e, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [{"name": "B", "material": "S", "area": a, "i33": i33, "i22": i22, "j": 1e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "T", "x": 0.0, "y": 0.0, "z": l}
+            ],
+            "frames": [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 32}}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "T", "values": [0.0, 0.0, -pref, 0.0, 0.0, 0.0]}],
+            "load_cases": [{
+                "type": "Buckling", "name": "BUCK", "loads": [{"pattern": "P", "scale": 1.0}],
+                "modes": 2, "tolerance": 1e-10
+            }]
+        });
+        let pi2 = std::f64::consts::PI.powi(2);
+        let weak = pi2 * e * i33 / (4.0 * l * l) / pref;
+        let strong = pi2 * e * i22 / (4.0 * l * l) / pref;
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            let c = r.cases.first().expect("one case");
+            assert_eq!(c.kind, "buckling");
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let b = c.buckling.as_ref().expect("buckling result");
+            assert_eq!(b.modes.len(), 2);
+            assert!((b.modes[0].load_factor / weak - 1.0).abs() < 1e-7, "{backend:?}: {}", b.modes[0].load_factor);
+            assert!((b.modes[1].load_factor / strong - 1.0).abs() < 1e-7, "{backend:?}: {}", b.modes[1].load_factor);
+            assert!(b.modes.iter().all(|m| m.residual < 1e-6), "{backend:?}");
+            assert_eq!(b.modes[0].shape.len(), 33);
+            let tip = c.joints.iter().find(|j| j.joint == "T").expect("T");
+            assert!((tip.displacement[2] + pref * l / (e * a)).abs() < 1e-12, "{backend:?}: {:?}", tip.displacement);
+            let base = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("reaction");
+            assert!((base[2] - pref).abs() < 1e-6, "{backend:?}: {base:?}");
+            let k = c.checks.as_ref().expect("checks");
+            assert!(k.residual_relative < 1e-10 && k.equilibrium_force_error < 1e-10, "{backend:?}: {k:?}");
+        }
+    }
+
+    #[test]
+    fn buckling_under_tension_reports_no_positive_factor() {
+        let mut model = serde_json::json!({
+            "schema_version": 17,
+            "materials": [{"name": "S", "e": 2e11, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "T", "x": 0.0, "y": 0.0, "z": 5.0}
+            ],
+            "frames": [{"name": "COL", "i": "A", "j": "T", "section": "B"}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "T", "values": [0.0, 0.0, 1e6, 0.0, 0.0, 0.0]}],
+            "load_cases": [{
+                "type": "Buckling", "name": "BUCK", "loads": [{"pattern": "P", "scale": 1.0}], "modes": 1
+            }]
+        });
+        let r = run_model(model.clone());
+        assert_eq!(r.cases[0].status.completion(), Completion::Error);
+        assert_eq!(r.cases[0].status.physical_status(), PhysicalStatus::Indeterminate);
+        assert!(r.cases[0].messages.iter().any(|m| m.contains("no positive buckling")), "{:?}", r.cases[0].messages);
+        model["joint_loads"][0]["values"][2] = 0.0.into();
+        let r = run_model(model);
+        assert_eq!(r.cases[0].status.completion(), Completion::Error);
+        assert!(r.cases[0].messages.iter().any(|m| m.contains("no positive buckling")), "{:?}", r.cases[0].messages);
     }
 
     fn pushover_cantilever(steps: u32) -> serde_json::Value {

@@ -235,6 +235,8 @@ fn failed(name: &str, kind: &str, why: String) -> CaseResult {
         envelope: None,
         nonlinear: None,
         pushover: None,
+
+        buckling: None,
     }
 }
 
@@ -329,6 +331,8 @@ pub(crate) fn modal_case(
         envelope: None,
         nonlinear: None,
         pushover: None,
+
+        buckling: None,
     };
     (case, Ok(solved))
 }
@@ -503,6 +507,8 @@ pub(crate) fn combine_response(
         envelope: None,
         nonlinear: None,
         pushover: None,
+
+        buckling: None,
     }
 }
 

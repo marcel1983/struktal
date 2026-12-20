@@ -501,6 +501,12 @@ def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, sol
         if m.get("unsupported"):
             results[case["name"]] = {"status": "unsupported", "reason": m["unsupported"]}
             continue
+        if case["type"] == "Buckling":
+            results[case["name"]] = {
+                "status": "unsupported",
+                "reason": "linear buckling eigenvalues are not translated to this engine",
+            }
+            continue
         if case["type"] == "Pushover":
             if solve_pushover is None:
                 results[case["name"]] = {"status": "skipped", "reason": "Pushover is not translated for this engine"}

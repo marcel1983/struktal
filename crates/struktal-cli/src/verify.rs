@@ -185,6 +185,11 @@ fn lookup(r: &RunResult, e: &Expected) -> Result<f64, String> {
             let n = c.nonlinear.as_ref().ok_or_else(|| "case has no nonlinear result".to_string())?;
             n.final_step_length.ok_or_else(|| "nonlinear result has no final step length".into())
         }
+        "buckling_load_factor" => {
+            let b = c.buckling.as_ref().ok_or("case has no buckling result")?;
+            let n: usize = e.entity.parse().map_err(|_| format!("mode number, got '{}'", e.entity))?;
+            b.modes.get(n.wrapping_sub(1)).map(|m| m.load_factor).ok_or_else(|| format!("no buckling mode {n}"))
+        }
         "modal_period" | "modal_mass_ratio" => {
             let modal = c.modal.as_ref().ok_or("case has no modes")?;
             let n: usize = e.entity.parse().map_err(|_| format!("mode number, got '{}'", e.entity))?;

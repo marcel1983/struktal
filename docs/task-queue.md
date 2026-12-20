@@ -1,6 +1,6 @@
 # Cola de tareas del plan OpenSees
 
-Estado de la integración (2026-12-20): esquema v16; 84/84 casos de verificación con ambos backends y 274 pruebas. Tareas 5 y 6 completadas (decisiones 0045 y 0046); siguiente: tarea 7.
+Estado de la integración (2026-12-20): esquema v17; 86/86 casos de verificación con ambos backends y 279 pruebas. Tareas 5, 6 y 7 completadas (decisiones 0045–0047); siguiente: tarea 8.
 
 Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (modelo/validación, cálculo, prueba independiente, comparación externa si aplica, documentación y comprobaciones locales), pasarla a `hecho` en este archivo y en `docs/agent-state.md`, actualizar el PR y repetir con la siguiente. No se abre un PR nuevo apilado sobre otro: se sigue en la rama/PR activos hasta que se integren.
 
@@ -15,8 +15,8 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 4d | Barras solo carga, sismo automático con W de nudos libres y excentricidad por diafragmas; contraste con 4 archivos reales | F0 | Decisiones 0042–0044 | Hecho |
 | 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Hecho (decisión 0045) |
 | 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Hecho (decisión 0046) |
-| 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Pendiente (siguiente) |
-| 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Pendiente |
+| 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Hecho (decisión 0047) |
+| 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Pendiente (siguiente) |
 | 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Pendiente |
 | 10 | Enlaces no lineales, cables y tendones (F04-007, F12-003, F05-001/002) | F3 | OpenSees `zeroLength`/`twoNodeLink`; OOFEM | Pendiente |
 | 11 | Historia temporal lineal y no lineal (F11-001..004) | F5 | OOFEM `nlineardynamic.C`, `diidynamic.C` | Pendiente |
@@ -114,8 +114,8 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 ## F08 — Análisis lineal
 
 - [x] **T-035** F08-005 — P-Delta (segundo orden por geometría). *Criterio*: columna con carga axial contra la teoría. *Cumplido*: rigidez geométrica de Hermite, V-PD-001/002 y decisión 0028. *Depende de*: —
-- [ ] **T-036** F08-006 — Pandeo lineal (autovalores de carga). *Criterio*: pilar de Euler y marco con su factor. *Depende de*: T-035
-- [ ] **T-037** F08 — Casos de P-Delta y pandeo. *Criterio*: `verification/cases/` con dos backends. *Parcial*: P-Delta hecho (V-PD-001/002); pandeo pendiente. *Depende de*: T-036
+- [x] **T-036** F08-006 — Pandeo lineal (autovalores de carga). *Criterio*: pilar de Euler y marco con su factor. *Cumplido*: `LoadCase::Buckling` (esquema v17, resultados v6) con `K φ = λ G φ` resuelto por iteración de subespacio en `struktal-math::eigen`; V-BUCK-001 (Euler en dos planos) y V-BUCK-002 (pórtico contra funciones de estabilidad continuas), ambos backends (decisión 0047). *Depende de*: T-035
+- [x] **T-037** F08 — Casos de P-Delta y pandeo. *Criterio*: `verification/cases/` con dos backends. *Cumplido*: V-PD-001/002 y V-BUCK-001/002, todos `pass` con `faer` y `skyline`. *Depende de*: T-036
 - [x] **T-038** F08-004 — Sistemas indefinidos y multiplicadores de Lagrange. *Criterio*: backend que resuelva indefinidos. *Cumplido*: `faer` LU disperso con pivoteo parcial por filas y equilibrado para indefinidas/no simétricas y `skyline` con LU denso de referencia; V-CTRL-001/002 usan sistemas aumentados no simétricos y 6 pruebas de backend (decisión 0046). *Depende de*: —
 
 ## F09 — Vectores Ritz

@@ -126,7 +126,7 @@ def main():
             spec = json.loads(model.read_text(encoding="utf-8"))
             # A nonlinear static solution depends on its discretization and on
             # the geometric formulation: differences are reported, not failed.
-            discretized = discretized or any(c.get("type") == "NonlinearStatic" for c in spec.get("load_cases", []))
+            discretized = discretized or any(c.get("type") in ("NonlinearStatic", "Buckling") for c in spec.get("load_cases", []))
             if any(s.get("shape") for s in spec["sections"]):
                 for engine in engines:
                     print(f"{label:<15} {engine:<9} {'':<8} n/a       parametric sections are not translated")

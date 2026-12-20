@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v16.
+//! Canonical physical model, schema v17.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -49,7 +49,11 @@ use crate::units::{Dim, UnitSystem};
 /// `control` and migrate with load control; carrying it in an older version is
 /// rejected. `Bilinear.hardening` also admits negative values (linear
 /// softening, in (-1, 1)).
-pub const SCHEMA_VERSION: u32 = 16;
+/// v17 (2026-12-20): linearized buckling load cases (`Buckling { loads, modes,
+/// tolerance }`, from OOFEM `linearstability.C`, decision 0047). Older files
+/// have no buckling cases and migrate unchanged; carrying one in an older
+/// version is rejected.
+pub const SCHEMA_VERSION: u32 = 17;
 
 pub type Name = String;
 
@@ -850,6 +854,17 @@ pub enum LoadCase {
         #[serde(default = "LoadCase::default_mechanism_tol")]
         mechanism_tol: f64,
     },
+    /// Linearized buckling under the reference loads (decision 0047, from
+    /// OOFEM `linearstability.C`): solves the linear static reference state
+    /// for frame axial forces, assembles the initial-stress matrix and returns
+    /// the lowest positive critical load-factor multipliers.
+    Buckling {
+        name: Name,
+        loads: Vec<ScaledPattern>,
+        modes: u32,
+        #[serde(default = "LoadCase::default_tolerance")]
+        tolerance: f64,
+    },
     /// Natural modes (decision 0020).
     Modal {
         name: Name,
@@ -901,6 +916,7 @@ impl LoadCase {
             LoadCase::LinearStatic { name, .. }
             | LoadCase::NonlinearStatic { name, .. }
             | LoadCase::Pushover { name, .. }
+            | LoadCase::Buckling { name, .. }
             | LoadCase::Modal { name, .. }
             | LoadCase::ResponseSpectrum { name, .. } => name,
         }
