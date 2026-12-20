@@ -19,11 +19,13 @@
 
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::ldlt::factor::LdltRegularization;
+use faer::linalg::solvers::Solve;
 pub use faer::sparse::linalg::SupernodalThreshold;
 use faer::sparse::linalg::cholesky::{
     CholeskySymbolicParams, LdltRef, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
     factorize_symbolic_cholesky,
 };
+use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Conj, MatMut, Par, Side};
 
@@ -37,25 +39,33 @@ pub fn capabilities() -> BackendCapabilities {
         name: NAME,
         version: "faer 0.24.4",
         pure_rust: true,
-        matrix_classes: vec![MatrixClass::Spd],
-        pivoting: "none (LDLT)",
-        singularity_detection: "zero pivots of the diagonally scaled matrix (|d| <= 1e-10) replaced by a sentinel through \
-                                faer dynamic regularization and counted; count is a numerical estimate of nullity",
-        inertia: "signs of D; exact by Sylvester's law only when no zero pivot occurs",
+        matrix_classes: vec![MatrixClass::Spd, MatrixClass::SymmetricIndefinite, MatrixClass::GeneralUnsymmetric],
+        pivoting: "none (sparse LDLT, SPD); partial row pivoting (sparse LU, indefinite/unsymmetric)",
+        singularity_detection: "SPD: zero pivots of the diagonally scaled matrix (|d| <= 1e-10) replaced by a sentinel through \
+                                faer dynamic regularization and counted; indefinite/unsymmetric: zero pivot reported by the \
+                                sparse LU factorization",
+        inertia: "signs of D for sparse LDLT (exact by Sylvester's law only without zero pivots); not computed for sparse LU \
+                  (counts are reported as zero with exact=false)",
         multiple_rhs: true,
         index_type: "u32",
         memory_estimate_before_factorization: true,
-        ordering: "AMD (faer)",
+        ordering: "AMD (sparse LDLT); COLAMD (sparse LU)",
         threads: 1,
     }
 }
 
-/// Factor in faer's numbering; `perm[new] = old` is applied by faer itself.
+enum FaerInner {
+    /// Factor in faer's numbering; `perm[new] = old` is applied by faer itself.
+    Ldlt { symbolic: SymbolicCholesky<u32>, values: Vec<f64>, scale: Vec<f64>, solve_bytes: usize },
+    /// Sparse LU with partial row pivoting for indefinite/unsymmetric systems,
+    /// with row equilibration factors.
+    Lu { lu: Lu<u32, f64>, n: usize, row_scale: Vec<f64> },
+}
+
+/// Sparse factor over faer: LDLT for SPD systems and LU with partial row
+/// pivoting for symmetric indefinite and general unsymmetric systems.
 pub struct FaerFactor {
-    symbolic: SymbolicCholesky<u32>,
-    values: Vec<f64>,
-    scale: Vec<f64>,
-    solve_bytes: usize,
+    inner: FaerInner,
     pub diagnostics: FactorDiagnostics,
 }
 
@@ -135,9 +145,21 @@ fn factorize_impl(
     threshold: SupernodalThreshold,
     psd_eps: Option<f64>,
 ) -> Result<(FaerFactor, Vec<usize>), SolverError> {
-    if class != MatrixClass::Spd {
-        return Err(SolverError::UnsupportedBackend { class, backend: NAME });
+    match class {
+        MatrixClass::Spd => factorize_ldlt(a, budget_bytes, threshold, psd_eps),
+        MatrixClass::SymmetricIndefinite | MatrixClass::GeneralUnsymmetric if psd_eps.is_none() => {
+            factorize_lu(a, class, budget_bytes).map(|f| (f, Vec::new()))
+        }
+        other => Err(SolverError::UnsupportedBackend { class: other, backend: NAME }),
     }
+}
+
+fn factorize_ldlt(
+    a: &Csc,
+    budget_bytes: usize,
+    threshold: SupernodalThreshold,
+    psd_eps: Option<f64>,
+) -> Result<(FaerFactor, Vec<usize>), SolverError> {
     if !a.all_finite() {
         return Err(SolverError::NonFinite);
     }
@@ -253,36 +275,151 @@ fn factorize_impl(
                 max_scaled_pivot: dmax,
                 inertia,
             },
-            symbolic,
-            values,
-            scale,
-            solve_bytes,
+            inner: FaerInner::Ldlt { symbolic, values, scale, solve_bytes },
         },
         flagged,
     ))
 }
 
+/// Sparse LU with partial row pivoting, used for symmetric indefinite and
+/// general unsymmetric matrices. The dense factor-pattern bound is checked
+/// against the memory budget before the numerical factorization allocates.
+fn factorize_lu(a: &Csc, class: MatrixClass, budget_bytes: usize) -> Result<FaerFactor, SolverError> {
+    if !a.all_finite() {
+        return Err(SolverError::NonFinite);
+    }
+    if class == MatrixClass::SymmetricIndefinite {
+        let sym_err = a.symmetry_error();
+        if sym_err > 1e-12 {
+            return Err(SolverError::NotSymmetric { relative_error: sym_err });
+        }
+    }
+    let n = a.n;
+    // Conservative bound: L and U together have at most n*n entries; allow
+    // 8 bytes per value, 4 bytes per row index and 64 bytes per column/row
+    // for the permutations and symbolic metadata.
+    let factor_bound = n
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(12))
+        .and_then(|v| v.checked_add(64usize.saturating_mul(n.saturating_add(1))))
+        .ok_or(SolverError::ResourceExceeded { required_bytes: usize::MAX, budget_bytes })?;
+    if factor_bound > budget_bytes {
+        return Err(SolverError::ResourceExceeded { required_bytes: factor_bound, budget_bytes });
+    }
+    let n32 = to_u32(n)? as usize;
+    let mut col_ptr = Vec::with_capacity(n + 1);
+    for &p in &a.col_ptr {
+        col_ptr.push(to_u32(p)?);
+    }
+    // Row equilibration: divide every equation by its largest coefficient so
+    // mixed-row bordered systems (stiffness rows vs constraint rows) stay
+    // well conditioned for partial pivoting and the residual probe.
+    let mut row_max = vec![0.0_f64; n];
+    for c in 0..n {
+        for (r, v) in a.column(c) {
+            row_max[r] = row_max[r].max(v.abs());
+        }
+    }
+    let row_scale: Vec<f64> = row_max.iter().map(|&m| if m > 0.0 { 1.0 / m } else { 1.0 }).collect();
+    let mut scaled_values = Vec::with_capacity(a.nnz());
+    for c in 0..n {
+        for (r, v) in a.column(c) {
+            scaled_values.push(v * row_scale[r]);
+        }
+    }
+    let symbolic_pattern = SymbolicSparseColMatRef::new_checked(n32, n32, &col_ptr, None, &a.row_idx);
+    let mat = SparseColMatRef::new(symbolic_pattern, &scaled_values);
+    let symbolic = SymbolicLu::try_new(symbolic_pattern).map_err(|e| match e {
+        faer::sparse::FaerError::OutOfMemory => {
+            SolverError::ResourceExceeded { required_bytes: factor_bound, budget_bytes }
+        }
+        _ => SolverError::NonFinite,
+    })?;
+    let lu = Lu::try_new_with_symbolic(symbolic, mat).map_err(|e| match e {
+        faer::sparse::linalg::LuError::SymbolicSingular { index } => SolverError::Singular {
+            zero_pivots: vec![index],
+            inertia: Inertia { positive: 0, negative: 0, zero: 1, exact: false },
+        },
+        faer::sparse::linalg::LuError::Generic(faer::sparse::FaerError::OutOfMemory) => {
+            SolverError::ResourceExceeded { required_bytes: factor_bound, budget_bytes }
+        }
+        faer::sparse::linalg::LuError::Generic(_) => SolverError::NonFinite,
+    })?;
+    // faer's sparse LU does not expose its pivots, and a literal zero pivot is
+    // only noticed when solving. Probe the factor with a deterministic
+    // non-symmetric right-hand side: non-finite entries or a large residual
+    // mean the matrix is (numerically) singular.
+    if n > 0 {
+        let probe: Vec<f64> = (0..n).map(|i| 1.0 + ((i * 37 + 11) % 101) as f64 * 0.013).collect();
+        let mut px: Vec<f64> = probe.iter().zip(&row_scale).map(|(v, s)| v * s).collect();
+        lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut px, n, 1));
+        let ax = a.mul_vec(&px);
+        // Compare in the row-equilibrated system: the unscaled residual mixes
+        // stiffness and constraint rows by many orders of magnitude.
+        let (mut b2, mut ax2, mut r2) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for i in 0..n {
+            let (sb, sax) = (probe[i] * row_scale[i], ax[i] * row_scale[i]);
+            b2 += sb * sb;
+            ax2 += sax * sax;
+            let r = sax - sb;
+            r2 += r * r;
+        }
+        let denom = b2.sqrt().max(ax2.sqrt());
+        let residual = if denom > 0.0 { r2.sqrt() / denom } else { r2.sqrt() };
+        if px.iter().any(|v| !v.is_finite()) || !residual.is_finite() || residual > 1e-8 {
+            return Err(SolverError::Singular {
+                zero_pivots: Vec::new(),
+                inertia: Inertia { positive: 0, negative: 0, zero: 1, exact: false },
+            });
+        }
+    }
+    Ok(FaerFactor {
+        diagnostics: FactorDiagnostics {
+            n,
+            nnz_input: a.nnz(),
+            profile_entries: n.saturating_mul(n),
+            factor_bytes: factor_bound,
+            min_scaled_pivot: 0.0,
+            max_scaled_pivot: 0.0,
+            inertia: Inertia { positive: 0, negative: 0, zero: 0, exact: false },
+        },
+        inner: FaerInner::Lu { lu, n, row_scale },
+    })
+}
+
 impl FaerFactor {
     pub fn dim(&self) -> usize {
-        self.scale.len()
+        match &self.inner {
+            FaerInner::Ldlt { scale, .. } => scale.len(),
+            FaerInner::Lu { n, .. } => *n,
+        }
     }
 
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
-        let n = self.dim();
-        let mut x: Vec<f64> = (0..n).map(|i| b[i] * self.scale[i]).collect();
-        let ldlt = LdltRef::new(&self.symbolic, &self.values);
-        let mut mem = MemBuffer::new(self.symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
-        let _ = self.solve_bytes;
-        ldlt.solve_in_place_with_conj(
-            Conj::No,
-            MatMut::from_column_major_slice_mut(&mut x, n, 1),
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
-        for (xi, s) in x.iter_mut().zip(&self.scale) {
-            *xi *= s;
+        match &self.inner {
+            FaerInner::Ldlt { symbolic, values, scale, solve_bytes } => {
+                let n = scale.len();
+                let mut x: Vec<f64> = (0..n).map(|i| b[i] * scale[i]).collect();
+                let ldlt = LdltRef::new(symbolic, values);
+                let mut mem = MemBuffer::new(symbolic.solve_in_place_scratch::<f64>(1, Par::Seq));
+                let _ = solve_bytes;
+                ldlt.solve_in_place_with_conj(
+                    Conj::No,
+                    MatMut::from_column_major_slice_mut(&mut x, n, 1),
+                    Par::Seq,
+                    MemStack::new(&mut mem),
+                );
+                for (xi, s) in x.iter_mut().zip(scale) {
+                    *xi *= s;
+                }
+                x
+            }
+            FaerInner::Lu { lu, n, row_scale } => {
+                let mut x: Vec<f64> = (0..*n).map(|i| b[i] * row_scale[i]).collect();
+                lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut x, *n, 1));
+                x
+            }
         }
-        x
     }
 }
 
@@ -355,13 +492,45 @@ mod tests {
     }
 
     #[test]
-    fn other_classes_unsupported_and_budget_enforced() {
-        let a = dense(&[&[2.0, 1.0], &[1.0, 2.0]]);
+    fn indefinite_and_unsymmetric_solve_and_budget_enforced() {
+        let a = dense(&[&[2.0, 0.0], &[0.0, -3.0]]);
+        let f = factorize(&a, MatrixClass::SymmetricIndefinite, 1 << 20).expect("indefinite");
+        let x = f.solve(&[2.0, -6.0]);
+        assert!((x[0] - 1.0).abs() < 1e-14 && (x[1] - 2.0).abs() < 1e-14, "{x:?}");
+        assert!(!f.diagnostics.inertia.exact);
+
+        // Unsymmetric saddle system: [0 -P; 1 0] x = [r; g].
+        let p = 5.0e5;
+        let u = dense(&[&[0.0, -p], &[1.0, 0.0]]);
+        let f = factorize(&u, MatrixClass::GeneralUnsymmetric, 1 << 20).expect("unsymmetric");
+        let x = f.solve(&[2.5e5, 0.01]);
+        assert!((x[0] - 0.01).abs() < 1e-16, "{x:?}");
+        assert!((x[1] + 0.5).abs() < 1e-16, "{x:?}");
+        assert!(relative_residual(&u, &x, &[2.5e5, 0.01]) < 1e-14);
+
+        // Mixed-scale bordered matrix like a path-control Jacobian.
+        let b = dense(&[&[-5.0e6, -5.0e5], &[0.028, 1.4e-4]]);
+        let rhs = [1.0, 0.002];
+        let x = factorize(&b, MatrixClass::GeneralUnsymmetric, 1 << 20).expect("bordered").solve(&rhs);
+        assert!(relative_residual(&b, &x, &rhs) < 1e-9, "{x:?}");
+
+        // Unsymmetric matrix with large condition number is solved by pivoting.
+        let m = dense(&[&[1e-8, 1.0], &[1.0, 1.0]]);
+        let x = factorize(&m, MatrixClass::GeneralUnsymmetric, 1 << 20).expect("pivot").solve(&[1.0, 2.0]);
+        assert!(relative_residual(&m, &x, &[1.0, 2.0]) < 1e-12);
+
         assert!(matches!(
-            factorize(&a, MatrixClass::SymmetricIndefinite, 1 << 20),
+            factorize(&a, MatrixClass::ComplexSymmetric, 1 << 20),
             Err(SolverError::UnsupportedBackend { .. })
         ));
         assert!(matches!(factorize(&a, MatrixClass::Spd, 8), Err(SolverError::ResourceExceeded { .. })));
+        assert!(matches!(factorize(&u, MatrixClass::GeneralUnsymmetric, 8), Err(SolverError::ResourceExceeded { .. })));
+    }
+
+    #[test]
+    fn singular_unsymmetric_is_reported() {
+        let a = dense(&[&[1.0, 2.0], &[2.0, 4.0]]);
+        assert!(matches!(factorize(&a, MatrixClass::GeneralUnsymmetric, 1 << 20), Err(SolverError::Singular { .. })));
     }
 
     /// Graph Laplacian of an m×m×m grid shifted by −s·I. Eigenvalues are

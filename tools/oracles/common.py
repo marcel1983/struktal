@@ -169,6 +169,16 @@ def load_model(path):
     for c in m.get("load_cases", []):
         if c["type"] == "ResponseSpectrum":
             c["scale"] *= l  # the function is in g units, the scale turns it into length/s2
+        if c["type"] == "NonlinearStatic" and c.get("control"):
+            ctrl = c["control"]
+            if ctrl["type"] == "Displacement" and ctrl["component"] in ("UX", "UY", "UZ"):
+                ctrl["target"] *= l
+            elif ctrl["type"] == "ArcLength":
+                ctrl["psi"] *= l / f
+                ctrl["step_length"] *= l
+                if ctrl.get("initial_step_length") is not None:
+                    ctrl["initial_step_length"] *= l
+                ctrl["min_step_length"] = ctrl.get("min_step_length", 0.0) * l
     m["by_joint"] = by_joint
     expand_mesh(m)
     # Struktal meshes areas (decision 0038); the external engines get the object
@@ -525,6 +535,7 @@ def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, sol
                 and any(s.get("fibers") is not None for s in m["sections"])
             )
             m["_steps"] = int(case.get("steps", 1))
+            m["_control"] = case.get("control") or {"type": "Load"}
             joints = solve_case(m, case_loads(m, case))
             results[case["name"]] = {"status": "ok", "joints": joints}
         except Unsupported as e:

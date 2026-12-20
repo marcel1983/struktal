@@ -275,6 +275,17 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
             return Err(newer("load_cases[] with type Pushover"));
         }
     }
+    // v16: nonlinear static control modes (decision 0046).
+    if ver < 16 {
+        let has_control = raw.get("load_cases").and_then(|v| v.as_array()).is_some_and(|cases| {
+            cases
+                .iter()
+                .any(|c| c.get("type").and_then(|t| t.as_str()) == Some("NonlinearStatic") && is_set(c.get("control")))
+        });
+        if has_control {
+            return Err(newer("NonlinearStatic.control"));
+        }
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -1100,8 +1111,12 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
             match *law {
                 UniaxialLaw::Bilinear { yield_stress, hardening } => {
                     check_positive(yield_stress, &e, "nonlinear.yield_stress", &mut issues);
-                    if !hardening.is_finite() || !(0.0..1.0).contains(&hardening) {
-                        issues.push(issue(&e, "nonlinear.hardening", format!("must be in [0, 1), got {hardening}")));
+                    if !hardening.is_finite() || !(-1.0 < hardening && hardening < 1.0) {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.hardening",
+                            format!("must be in (-1, 1) (negative is linear softening), got {hardening}"),
+                        ));
                     }
                 }
                 UniaxialLaw::ElasticPerfectlyPlastic { yield_stress } => {
@@ -1507,7 +1522,7 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
     for c in &m.load_cases {
         let (name, loads): (&str, Vec<&ScaledPattern>) = match c {
             LoadCase::LinearStatic { name, loads } => (name, loads.iter().collect()),
-            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps } => {
+            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps, control } => {
                 let e = format!("load case {name}");
                 if *max_iterations == 0 {
                     issues.push(issue(&e, "max_iterations", "must be at least 1"));
@@ -1518,10 +1533,12 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                 if *steps == 0 {
                     issues.push(issue(&e, "steps", "must be at least 1"));
                 }
+                let load_control = matches!(control, NonlinearControl::Load);
                 if *geometric == GeometricNonlinearity::PDelta && *steps != 1 {
                     issues.push(issue(&e, "steps", "load steps with P-Delta are not supported yet"));
                 }
-                if *steps != 1
+                if load_control
+                    && *steps != 1
                     && *geometric == GeometricNonlinearity::None
                     && !m.sections.iter().any(|s| s.fibers.is_some())
                 {
@@ -1530,6 +1547,119 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                         "steps",
                         "load steps only apply to material nonlinearity with fiber sections",
                     ));
+                }
+                let has_tc = m.frames.iter().any(|f| f.tension_only || f.compression_only);
+                match control {
+                    NonlinearControl::Load => {}
+                    NonlinearControl::Displacement { joint, component, target } => {
+                        if *geometric != GeometricNonlinearity::None {
+                            issues.push(issue(&e, "control", "displacement control with P-Delta is not supported yet"));
+                        }
+                        if !target.is_finite() || *target == 0.0 {
+                            issues.push(issue(
+                                &e,
+                                "control",
+                                format!("displacement target must be finite and non-zero, got {target}"),
+                            ));
+                        }
+                        match joint_index.get(joint) {
+                            None => issues.push(issue(&e, "control", format!("unknown joint '{joint}'"))),
+                            Some(&j) => {
+                                let d = component.index();
+                                if m.joints[j].restraint[d] {
+                                    issues.push(issue(
+                                        &e,
+                                        "control",
+                                        format!(
+                                            "{} of joint '{joint}' is restrained and cannot be controlled",
+                                            component.name()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        if has_tc {
+                            issues.push(issue(
+                                &e,
+                                "control",
+                                "tension/compression-only frames with displacement control are not supported yet",
+                            ));
+                        }
+                    }
+                    NonlinearControl::ArcLength {
+                        psi,
+                        step_length,
+                        initial_step_length,
+                        min_step_length,
+                        required_iterations,
+                        max_restarts,
+                    } => {
+                        if *geometric != GeometricNonlinearity::None {
+                            issues.push(issue(&e, "control", "arc-length control with P-Delta is not supported yet"));
+                        }
+                        if !psi.is_finite() || *psi < 0.0 {
+                            issues.push(issue(&e, "control.psi", format!("must be finite and >= 0, got {psi}")));
+                        }
+                        if !step_length.is_finite() || *step_length <= 0.0 {
+                            issues.push(issue(
+                                &e,
+                                "control.step_length",
+                                format!("must be finite and > 0, got {step_length}"),
+                            ));
+                        }
+                        if !min_step_length.is_finite() || *min_step_length < 0.0 {
+                            issues.push(issue(
+                                &e,
+                                "control.min_step_length",
+                                format!("must be finite and >= 0, got {min_step_length}"),
+                            ));
+                        } else if min_step_length.is_finite()
+                            && step_length.is_finite()
+                            && *min_step_length > *step_length
+                        {
+                            issues.push(issue(&e, "control.min_step_length", "must be <= step_length".to_string()));
+                        }
+                        if let Some(initial) = initial_step_length {
+                            if !initial.is_finite() || *initial <= 0.0 {
+                                issues.push(issue(
+                                    &e,
+                                    "control.initial_step_length",
+                                    format!("must be finite and > 0, got {initial}"),
+                                ));
+                            } else if initial.is_finite()
+                                && step_length.is_finite()
+                                && (*initial > *step_length
+                                    || (min_step_length.is_finite() && *initial < *min_step_length))
+                            {
+                                issues.push(issue(
+                                    &e,
+                                    "control.initial_step_length",
+                                    "must be in [min_step_length, step_length]".to_string(),
+                                ));
+                            }
+                        }
+                        if *required_iterations == 0 || *required_iterations > 1000 {
+                            issues.push(issue(
+                                &e,
+                                "control.required_iterations",
+                                format!("must be in [1, 1000], got {required_iterations}"),
+                            ));
+                        }
+                        if *max_restarts > 1000 {
+                            issues.push(issue(
+                                &e,
+                                "control.max_restarts",
+                                format!("must be <= 1000, got {max_restarts}"),
+                            ));
+                        }
+                        if has_tc {
+                            issues.push(issue(
+                                &e,
+                                "control",
+                                "tension/compression-only frames with arc-length control are not supported yet",
+                            ));
+                        }
+                    }
                 }
                 (name, loads.iter().collect())
             }
@@ -2552,6 +2682,7 @@ mod tests {
                 max_iterations,
                 tolerance,
                 steps: 1,
+                control: NonlinearControl::Load,
             });
             m
         };
@@ -2649,7 +2780,7 @@ mod tests {
         for law in [
             UniaxialLaw::Bilinear { yield_stress: 0.0, hardening: 0.01 },
             UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: 1.0 },
-            UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: -0.1 },
+            UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: -1.0 },
             UniaxialLaw::ElasticPerfectlyPlastic { yield_stress: f64::NAN },
         ] {
             let mut bad = m.clone();
@@ -2666,6 +2797,7 @@ mod tests {
             max_iterations: 20,
             tolerance: 1e-9,
             steps: 4,
+            control: NonlinearControl::Load,
         });
         assert!(validate(&steps).is_ok());
         steps.load_cases[1] = LoadCase::NonlinearStatic {
@@ -2675,6 +2807,7 @@ mod tests {
             max_iterations: 20,
             tolerance: 1e-9,
             steps: 4,
+            control: NonlinearControl::Load,
         };
         assert!(validate(&steps).expect_err("fail").iter().any(|i| i.field == "steps"));
         let mut no_fibers = cantilever();
@@ -2685,6 +2818,7 @@ mod tests {
             max_iterations: 20,
             tolerance: 1e-9,
             steps: 4,
+            control: NonlinearControl::Load,
         });
         assert!(validate(&no_fibers).expect_err("fail").iter().any(|i| i.field == "steps"));
 
@@ -2701,6 +2835,7 @@ mod tests {
             max_iterations: 20,
             tolerance: 1e-9,
             steps: 1,
+            control: NonlinearControl::Load,
         });
         let mut v: serde_json::Value = serde_json::from_str(&model_to_json(&linear)).expect("json");
         v["schema_version"] = 9.into();
@@ -2785,6 +2920,7 @@ mod tests {
                 max_iterations: 30,
                 tolerance: 1e-9,
                 steps: 1,
+                control: NonlinearControl::Load,
             }];
             m
         };
@@ -3172,6 +3308,242 @@ mod tests {
             mechanism_tol: 1e-3,
         }];
         m
+    }
+
+    #[test]
+    fn negative_hardening_is_linear_softening_and_only_excludes_minus_one_and_one() {
+        let mut m = fiber_cantilever();
+        m.materials[0].nonlinear = Some(UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: -0.1 });
+        assert!(validate(&m).is_ok());
+        for bad in [-1.0, 1.0, f64::NAN] {
+            m.materials[0].nonlinear = Some(UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: bad });
+            assert!(validate(&m).expect_err("reject").iter().any(|i| i.field == "nonlinear.hardening"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nonlinear_control_validation_units_and_schema_16() {
+        let control_case = |control: NonlinearControl, geometric: GeometricNonlinearity| {
+            let mut m = fiber_cantilever();
+            m.load_cases = vec![LoadCase::NonlinearStatic {
+                name: "NL".into(),
+                loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+                geometric,
+                max_iterations: 50,
+                tolerance: 1e-10,
+                steps: 4,
+                control,
+            }];
+            m
+        };
+        let disp = NonlinearControl::Displacement { joint: "2".into(), component: DofComponent::Ux, target: 0.02 };
+        let m = control_case(disp.clone(), GeometricNonlinearity::None);
+        let s = validate(&m).expect("valid displacement control");
+        assert_eq!(s.model.load_cases[0].name(), "NL");
+        let text = model_to_json(&m);
+        let back = model_from_json(&text).expect("round trip");
+        assert_eq!(m, back);
+        assert!(text.contains("\"control\""));
+
+        // Schema 15 cannot carry `control`; a v15 file without it migrates to load control.
+        let mut old: serde_json::Value = serde_json::from_str(&text).expect("json");
+        old["schema_version"] = 15.into();
+        assert!(matches!(
+            model_from_json(&old.to_string()),
+            Err(LoadError::NewerField { found: 15, ref field }) if field.contains("NonlinearStatic.control")
+        ));
+        old["load_cases"][0].as_object_mut().expect("case").remove("control");
+        let migrated = model_from_json(&old.to_string()).expect("v15 migrates");
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+        let LoadCase::NonlinearStatic { control, .. } = &migrated.load_cases[0] else { panic!("case") };
+        assert_eq!(*control, NonlinearControl::Load);
+        assert!(validate(&migrated).is_ok());
+
+        // Units: target, arc lengths and psi convert to SI.
+        let mut u = control_case(disp.clone(), GeometricNonlinearity::None);
+        u.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        if let LoadCase::NonlinearStatic { control: NonlinearControl::Displacement { target, .. }, .. } =
+            &mut u.load_cases[0]
+        {
+            *target = 20.0;
+        }
+        let s = validate(&u).expect("valid mm target");
+        let LoadCase::NonlinearStatic { control: NonlinearControl::Displacement { target, .. }, .. } =
+            &s.model.load_cases[0]
+        else {
+            panic!("case")
+        };
+        assert!((*target - 0.02).abs() < 1e-14, "{target}");
+        let mut u = control_case(
+            NonlinearControl::ArcLength {
+                psi: 1e-5,
+                step_length: 20.0,
+                initial_step_length: Some(10.0),
+                min_step_length: 5.0,
+                required_iterations: 3,
+                max_restarts: 4,
+            },
+            GeometricNonlinearity::None,
+        );
+        u.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        let s = validate(&u).expect("valid arc length units");
+        let LoadCase::NonlinearStatic {
+            control: NonlinearControl::ArcLength { psi, step_length, initial_step_length, min_step_length, .. },
+            ..
+        } = &s.model.load_cases[0]
+        else {
+            panic!("case")
+        };
+        assert!((*psi - 1e-11).abs() < 1e-24, "{psi}");
+        assert!((*step_length - 0.02).abs() < 1e-14);
+        assert!((initial_step_length.expect("initial") - 0.01).abs() < 1e-14);
+        assert!((*min_step_length - 0.005).abs() < 1e-14);
+        assert_eq!(s.model.units.force, ForceUnit::N);
+
+        // Bad displacement/arc-length parameters and unsupported combinations.
+        for (label, control, geometric, field, cause) in [
+            (
+                "unknown joint",
+                NonlinearControl::Displacement { joint: "NOPE".into(), component: DofComponent::Ux, target: 0.02 },
+                GeometricNonlinearity::None,
+                "control",
+                "unknown joint",
+            ),
+            (
+                "restrained component",
+                NonlinearControl::Displacement { joint: "1".into(), component: DofComponent::Ux, target: 0.02 },
+                GeometricNonlinearity::None,
+                "control",
+                "restrained",
+            ),
+            (
+                "zero target",
+                NonlinearControl::Displacement { joint: "2".into(), component: DofComponent::Ux, target: 0.0 },
+                GeometricNonlinearity::None,
+                "control",
+                "non-zero",
+            ),
+            (
+                "pdelta displacement",
+                NonlinearControl::Displacement { joint: "2".into(), component: DofComponent::Ux, target: 0.02 },
+                GeometricNonlinearity::PDelta,
+                "control",
+                "P-Delta",
+            ),
+            (
+                "negative psi",
+                NonlinearControl::ArcLength {
+                    psi: -1.0,
+                    step_length: 0.02,
+                    initial_step_length: None,
+                    min_step_length: 0.0,
+                    required_iterations: 3,
+                    max_restarts: 4,
+                },
+                GeometricNonlinearity::None,
+                "control.psi",
+                ">= 0",
+            ),
+            (
+                "zero step length",
+                NonlinearControl::ArcLength {
+                    psi: 0.0,
+                    step_length: 0.0,
+                    initial_step_length: None,
+                    min_step_length: 0.0,
+                    required_iterations: 3,
+                    max_restarts: 4,
+                },
+                GeometricNonlinearity::None,
+                "control.step_length",
+                "> 0",
+            ),
+            (
+                "min greater than max",
+                NonlinearControl::ArcLength {
+                    psi: 0.0,
+                    step_length: 0.02,
+                    initial_step_length: None,
+                    min_step_length: 0.03,
+                    required_iterations: 3,
+                    max_restarts: 4,
+                },
+                GeometricNonlinearity::None,
+                "control.min_step_length",
+                "<= step_length",
+            ),
+            (
+                "initial out of range",
+                NonlinearControl::ArcLength {
+                    psi: 0.0,
+                    step_length: 0.02,
+                    initial_step_length: Some(0.03),
+                    min_step_length: 0.0,
+                    required_iterations: 3,
+                    max_restarts: 4,
+                },
+                GeometricNonlinearity::None,
+                "control.initial_step_length",
+                "[min_step_length, step_length]",
+            ),
+            (
+                "zero required iterations",
+                NonlinearControl::ArcLength {
+                    psi: 0.0,
+                    step_length: 0.02,
+                    initial_step_length: None,
+                    min_step_length: 0.0,
+                    required_iterations: 0,
+                    max_restarts: 4,
+                },
+                GeometricNonlinearity::None,
+                "control.required_iterations",
+                "[1, 1000]",
+            ),
+            (
+                "too many restarts",
+                NonlinearControl::ArcLength {
+                    psi: 0.0,
+                    step_length: 0.02,
+                    initial_step_length: None,
+                    min_step_length: 0.0,
+                    required_iterations: 3,
+                    max_restarts: 1001,
+                },
+                GeometricNonlinearity::None,
+                "control.max_restarts",
+                "<= 1000",
+            ),
+            (
+                "pdelta arc length",
+                NonlinearControl::ArcLength {
+                    psi: 0.0,
+                    step_length: 0.02,
+                    initial_step_length: None,
+                    min_step_length: 0.0,
+                    required_iterations: 3,
+                    max_restarts: 4,
+                },
+                GeometricNonlinearity::PDelta,
+                "control",
+                "P-Delta",
+            ),
+        ] {
+            let errs = validate(&control_case(control, geometric)).expect_err(label);
+            assert!(errs.iter().any(|i| i.field == field && i.cause.contains(cause)), "{label}: {errs:?}");
+        }
+        // Control steps are valid without fiber sections (unlike load steps).
+        let mut linear = cantilever();
+        linear.load_cases.push(LoadCase::NonlinearStatic {
+            name: "NL".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::None,
+            max_iterations: 20,
+            tolerance: 1e-9,
+            steps: 4,
+            control: disp,
+        });
+        assert!(validate(&linear).is_ok());
     }
 
     #[test]

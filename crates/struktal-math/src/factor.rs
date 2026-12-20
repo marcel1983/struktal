@@ -53,14 +53,14 @@ impl Backend {
 pub enum Factor {
     Skyline(SkylineFactor),
     #[cfg(feature = "faer")]
-    Faer(crate::faer_backend::FaerFactor),
+    Faer(Box<crate::faer_backend::FaerFactor>),
 }
 
 pub fn factorize(backend: Backend, a: &Csc, class: MatrixClass, budget_bytes: usize) -> Result<Factor, SolverError> {
     match backend {
         Backend::Skyline => skyline::factorize(a, class, budget_bytes).map(Factor::Skyline),
         #[cfg(feature = "faer")]
-        Backend::Faer => crate::faer_backend::factorize(a, class, budget_bytes).map(Factor::Faer),
+        Backend::Faer => crate::faer_backend::factorize(a, class, budget_bytes).map(|f| Factor::Faer(Box::new(f))),
     }
 }
 
@@ -83,7 +83,7 @@ pub fn factorize_psd_regularized(
             eps,
             crate::faer_backend::SupernodalThreshold::AUTO,
         )
-        .map(|(f, z)| (Factor::Faer(f), z)),
+        .map(|(f, z)| (Factor::Faer(Box::new(f)), z)),
     }
 }
 

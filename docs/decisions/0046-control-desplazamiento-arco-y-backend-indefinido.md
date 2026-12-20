@@ -1,0 +1,46 @@
+# 0046 — Control por desplazamiento y longitud de arco; backend indefinido/no simétrico
+
+Fecha: 2026-12-20. Estado: aceptada.
+
+## Origen
+
+Tarea 6 de `docs/task-queue.md` (F1 del plan OpenSees): control directo por desplazamiento y control indirecto por longitud de arco cilíndrica (CALM), con backend capaz de resolver sistemas indefinidos y no simétricos. Se toman como referencia OOFEM `src/core/nlinearstatic.C`, `src/core/nrsolver.C` y `src/core/calmls.C` (LGPL-2.1-or-later; atribución en `THIRD_PARTY_NOTICES.md`). El backend se resuelve con la dependencia ya existente `faer` 0.24.4 (`sparse-linalg`): factorización LU dispersa con pivoteo parcial por filas y ordenación COLAMD. No se introduce MUMPS ni ninguna biblioteca externa nueva.
+
+## Modelo (esquema v16)
+
+- `NonlinearControl`, campo `control` de `LoadCase::NonlinearStatic` (por defecto `{ "type": "Load" }`, omitido al serializar para no cambiar los casos anteriores):
+  - `Load`: comportamiento histórico de pasos iguales de carga (`λ = k/steps`).
+  - `Displacement { joint, component, target }`: control directo de un componente global (`UX..RZ`) de un nudo libre; en cada uno de los `steps` incrementos se prescribe el desplazamiento total `k/steps · target` y se resuelve el factor de carga `λ`.
+  - `ArcLength { psi, step_length, initial_step_length?, min_step_length, required_iterations, max_restarts }`: control cilíndrico de OOFEM CALM. Restricción `||Δu||² + (psi ||f_ref|| Δλ)² = ΔL²` alrededor del último equilibrio, con `f_ref` el vector reducido de cargas de referencia. Por defecto `psi = 1`, `initial_step_length = step_length`, `min_step_length = 0`, `required_iterations = 3`, `max_restarts = 4`; `required_iterations` se admite en `[1, 1000]` y `max_restarts` hasta 1000.
+- Unidades: `target` de traslaciones y las longitudes de arco se escalan por el factor de longitud en `to_si`; `psi` (flexibilidad de referencia, longitud/fuerza en las unidades declaradas) por longitud/fuerza; los giros no se escalan.
+- Validación: control distinto de `Load` exige `geometric: "None"`; rechaza barras solo tracción/compresión, nudo desconocido, componente restringido, `target` nulo/no finito, `psi < 0`, longitudes no positivas, `min_step_length > step_length`, `initial_step_length` fuera de rango y contadores fuera de rango. `steps > 1` con control ya no exige secciones de fibra (el cálculo controlado admite también barras lineales).
+- `Bilinear.hardening` se admite en `(-1, 1)`: los valores negativos son ablandamiento cinemático lineal, con tangente `b E`; `0` sigue siendo elastoplástico perfecto y `±1` se rechazan. La ley de retorno usa `h = b E/(1-b)`, válida en todo el intervalo.
+- Migración: un archivo anterior a v16 que lleve `control` en un `NonlinearStatic` se rechaza con `NewerField`; los archivos v1–v15 sin ese campo migran con `control = Load`. Los modelos v15 con `sections[].plastic` o `Pushover` siguen igual (decisiones 0045).
+
+## Backend indefinido/no simétrico
+
+- `faer-sparse-ldlt` (nombre histórico) mantiene LDLT para `MatrixClass::Spd` sin cambios y añade factorización LU dispersa con pivoteo parcial por filas para `SymmetricIndefinite` y `GeneralUnsymmetric`. Antes de factorizar se equilibran filas (`|a_ij|_max`), se comprueba un cota conservadora de memoria (`12 n² + 64 (n+1)` bytes) contra el presupuesto y se usa COLAMD. faer no expone los pivotes del LU: una sonda determinista resuelta en el sistema equilibrado detecta pivotes nulos o residual relativo `> 1e-8` y devuelve `Singular` (sin índice identificado); la inercia no se calcula para LU (`exact = false`). El solve multiplica el RHS por el equilibrado y devuelve la solución en el orden original.
+- `skyline-ldlt` mantiene el LDLT de perfil para `Spd` y resuelve `SymmetricIndefinite`/`GeneralUnsymmetric` con un LU denso de referencia con equilibrado de filas y pivoteo parcial, sujeto al presupuesto (`8 n² + 24 n` bytes); `ComplexSymmetric` sigue devolviendo `unsupported_backend`. Es una referencia de verificación, no la ruta de producción: para matrices no SPD el coste es `O(n²)` de memoria.
+- No se añade regularización a las factorizaciones LU ni rigidez artificial; los sistemas aumentados son los de Newton con la restricción de control.
+
+## Cálculo
+
+- **Control por desplazamiento**: en cada paso se resuelve el sistema aumentado `[K, -f_ref; e_cᵀ, 0] [Δu; Δλ] = [r; g]`, con `r = λ f_ref - f_int(u)` en todos los grados de libertad y `g = ū - u_c`; es no simétrico y se factoriza como `GeneralUnsymmetric`. Newton completo, estados de fibra confirmados solo al converger el paso; convergencia por residuo relativo L2 `<= tolerance` y restricción relativa `<= tolerance`. Al final se rehacen las cargas del caso multiplicadas por `λ` para reacciones, resultantes, estaciones y comprobaciones de equilibrio. El trabajo externo usa la regla trapezoidal por paso sobre la trayectoria de equilibrio.
+- **Longitud de arco cilíndrica (CALM)**: predictor con `K δu = f_ref`, `p = sqrt(||δu||² + psi² ||f_ref||²)`, `Δλ = signo ΔL / p`; el signo continúa el incremento anterior (en el primer paso, `sign(δu·f_ref)`). Las iteraciones de Newton corrigen con `[K, -f_ref; 2 dᵀ, 2 psi² ||f_ref||² Δλ] [Δu; Δλ] = [r; -g]`, `d = u - u0`, `Δλ = λ - λ0`, `g = ||d||² + psi²||f_ref||² Δλ² - ΔL²`; convergencia por residuo relativo y restricción relativa. Si el tangente es singular al empezar un paso (p. ej. meseta perfectamente plástica), el predictor usa la dirección del incremento anterior escalada a `ΔL`. Un fallo de convergencia o una factorización singular reinicia el paso con `ΔL ← ΔL/4` hasta `max_restarts`; agotados los reintentos, la singularidad se reporta como `partial / physical_limit` y la falta de convergencia como `error / numerical_non_convergence`. Tras cada paso aceptado se adapta la longitud como en OOFEM: `req/it` si `it > req`, `(req/it)^(1/4)` en otro caso, con límites `[min_step_length, step_length]`.
+- **Control de carga**: se conserva el camino existente. Con `Bilinear` de ablandamiento, si la tangente deja de ser definida positiva durante un paso de carga, el caso termina en `partial / physical_limit` (sin regularización); el colapso perfectamente plástico se recorre con control por desplazamiento o arco.
+- **Resultados**: `results_schema_version = 5` añade a `NonlinearResult` los campos `control` (`load`, `displacement`, `arc_length`), `load_factor`, `controlled_displacement` (solo control por desplazamiento) y `final_step_length` (solo arco, longitud siguiente tras el último paso aceptado). `verify` admite `nonlinear_load_factor`, `nonlinear_controlled_displacement` y `nonlinear_final_step_length`. Los campos nuevos tienen valores por defecto para leer resultados v4.
+
+## Verificación
+
+- `V-CTRL-001`: barra de fibra elastoplástica perfecta (`A = 1e-3 m²`, `L = 2 m`, `fy = 250 MPa`, `E = 200 GPa`) con un solo GDL libre (UX de punta), carga de referencia `500 kN`, control por desplazamiento a `0.02 m` en 8 pasos. En la meseta: `λ = Fy/P_ref = 0.5`, reacción `−250 kN`, estación `P = 250 kN` y trabajo externo `0.5 Fy uy + Fy (u − uy) = 4687.5 J`. Pasa con `faer` y `skyline` y coincide con OpenSeesPy 3.8 (`Steel01` + `DisplacementControl ... -initial`, 23 valores, peor 1.2e-10 de la tolerancia).
+- `V-CTRL-002`: misma barra con `Bilinear` de ablandamiento `b = -0.05`, un paso CALM (`psi = 1e-8`, `ΔL = 0.02 m`). La intersección de la recta de equilibrio post-pico `λ(u) = (Fy + k_post (u - uy))/P_ref` con la esfera da una ecuación cuadrática con una raíz física `u > uy`; se comprueban `u`, `λ`, reacción y `P`. Pasa con ambos backends y coincide con OpenSeesPy 3.8 (`ArcLength` con `alpha = psi ||f_ref||`, 23 valores, peor 1.7e-7 de la tolerancia).
+- Pruebas unitarias: `struktal-math` (LU indefinido y no simétrico, sistema aumentado, pivoteo, singularidad y presupuesto de memoria en faer y skyline), `struktal-elements` (ablandamiento `b < 0` con tangente `b E` y descarga elástica), `struktal-core` (validación de control, unidades, migración v16, rechazos y `hardening` negativo) y `struktal-analysis` (meseta elastoplástica con los dos backends, punto límite de ablandamiento con ambos, continuación sobre tangente singular, límite físico en control de carga y comparación lineal).
+- `tools/oracles/opensees_runner.py` traduce `control` (`DisplacementControl` con `-initial` y `ArcLength` con `alpha = psi ||f_ref||`) y usa una serie temporal lineal para escalar las cargas con el factor de carga; `tools/oracles/common.py` convierte las unidades del control.
+
+## Límites
+
+- Control solo para `geometric: "None"` y el camino de materiales/fibras (barras lineales admitidas). No se aplica a P-Delta, barras T/C, liberaciones en barras de fibra, asientos impuestos ni al `LoadCase::Pushover` de rótulas concentradas, que sigue siendo control de carga adaptativo.
+- Sin búsqueda de línea, variantes de Newton, control HPC/CALM por subconjunto de GDL ni recuperación de inercia en LU; sin MUMPS.
+- El snap-through verificado es un punto límite material por ablandamiento; los grandes desplazamientos geométricos siguen en la fase 4.
+- `skyline` usa LU denso solo como referencia para clases no SPD; no se recomienda para modelos grandes.
+- Sin importación S2K de control no lineal; `oracle_pending` frente a SAP2000.

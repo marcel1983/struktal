@@ -1,6 +1,6 @@
 # Plan para igualar el alcance no lineal de OpenSees
 
-Fecha: 2026-12-17. Estado: en ejecución. Parte no lineal del plan general `docs/plan-opensees.md` (decisión 0030). Fase 1 (P-Delta en barras) implementada y verificada; fase 2 parcial (materiales uniaxiales bilineal/elastoplástico perfecto, secciones de fibra homogéneas, barra no lineal y Newton con pasos de carga); el resto de fases está planificado. Decisiones relacionadas: 0013 (motores externos como segunda opinión), 0027 (arquitectura del plan), 0028 (P-Delta) y 0029 (materiales y fibras).
+Fecha: 2026-12-20. Estado: en ejecución. Parte no lineal del plan general `docs/plan-opensees.md` (decisión 0030). Fase 1 (P-Delta en barras) implementada y verificada; fase 2 parcial (materiales uniaxiales bilineal/elastoplástico perfecto con endurecimiento o ablandamiento lineal, secciones de fibra homogéneas, barra no lineal, Newton con pasos de carga y control por desplazamiento/longitud de arco CALM con backend indefinido/no simétrico); el resto de fases está planificado. Decisiones relacionadas: 0013 (motores externos como segunda opinión), 0027 (arquitectura del plan), 0028 (P-Delta), 0029 (materiales y fibras) y 0046 (control y backend indefinido).
 
 ## Objetivo y límites
 
@@ -15,28 +15,29 @@ Cubrir con Struktal las capacidades de análisis no lineal de OpenSees que sirve
 | Capacidad | En OpenSees | Requisitos Struktal | Fase | Estado 2026-12-17 |
 |---|---|---|---|---|
 | P-Delta en barras | `geomTransf PDelta` | F08-005 | 1 | **Implementado y verificado** (barras; sin láminas) |
-| Estática no lineal con Newton, control de carga/desplazamiento/arco | `algorithm Newton`/`ModifiedNewton`, `integrator LoadControl`/`DisplacementControl`/`ArcLength`, `test` | F12-001, F12-005 | 2, 8 | Parcial: Newton con pasos de carga (`steps`) para materiales con fibras; sin control por desplazamiento ni arco; P-Delta sigue con iteración de punto fijo |
-| Materiales uniaxiales | `Elastic`, `ElasticPP`, `Steel01/02`, `Concrete01/02`, `Hysteretic`, `ElasticPPGap`, etc. | F12-001 | 2 | Parcial: `Bilinear` (cinemático) y `ElasticPerfectlyPlastic` con commit/revert; sin hormigón ni histéresis |
+| Estática no lineal con Newton, control de carga/desplazamiento/arco | `algorithm Newton`/`ModifiedNewton`, `integrator LoadControl`/`DisplacementControl`/`ArcLength`, `test` | F12-001, F12-005 | 2, 8 | Parcial: control de carga, desplazamiento directo y longitud de arco cilíndrica CALM (OOFEM) en el camino de materiales/fibras con `geometric: None`; backend indefinido/no simétrico (decisión 0046). Sin búsqueda de línea, variantes de Newton, criterios de energía ni control en P-Delta/Pushover concentrado |
+| Materiales uniaxiales | `Elastic`, `ElasticPP`, `Steel01/02`, `Concrete01/02`, `Hysteretic`, `ElasticPPGap`, etc. | F12-001 | 2 | Parcial: `Bilinear` (cinemático, `hardening` en `(-1,1)`: negativo = ablandamiento lineal) y `ElasticPerfectlyPlastic` con commit/revert; sin hormigón ni histéresis |
 | Secciones de fibra y plasticidad distribuida | `section Fiber` + `forceBeamColumn`/`dispBeamColumn` | F12-002 | 2 | Parcial: fibras homogéneas (un material) en barras Euler–Bernoulli en desplazamientos con 5 puntos de Gauss; sin secciones mixtas; rótulas concentradas aparte |
-| Rótulas plásticas concentradas y pushover adaptativo | `beamWithHinges`, rótulas, `Section.SteelSection.Phi/G`, `Member3D.km`, `Analysis._pushover_step` | F12-002, F12-005 | 3 | **Hecho parcial** (decisión 0045, PyNiteFEA): `sections[].plastic` (fy, z22, z33), `LoadCase::Pushover` por control de carga con pasos adaptativos, V-PUSH-001 y comparación PyNite `match`; sin control por desplazamiento/arco ni P-Delta en pushover |
+| Rótulas plásticas concentradas y pushover adaptativo | `beamWithHinges`, rótulas, `Section.SteelSection.Phi/G`, `Member3D.km`, `Analysis._pushover_step` | F12-002, F12-005 | 3 | **Hecho parcial** (decisión 0045, PyNiteFEA): `sections[].plastic` (fy, z22, z33), `LoadCase::Pushover` por control de carga con pasos adaptativos, V-PUSH-001 y comparación PyNite `match`; el control por desplazamiento/arco se ofrece en `NonlinearStatic` (decisión 0046) y no en este `Pushover`; sin P-Delta en pushover |
 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores) | `zeroLength`/`twoNodeLink` con materiales uniaxiales, `viscous`, `ViscousDamper`, etc. | F04-007, F12-003 | 3 | No implementado |
 | Grandes desplazamientos | `geomTransf Corotational` | F12-004 | 4 | No implementado (solo P-Delta) |
-| Pandeo lineal | montado a mano con rigidez geométrica y autovalores | F08-006 | 4 | No implementado; requiere solver indefinido |
+| Pandeo lineal | `linearstability.C` de OOFEM como base | F08-006 | 4 | No implementado; el backend indefinido/no simétrico ya está disponible (decisión 0046) |
 | Historia temporal lineal y no lineal, base y multi-apoyo | `integrator Newmark`/`HHT`/`GeneralizedAlpha`, análisis `Transient`, `uniformExcitation`/`multiSupportPattern` | F11-001..004 | 5 | No implementado |
 | Láminas y sólidos no lineales, secciones por capas | `ShellMITC4`/`ASDShell` con materiales no lineales o `LayeredShell`, sólidos | F03-004..006, F12-001 | 6 | No implementado: las láminas actuales son lineales |
 | Construcción por etapas, fluencia, retracción, pérdidas de pretensado | activar/desactivar elementos, materiales dependientes del tiempo | F13-001..003 | 7 | No implementado |
 | Estado estacionario, PSD, FNA, fuerza objetivo | análisis en frecuencia y no lineales rápidos | F14-001..005 | 8 | No implementado |
 | Cargas móviles y líneas de influencia | `MovingLoad` y herramientas asociadas | F15-001..003 | 8 | No implementado |
 
-**Evaluación honesta:** de los requisitos no lineales del inventario (familias F08-005/006, F11, F12, F13, F14, F15 y partes de F03/F04), hoy F08-005 está verificado y F12-001/F12-002/F12-005 están parciales (leyes básicas, fibras en barras con control de carga y pushover adaptativo con rótulas plásticas concentradas). **No se iguala todavía el alcance no lineal de OpenSees.** Las fases 2 (resto) a 8 son el camino pendiente.
+**Evaluación honesta:** de los requisitos no lineales del inventario (familias F08-005/006, F11, F12, F13, F14, F15 y partes de F03/F04), hoy F08-005 está verificado y F12-001/F12-002/F12-005 están parciales (leyes básicas, fibras en barras con control de carga/desplazamiento/arco y pushover adaptativo con rótulas plásticas concentradas). **No se iguala todavía el alcance no lineal de OpenSees.** Las fases 2 (resto) a 8 son el camino pendiente.
 
 ## Arquitectura propuesta
 
 ### Esquema del modelo
 
 - **v9:** `LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance }`, con `geometric: None | PDelta` (decisión 0028).
-- **v10 (actual, decisión 0029):** `materials[].nonlinear` (`Bilinear`, `ElasticPerfectlyPlastic`), `sections[].fibers` (fibras `{ area, y, z }`), `NonlinearStatic.steps` y resultados v3 con `NonlinearResult.steps`. Los archivos anteriores a v10 con estos campos se rechazan; un caso v9 sin `steps` migra con 1 paso.
-- **Pendiente de fase 2:** leyes de hormigón e histéresis, secciones de fibra con varios materiales, control por desplazamiento y arco, y campos de algoritmo explícitos si hacen falta.
+- **v10 (decisión 0029):** `materials[].nonlinear` (`Bilinear`, `ElasticPerfectlyPlastic`), `sections[].fibers` (fibras `{ area, y, z }`), `NonlinearStatic.steps` y resultados v3 con `NonlinearResult.steps`. Los archivos anteriores a v10 con estos campos se rechazan; un caso v9 sin `steps` migra con 1 paso.
+- **v16 (actual, decisión 0046):** `NonlinearStatic.control` (`Load`, `Displacement { joint, component, target }`, `ArcLength { psi, step_length, initial_step_length?, min_step_length, required_iterations, max_restarts }`), `Bilinear.hardening` en `(-1,1)` y resultados v5 con `NonlinearResult.control`, `load_factor`, `controlled_displacement` y `final_step_length`. Los archivos anteriores a v16 con `control` se rechazan; los demás migran con `control: Load`.
+- **Pendiente de fase 2:** leyes de hormigón e histéresis, secciones de fibra con varios materiales, búsqueda de línea/variantes de Newton y campos de algoritmo adicionales si hacen falta.
 - **Fase 3:** entidad `Link` entre dos nudos con seis componentes, rigidez o material uniaxial por componente, y rótulas plásticas en barras.
 - **Fase 4:** transformación corotacional por barra o caso, pandeo lineal como tipo de caso, y rigidez geométrica en láminas.
 - **Fase 5:** casos `TimeHistory` (modal lineal, integración directa lineal y no lineal), funciones de excitación, amortiguamiento de Rayleigh/modal, condiciones iniciales y registros de salida.
@@ -50,7 +51,7 @@ Cada cambio de esquema sube la versión y añade la migración o el rechazo expl
 
 - **Estado y retorno:** cada material, sección y elemento guarda estado de prueba y confirma o revierte al cerrar la iteración (`commit`/`revert`), para que un paso fallido no deje estado parcial.
 - **Solución incremental-iterativa:** pasos de carga con Newton-Raphson (y variantes), criterios de convergencia por norma de desplazamiento, fuerza o energía, con número máximo de iteraciones y mensaje explícito al no converger.
-- **Matriz tangente:** con endurecimiento positivo la tangente de fibra es simétrica y definida positiva y los backends actuales (`faer-sparse-ldlt`, `skyline-ldlt`) sirven. Los materiales con ablandamiento, el colapso perfectamente plástico o el pandeo pueden dar tangentes indefinidas o no simétricas; el control por desplazamiento o arco necesita sistemas aumentados. **Decisión pendiente:** backend para matrices indefinidas/no simétricas (MUMPS u otro) para esos casos; sin regularizaciones ocultas.
+- **Matriz tangente:** con endurecimiento positivo la tangente de fibra es simétrica y definida positiva y LDLT sirve; con ablandamiento, colapso perfectamente plástico o sistemas aumentados de control la matriz puede ser indefinida o no simétrica. **Decidido (0046):** `faer` usa LU disperso con pivoteo parcial por filas, equilibrado de filas y COLAMD para `SymmetricIndefinite`/`GeneralUnsymmetric`, y `skyline` un LU denso de referencia; ambos con presupuesto de memoria antes de factorizar y sin regularizaciones ocultas. MUMPS queda como mejora opcional de inercia/rendimiento.
 - **Rendimiento:** reutilizar ensamblaje simbólico y factorizaciones cuando la tangente no cambie; hoy P-Delta reensambla y factoriza en cada iteración.
 - **Resultados:** `CaseResult.nonlinear` guarda geometría, iteraciones, cambio relativo y convergencia. En fases siguientes se añadirán pasos, iteraciones por paso, estado de materiales y registros; el esquema de resultados está versionado (v2 actual).
 
@@ -67,19 +68,19 @@ Cada cambio de esquema sube la versión y añade la migración o el rechazo expl
 |---|---|---|---|---|---|
 | 0 | Plan, decisiones 0027/0028 y esquema v9 con `NonlinearStatic` | F08-005 | S | — | **Hecho** (2026-12-17) |
 | 1 | P-Delta en barras: rigidez geométrica consistente de Hermite, iteración hasta converger, comprobación de equilibrio en geometría deformada, límite físico por pérdida de definición positiva, V-PD-001/002 y comparación con OpenSees | F08-005 | M | 0 | **Hecho** (2026-12-17) |
-| 2 | Materiales uniaxiales (`Bilinear`, `ElasticPerfectlyPlastic`), secciones de fibra homogéneas, barra no lineal Euler–Bernoulli en desplazamientos, Newton con pasos de carga y V-NL-001/002; **hecho**. Faltan hormigón/histéresis, secciones mixtas, control de desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales y S2K | F12-001, F12-002 | XL | 0, solver indefinido para ablandamiento/colapso | **Parcial** (2026-12-17) |
+| 2 | Materiales uniaxiales (`Bilinear` con endurecimiento o ablandamiento lineal, `ElasticPerfectlyPlastic`), secciones de fibra homogéneas, barra no lineal Euler–Bernoulli en desplazamientos, Newton con control de carga/desplazamiento/arco y V-NL-001/002, V-CTRL-001/002; **hecho**. Faltan hormigón/histéresis, secciones mixtas, búsqueda de línea/variantes de Newton, P-Delta combinado, liberaciones en fibras no lineales y S2K | F12-001, F12-002 | XL | 0 | **Parcial** (2026-12-20) |
 | 3 | Enlaces no lineales (gap, hook, fricción, aisladores, amortiguadores viscosos) y rótulas plásticas concentradas; casos de apertura/cierre y ciclo histéresis | F04-007, F12-003, F12-002 | L | 2 | **Parcial** (2026-12-19): rótulas plásticas concentradas y pushover adaptativo por control de carga hechos (decisión 0045, V-PUSH-001); faltan enlaces no lineales, control por desplazamiento/arco y ciclos |
 | 4 | Grandes desplazamientos (corotacional), pandeo lineal y P-Delta en láminas; casos de viga-columna con gran giro y carga crítica de Euler | F12-004, F08-006 | L | 2, solver indefinido | Planificado |
 | 5 | Historia temporal: modal lineal, integración directa lineal y no lineal, Newmark/HHT/Generalized-alpha, excitación de base y multi-apoyo, amortiguamiento; casos de oscilador y pórtico | F11-001..004 | XL | 2 | Planificado |
 | 6 | Láminas y sólidos no lineales: secciones por capas con materiales uniaxiales, membrana/placa no lineales, sólidos si el perfil lo pide | F03-004..006, F12-001 | XL | 2 | Planificado |
 | 7 | Construcción por etapas, fluencia, retracción y pérdidas de pretensado | F13-001..003 | L | 2, 6 | Planificado |
-| 8 | Pushover con control de desplazamiento/arco, estado estacionario, PSD, FNA, fuerza objetivo y cargas móviles | F12-005, F14-001..005, F15-001..003 | XL | 2, 5 | Planificado |
+| 8 | Pushover con control de desplazamiento/arco en rótulas concentradas (el control general en `NonlinearStatic` está hecho, decisión 0046), estado estacionario, PSD, FNA, fuerza objetivo y cargas móviles | F12-005, F14-001..005, F15-001..003 | XL | 2, 5 | Planificado |
 
 Tamaño relativo: S pequeño, M medio, L grande, XL muy grande. Las fases 2 y 5 son las de mayor impacto para acercarse al alcance no lineal de OpenSees; la 2 es prerrequisito de casi todas las demás.
 
 ## Decisiones pendientes y riesgos
 
-1. **Solver indefinido/no simétrico:** bloquea materiales con tangente no definida positiva, pandeo y control por desplazamiento/arco. Opciones: MUMPS por FFI u otro backend; hay que revisar licencias y empaquetado en Windows/Linux.
+1. **Solver indefinido/no simétrico (resuelto en 0046):** faer LU disperso y skyline denso de referencia cubren tangentes no definidas positivas, control y pandeo. Quedan como mejoras opcionales MUMPS por FFI (inercia exacta/rendimiento), la búsqueda de línea y variantes de Newton; revisar licencias y empaquetado si se añade MUMPS.
 2. **Catálogo de materiales:** OpenSees tiene decenas de leyes; el perfil SAP2000 necesita un subconjunto (elástico, elastoplástico, bilineal, hormigón, histéresis básica). Se decidirá por demanda de modelos reales, sin afirmar equivalencia con leyes no implementadas.
 3. **Coste de P-Delta:** hoy reensambla y factoriza en cada iteración; en modelos grandes hará falta ensamblaje simbólico reutilizable y control de memoria.
 4. **Láminas no lineales:** la formulación actual (QM6 + MITC4/3 y taladro Hughes-Brezzi) es lineal; la versión no lineal por capas es un desarrollo propio y necesitará verificación frente a referencias.
@@ -99,4 +100,11 @@ Tamaño relativo: S pequeño, M medio, L grande, XL muy grande. Las fases 2 y 5 
 - `V-NL-002`: voladizo con sección de fibra (20×4 fibras) y momento constante; suma independiente de fibras en `tools/gen_cases.py`; `UZ = 0.04 m`, `RY = -0.04 rad`; pasa con ambos backends.
 - Pruebas unitarias de `fibers`: las fibras elásticas reproducen exactamente la rigidez y fuerzas de extremo de `frame3d`; leyes bilineal y elastoplástica con carga, descarga y recarga.
 - Comparación con OpenSeesPy 3.8: V-NL-001 y V-NL-002 coinciden en sus casos lineal y no lineal (`match`; peor error 4,2e-9 y 1,1e-6 de la tolerancia), con `Steel01` + `section Fiber` + `dispBeamColumn` y 5 puntos de Legendre.
-- Límites de esta fase: solo control de carga con pasos iguales, sin P-Delta combinado, sin liberaciones en barras con fibras en el camino no lineal, sin asientos impuestos en ese camino, sin secciones de fibra con varios materiales ni S2K.
+- Límites de esta fase: sin P-Delta combinado, sin liberaciones en barras con fibras en el camino no lineal, sin asientos impuestos en ese camino, sin secciones de fibra con varios materiales ni S2K. Control de carga/desplazamiento/arco disponible en `geometric: None` (decisión 0046); el `Pushover` concentrado sigue solo con control de carga adaptativo.
+
+## Estado de verificación del control (decisión 0046)
+
+- `V-CTRL-001`: barra de fibra elastoplástica perfecta con un GDL axial libre y control por desplazamiento hasta `0.02 m` en 8 pasos; comprueba la meseta `λ = 0.5`, reacción `−250 kN`, estación `P = 250 kN` y trabajo externo `4687.5 J`. Pasa con `faer` y `skyline` y coincide con OpenSeesPy (`match`, peor 1,2e-10 de la tolerancia).
+- `V-CTRL-002`: barra de ablandamiento lineal (`Bilinear`, `b = -0.05`) con un paso CALM (`psi = 1e-8`, `ΔL = 0.02 m`); comprueba la raíz post-pico de la intersección con la esfera (`u = 0.019933604 m`, `λ = 0.325663958`), reacción y `P`. Pasa con ambos backends y coincide con OpenSeesPy `ArcLength` (`match`, peor 1,7e-7 de la tolerancia).
+- Pruebas unitarias: LU indefinido/no simétrico en `faer` y `skyline`, sistemas aumentados, pivoteo, singularidad, presupuesto de memoria, ablandamiento en `fibers`, validación/migración/unidades del esquema v16 y control en `linear_static` con ambos backends (meseta, ablandamiento, tangente singular y límite físico en control de carga).
+- Límites: control solo con `geometric: None` en el camino de materiales/fibras; sin búsqueda de línea, variantes de Newton, HPC ni inercia LU; sin control en P-Delta ni en `Pushover` concentrado; sin S2K. El snap-through verificado es un punto límite material por ablandamiento; los grandes desplazamientos geométricos siguen en la fase 4.

@@ -1,0 +1,79 @@
+{
+  "case_id": "V-CTRL-001",
+  "title": "Displacement control of an elastic-perfectly plastic fiber bar: collapse plateau against the closed form",
+  "feature_ids": [
+    "F12-005",
+    "F12-001",
+    "F08-004"
+  ],
+  "model": "model.json",
+  "model_sha256": "d17619ef3e0c28153f5360eb4c20f232c6420edd85fc75c0854674d4337be804",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Uniaxial elastic-perfectly plastic bar under prescribed tip displacement: yield plateau, closed form",
+    "derivation": [
+      "yield displacement uy = fy L / E = 0.0025 m; yield force Fy = fy A = 250000 N",
+      "target u = 0.02 m in 8 increments; load factor lambda = Fy / P_ref = 0.5",
+      "external work along the equilibrium path: 0.5 Fy uy + Fy (u - uy)",
+      "reaction at the fixed end FX = -Fy; axial force P = +Fy"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.02,
+      "unit": "m"
+    },
+    {
+      "result": "nonlinear_load_factor",
+      "case": "NL",
+      "entity": "",
+      "component": "",
+      "value": 0.5,
+      "unit": "1"
+    },
+    {
+      "result": "nonlinear_controlled_displacement",
+      "case": "NL",
+      "entity": "",
+      "component": "",
+      "value": 0.02,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "NL",
+      "entity": "1",
+      "component": "FX",
+      "value": -250000.0,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "NL",
+      "entity": "BAR",
+      "component": "P",
+      "value": 250000.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "external_work",
+      "case": "NL",
+      "entity": "",
+      "component": "",
+      "value": 4687.5,
+      "unit": "J"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

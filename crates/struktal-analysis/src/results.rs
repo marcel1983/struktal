@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 4;
+pub const RESULTS_SCHEMA_VERSION: u32 = 5;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
@@ -173,7 +173,7 @@ pub struct HingeEvent {
     pub load_factor: f64,
 }
 
-/// Convergence record of a nonlinear static case (decision 0028).
+/// Convergence record of a nonlinear static case (decisions 0028 and 0046).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NonlinearResult {
     /// "none" or "p_delta".
@@ -185,14 +185,36 @@ pub struct NonlinearResult {
     /// iteration, or relative residual of the last material iteration.
     pub relative_change: f64,
     pub converged: bool,
-    /// Equal load increments applied (1 unless material nonlinearity stepped).
+    /// Increments applied (1 unless material nonlinearity stepped).
     #[serde(default = "NonlinearResult::one")]
     pub steps: u32,
+    /// Path control: "load", "displacement" or "arc_length".
+    #[serde(default = "NonlinearResult::default_control")]
+    pub control: String,
+    /// Final factor multiplying the case reference load vector (1 for load
+    /// control and P-Delta/tension-compression-only cases).
+    #[serde(default = "NonlinearResult::one_f64")]
+    pub load_factor: f64,
+    /// Final prescribed displacement for displacement control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controlled_displacement: Option<f64>,
+    /// Arc length of the next step after the last accepted one under
+    /// arc-length control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_step_length: Option<f64>,
 }
 
 impl NonlinearResult {
     fn one() -> u32 {
         1
+    }
+
+    fn one_f64() -> f64 {
+        1.0
+    }
+
+    fn default_control() -> String {
+        "load".into()
     }
 }
 

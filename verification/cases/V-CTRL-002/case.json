@@ -1,0 +1,63 @@
+{
+  "case_id": "V-CTRL-002",
+  "title": "Cylindrical arc-length on a softening fiber bar: post-peak limit point against the closed form",
+  "feature_ids": [
+    "F12-005",
+    "F12-001",
+    "F08-004"
+  ],
+  "model": "model.json",
+  "model_sha256": "483787d919eca1dd868ea25a7d3ba248984f0caa68cdeab5e17dc646a696c9f9",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Bilinear kinematic-hardening/softening fiber bar (b = -0.05) with one OOFEM CALM cylindrical arc-length increment",
+    "derivation": [
+      "post-yield slope k_post = b E A / L = -5000000 N/m; equilibrium lambda(u) = (Fy + k_post (u - uy))/P_ref",
+      "arc-length constraint ||\u0394u||^2 + (psi P_ref \u0394lambda)^2 = dL^2 with psi = 1e-08, dL = 0.02",
+      "the quadratic in u has one root above uy (the forward post-peak branch); its equilibrium point gives u and lambda",
+      "u = 0.0199336041562 m, lambda = 0.325663958438, internal force = 162831.979219 N"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.01993360415615689,
+      "unit": "m"
+    },
+    {
+      "result": "nonlinear_load_factor",
+      "case": "NL",
+      "entity": "",
+      "component": "",
+      "value": 0.3256639584384311,
+      "unit": "1"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "NL",
+      "entity": "1",
+      "component": "FX",
+      "value": -162831.97921921554,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "NL",
+      "entity": "BAR",
+      "component": "P",
+      "value": 162831.97921921554,
+      "unit": "N",
+      "rel": 0.5
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

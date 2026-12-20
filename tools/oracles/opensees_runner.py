@@ -274,7 +274,7 @@ def solve_case(m, loads):
             for s_ in slaves:
                 ops.equalDOF(master, s_, *dofs)
 
-    ops.timeSeries("Constant", 1)
+    ops.timeSeries("Linear", 1)
     ops.pattern("Plain", 1, 1)
     for name, vals in joint_loads.items():
         ops.load(tags[name], *vals)
@@ -307,9 +307,37 @@ def solve_case(m, loads):
         nsteps = 1
     elif m.get("_material"):
         steps = max(1, int(m.get("_steps", 1)))
-        ops.integrator("LoadControl", 1.0 / steps)
-        ops.algorithm("Newton")
+        control = m.get("_control") or {"type": "Load"}
+        if control.get("type") == "Displacement":
+            # OpenSees DisplacementControl needs its predictor tangent; with a
+            # perfectly plastic plateau the current tangent vanishes, so ask
+            # for the initial tangent (DisplacementControl.cpp `-initial`).
+            ops.algorithm("ModifiedNewton", "-initial")
+        else:
+            ops.algorithm("Newton")
         ops.test("NormDispIncr", 1e-10, 100)
+        if control.get("type") == "Displacement":
+            j = m["by_joint"][control["joint"]]
+            dof = ["UX", "UY", "UZ", "RX", "RY", "RZ"].index(control["component"]) + 1
+            ops.integrator("DisplacementControl", tags[j["name"]], dof, control["target"] / steps, "-initial")
+        elif control.get("type") == "ArcLength":
+            # OpenSees ArcLength constrains ||du||^2 + (alpha dlambda)^2 = s^2
+            # (ArcLength.cpp: dLambda = sqrt(s^2/(dUhat.dUhat + alpha^2))).
+            # Struktal CALM weights the load increment by psi ||f_ref||, so
+            # alpha = psi ||f_ref||. The reference norm here is the nodal load
+            # vector; span loads would need an equivalent-load assembly.
+            spans = [sp for fr in loads["frames"].values() for sp in
+                     fr["uniform"] + fr["points"] + fr["segments"] + fr["moments"] + fr["moment_segments"]]
+            if any(abs(v) > 0.0 for sp in loads["frames"].values() for v in sp["uniform"]) or any(
+                    sp["points"] or sp["segments"] or sp["moments"] or sp["moment_segments"]
+                    for sp in loads["frames"].values()):
+                raise Unsupported("arc-length reference norm with span loads is not translated to OpenSees")
+            del spans
+            joint_norm = math.sqrt(sum(v * v for vals in loads["joints"].values() for v in vals))
+            alpha = float(control.get("psi", 0.0)) * joint_norm
+            ops.integrator("ArcLength", control["step_length"], alpha)
+        else:
+            ops.integrator("LoadControl", 1.0 / steps)
         nsteps = steps
     else:
         ops.integrator("LoadControl", 1.0)

@@ -1,0 +1,134 @@
+{
+  "schema_version": 16,
+  "title": "V-CTRL-002 arc-length softening bar",
+  "units": {
+    "force": "N",
+    "length": "m"
+  },
+  "materials": [
+    {
+      "name": "S",
+      "e": 200000000000.0,
+      "nu": 0.3,
+      "unit_weight": 0.0,
+      "nonlinear": {
+        "kind": "Bilinear",
+        "yield_stress": 250000000.0,
+        "hardening": -0.05
+      }
+    }
+  ],
+  "sections": [
+    {
+      "name": "B",
+      "material": "S",
+      "j": 1e-06,
+      "fibers": [
+        {
+          "area": 0.00025,
+          "y": -0.02,
+          "z": -0.02
+        },
+        {
+          "area": 0.00025,
+          "y": -0.02,
+          "z": 0.02
+        },
+        {
+          "area": 0.00025,
+          "y": 0.02,
+          "z": -0.02
+        },
+        {
+          "area": 0.00025,
+          "y": 0.02,
+          "z": 0.02
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "name": "1",
+      "x": 0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "2",
+      "x": 2.0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "name": "BAR",
+      "i": "1",
+      "j": "2",
+      "section": "B"
+    }
+  ],
+  "load_patterns": [
+    {
+      "name": "P"
+    }
+  ],
+  "joint_loads": [
+    {
+      "pattern": "P",
+      "joint": "2",
+      "values": [
+        500000.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frame_loads": [],
+  "load_cases": [
+    {
+      "type": "NonlinearStatic",
+      "name": "NL",
+      "loads": [
+        {
+          "pattern": "P",
+          "scale": 1.0
+        }
+      ],
+      "geometric": "None",
+      "steps": 1,
+      "max_iterations": 50,
+      "tolerance": 1e-11,
+      "control": {
+        "type": "ArcLength",
+        "psi": 1e-08,
+        "step_length": 0.02,
+        "initial_step_length": 0.02,
+        "min_step_length": 0.0,
+        "required_iterations": 3,
+        "max_restarts": 4
+      }
+    }
+  ],
+  "combinations": []
+}

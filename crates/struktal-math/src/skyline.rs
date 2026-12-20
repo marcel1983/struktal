@@ -48,14 +48,14 @@ pub fn capabilities() -> BackendCapabilities {
         name: "skyline-ldlt",
         version: "0.1.0",
         pure_rust: true,
-        matrix_classes: vec![MatrixClass::Spd],
-        pivoting: "none",
-        singularity_detection: "zero pivots of the diagonally scaled matrix (|d| <= 1e-10); count is a numerical estimate of nullity",
-        inertia: "counts of positive/negative/zero pivots; exact by Sylvester's law only when no zero pivot occurs",
+        matrix_classes: vec![MatrixClass::Spd, MatrixClass::SymmetricIndefinite, MatrixClass::GeneralUnsymmetric],
+        pivoting: "none (skyline LDLT, SPD); partial row pivoting (dense LU reference fallback, indefinite/unsymmetric)",
+        singularity_detection: "SPD: zero pivots of the diagonally scaled matrix (|d| <= 1e-10); reference LU: row-equilibrated pivots (|p| <= 1e-10)",
+        inertia: "SPD: counts of positive/negative/zero pivots, exact by Sylvester's law only when no zero pivot occurs; reference LU: not exact (exact=false)",
         multiple_rhs: true,
         index_type: "u32 in CSC, usize in profile",
         memory_estimate_before_factorization: true,
-        ordering: "reverse Cuthill-McKee",
+        ordering: "reverse Cuthill-McKee (SPD); dense row order with partial pivoting (reference LU)",
         threads: 1,
     }
 }
@@ -75,7 +75,9 @@ pub enum SolverError {
         required_bytes: usize,
         budget_bytes: usize,
     },
-    /// Zero pivots (indices in the caller's numbering).
+    /// Zero pivots (indices in the caller's numbering). Empty when the LU
+    /// fallback detected singularity through its scaled residual probe
+    /// without identifying a pivot index.
     Singular {
         zero_pivots: Vec<usize>,
         inertia: Inertia,
@@ -136,18 +138,36 @@ pub struct FactorDiagnostics {
 }
 
 #[derive(Debug, Clone)]
+enum SkylineInner {
+    Profile {
+        /// perm[new] = old
+        perm: Vec<usize>,
+        /// Symmetric scaling factors in original numbering.
+        scale: Vec<f64>,
+        /// First row of each column in the permuted matrix.
+        first: Vec<usize>,
+        /// Start of each column in `data`; column j holds rows first[j]..=j.
+        start: Vec<usize>,
+        /// Off-diagonal entries hold Lᵀ, diagonal entries hold D.
+        data: Vec<f64>,
+    },
+    /// Dense reference LU with row equilibration and partial pivoting for
+    /// symmetric indefinite and general unsymmetric reference solves.
+    Dense {
+        n: usize,
+        /// Row-major combined L/U factors.
+        lu: Vec<f64>,
+        /// Row equilibration factors: rows are divided by their largest entry.
+        row_scale: Vec<f64>,
+        /// perm[k] is the original row at factor row k.
+        perm: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct SkylineFactor {
     n: usize,
-    /// perm[new] = old
-    perm: Vec<usize>,
-    /// Symmetric scaling factors in original numbering.
-    scale: Vec<f64>,
-    /// First row of each column in the permuted matrix.
-    first: Vec<usize>,
-    /// Start of each column in `data`; column j holds rows first[j]..=j.
-    start: Vec<usize>,
-    /// Off-diagonal entries hold Lᵀ, diagonal entries hold D.
-    data: Vec<f64>,
+    inner: SkylineInner,
     pub diagnostics: FactorDiagnostics,
 }
 
@@ -175,8 +195,14 @@ fn factorize_impl(
     budget_bytes: usize,
     psd_eps: Option<f64>,
 ) -> Result<(SkylineFactor, Vec<usize>), SolverError> {
-    if class != MatrixClass::Spd {
-        return Err(SolverError::UnsupportedBackend { class, backend: "skyline-ldlt" });
+    match class {
+        MatrixClass::Spd => {}
+        MatrixClass::SymmetricIndefinite | MatrixClass::GeneralUnsymmetric => {
+            return factorize_dense(a, class, budget_bytes).map(|f| (f, Vec::new()));
+        }
+        MatrixClass::ComplexSymmetric => {
+            return Err(SolverError::UnsupportedBackend { class, backend: "skyline-ldlt" });
+        }
     }
     if !a.all_finite() {
         return Err(SolverError::NonFinite);
@@ -301,11 +327,7 @@ fn factorize_impl(
     Ok((
         SkylineFactor {
             n,
-            perm,
-            scale,
-            first,
-            start,
-            data,
+            inner: SkylineInner::Profile { perm, scale, first, start, data },
             diagnostics: FactorDiagnostics {
                 n,
                 nnz_input: a.nnz(),
@@ -320,6 +342,108 @@ fn factorize_impl(
     ))
 }
 
+/// Dense reference LU with row equilibration and partial pivoting, used only
+/// for the non-SPD classes of the reference backend. It keeps the same
+/// memory-budget check before allocating (n² entries) and returns `Singular`
+/// when a scaled pivot is at or below [`PIVOT_TOL`].
+fn factorize_dense(a: &Csc, class: MatrixClass, budget_bytes: usize) -> Result<SkylineFactor, SolverError> {
+    if !a.all_finite() {
+        return Err(SolverError::NonFinite);
+    }
+    if class == MatrixClass::SymmetricIndefinite {
+        let sym_err = a.symmetry_error();
+        if sym_err > 1e-12 {
+            return Err(SolverError::NotSymmetric { relative_error: sym_err });
+        }
+    }
+    let n = a.n;
+    let factor_bytes = n
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
+        .and_then(|v| v.checked_add(3usize.saturating_mul(n).checked_mul(std::mem::size_of::<usize>())?))
+        .ok_or(SolverError::ResourceExceeded { required_bytes: usize::MAX, budget_bytes })?;
+    if factor_bytes > budget_bytes {
+        return Err(SolverError::ResourceExceeded { required_bytes: factor_bytes, budget_bytes });
+    }
+    let mut lu = vec![
+        0.0f64;
+        n.checked_mul(n)
+            .ok_or(SolverError::ResourceExceeded { required_bytes: usize::MAX, budget_bytes })?
+    ];
+    for c in 0..n {
+        for (r, v) in a.column(c) {
+            lu[r * n + c] = v;
+        }
+    }
+    let mut row_scale = vec![1.0f64; n];
+    for r in 0..n {
+        let m = (0..n).map(|c| lu[r * n + c].abs()).fold(0.0_f64, f64::max);
+        if m > 0.0 {
+            row_scale[r] = 1.0 / m;
+            for c in 0..n {
+                lu[r * n + c] *= row_scale[r];
+            }
+        }
+    }
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut min_pivot = f64::INFINITY;
+    let mut max_pivot = 0.0_f64;
+    for k in 0..n {
+        let mut p = k;
+        let mut best = lu[k * n + k].abs();
+        for i in k + 1..n {
+            let v = lu[i * n + k].abs();
+            if v > best {
+                best = v;
+                p = i;
+            }
+        }
+        if !best.is_finite() {
+            return Err(SolverError::NonFinite);
+        }
+        if best <= PIVOT_TOL {
+            return Err(SolverError::Singular {
+                zero_pivots: Vec::new(),
+                inertia: Inertia { positive: 0, negative: 0, zero: 1, exact: false },
+            });
+        }
+        if p != k {
+            for c in 0..n {
+                lu.swap(k * n + c, p * n + c);
+            }
+            perm.swap(k, p);
+        }
+        let pivot = lu[k * n + k];
+        min_pivot = min_pivot.min(pivot.abs());
+        max_pivot = max_pivot.max(pivot.abs());
+        for i in k + 1..n {
+            let factor = lu[i * n + k] / pivot;
+            lu[i * n + k] = factor;
+            if factor != 0.0 {
+                for j in k + 1..n {
+                    lu[i * n + j] -= factor * lu[k * n + j];
+                }
+            }
+        }
+    }
+    let positive = (0..n).filter(|&i| lu[i * n + i] > 0.0).count();
+    let negative = n.saturating_sub(positive);
+    let inertia = Inertia { positive, negative, zero: 0, exact: false };
+    Ok(SkylineFactor {
+        n,
+        inner: SkylineInner::Dense { n, lu, row_scale, perm },
+        diagnostics: FactorDiagnostics {
+            n,
+            nnz_input: a.nnz(),
+            profile_entries: n.saturating_mul(n),
+            factor_bytes,
+            min_scaled_pivot: if n == 0 { 0.0 } else { min_pivot },
+            max_scaled_pivot: max_pivot,
+            inertia,
+        },
+    })
+}
+
 impl SkylineFactor {
     pub fn dim(&self) -> usize {
         self.n
@@ -327,32 +451,61 @@ impl SkylineFactor {
 
     /// Solves A x = b for one right-hand side (original numbering).
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
-        let n = self.n;
-        // Off-diagonal part of column j: rows first[j]..j, i.e. l_kj = L[j][k].
-        let col = |j: usize| &self.data[self.start[j]..self.start[j + 1] - 1];
-        let diag = |j: usize| self.data[self.start[j + 1] - 1];
-        // y = S P b
-        let mut y: Vec<f64> = (0..n).map(|k| b[self.perm[k]] * self.scale[self.perm[k]]).collect();
-        // L z = y
-        for j in 0..n {
-            let s: f64 = col(j).iter().zip(&y[self.first[j]..j]).map(|(l, yk)| l * yk).sum();
-            y[j] -= s;
-        }
-        for (j, yj) in y.iter_mut().enumerate() {
-            *yj /= diag(j);
-        }
-        // Lᵀ x = z
-        for j in (0..n).rev() {
-            let xj = y[j];
-            for (yk, l) in y[self.first[j]..j].iter_mut().zip(col(j)) {
-                *yk -= l * xj;
+        match &self.inner {
+            SkylineInner::Profile { perm, scale, first, start, data } => {
+                let n = self.n;
+                // Off-diagonal part of column j: rows first[j]..j, i.e. l_kj = L[j][k].
+                let col = |j: usize| &data[start[j]..start[j + 1] - 1];
+                let diag = |j: usize| data[start[j + 1] - 1];
+                // y = S P b
+                let mut y: Vec<f64> = (0..n).map(|k| b[perm[k]] * scale[perm[k]]).collect();
+                // L z = y
+                for j in 0..n {
+                    let s: f64 = col(j).iter().zip(&y[first[j]..j]).map(|(l, yk)| l * yk).sum();
+                    y[j] -= s;
+                }
+                for (j, yj) in y.iter_mut().enumerate() {
+                    *yj /= diag(j);
+                }
+                // Lᵀ x = z
+                for j in (0..n).rev() {
+                    let xj = y[j];
+                    for (yk, l) in y[first[j]..j].iter_mut().zip(col(j)) {
+                        *yk -= l * xj;
+                    }
+                }
+                let mut x = vec![0.0; n];
+                for (k, &old) in perm.iter().enumerate() {
+                    x[old] = y[k] * scale[old];
+                }
+                x
+            }
+            SkylineInner::Dense { n, lu, row_scale, perm } => {
+                let n = *n;
+                let mut y = vec![0.0; n];
+                for k in 0..n {
+                    let old = perm[k];
+                    y[k] = b[old] * row_scale[old];
+                }
+                // Unit lower triangular solve.
+                for i in 0..n {
+                    let mut s = y[i];
+                    for j in 0..i {
+                        s -= lu[i * n + j] * y[j];
+                    }
+                    y[i] = s;
+                }
+                // Upper triangular solve.
+                for i in (0..n).rev() {
+                    let mut s = y[i];
+                    for j in i + 1..n {
+                        s -= lu[i * n + j] * y[j];
+                    }
+                    y[i] = s / lu[i * n + i];
+                }
+                y
             }
         }
-        let mut x = vec![0.0; n];
-        for (k, &old) in self.perm.iter().enumerate() {
-            x[old] = y[k] * self.scale[old];
-        }
-        x
     }
 
     pub fn solve_many(&self, rhs: &[Vec<f64>]) -> Vec<Vec<f64>> {
@@ -440,11 +593,38 @@ mod tests {
     }
 
     #[test]
-    fn other_classes_unsupported() {
-        let a = dense(&[&[1.0]]);
-        for c in [MatrixClass::SymmetricIndefinite, MatrixClass::GeneralUnsymmetric, MatrixClass::ComplexSymmetric] {
-            assert!(matches!(factorize(&a, c, 1 << 20), Err(SolverError::UnsupportedBackend { .. })));
-        }
+    fn indefinite_and_unsymmetric_solve_reference() {
+        let a = dense(&[&[2.0, 0.0], &[0.0, -3.0]]);
+        let f = factorize(&a, MatrixClass::SymmetricIndefinite, 1 << 20).expect("indefinite");
+        let x = f.solve(&[2.0, -6.0]);
+        assert!((x[0] - 1.0).abs() < 1e-14 && (x[1] - 2.0).abs() < 1e-14, "{x:?}");
+        assert!(!f.diagnostics.inertia.exact);
+
+        let p = 5.0e5;
+        let u = dense(&[&[0.0, -p], &[1.0, 0.0]]);
+        let f = factorize(&u, MatrixClass::GeneralUnsymmetric, 1 << 20).expect("unsymmetric");
+        let x = f.solve(&[2.5e5, 0.01]);
+        assert!((x[0] - 0.01).abs() < 1e-16, "{x:?}");
+        assert!((x[1] + 0.5).abs() < 1e-16, "{x:?}");
+        assert!(relative_residual(&u, &x, &[2.5e5, 0.01]) < 1e-14);
+
+        let m = dense(&[&[1e-8, 1.0], &[1.0, 1.0]]);
+        let x = factorize(&m, MatrixClass::GeneralUnsymmetric, 1 << 20).expect("pivot").solve(&[1.0, 2.0]);
+        assert!(relative_residual(&m, &x, &[1.0, 2.0]) < 1e-12);
+
+        assert!(matches!(
+            factorize(&dense(&[&[1.0]]), MatrixClass::ComplexSymmetric, 1 << 20),
+            Err(SolverError::UnsupportedBackend { .. })
+        ));
+        assert!(matches!(
+            factorize(&dense(&[&[2.0, 1.0], &[0.0, 2.0]]), MatrixClass::SymmetricIndefinite, 1 << 20),
+            Err(SolverError::NotSymmetric { .. })
+        ));
+        assert!(matches!(factorize(&a, MatrixClass::GeneralUnsymmetric, 8), Err(SolverError::ResourceExceeded { .. })));
+        assert!(matches!(
+            factorize(&dense(&[&[1.0, 2.0], &[2.0, 4.0]]), MatrixClass::GeneralUnsymmetric, 1 << 20),
+            Err(SolverError::Singular { .. })
+        ));
     }
 
     #[test]

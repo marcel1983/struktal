@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v15.
+//! Canonical physical model, schema v16.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -43,7 +43,13 @@ use crate::units::{Dim, UnitSystem};
 /// `Pushover` load cases (decision 0045, ported from PyNiteFEA). Older files
 /// have neither and migrate unchanged; carrying them in an older version is
 /// rejected.
-pub const SCHEMA_VERSION: u32 = 15;
+/// v16 (2026-12-20): nonlinear static control modes (`control` on
+/// `NonlinearStatic`: load, displacement and cylindrical arc-length, OOFEM
+/// `nlinearstatic`/`nrsolver`/`calmls`, decision 0046). Older files have no
+/// `control` and migrate with load control; carrying it in an older version is
+/// rejected. `Bilinear.hardening` also admits negative values (linear
+/// softening, in (-1, 1)).
+pub const SCHEMA_VERSION: u32 = 16;
 
 pub type Name = String;
 
@@ -116,7 +122,8 @@ pub struct Material {
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum UniaxialLaw {
     /// Bilinear kinematic hardening (Steel01-like): initial modulus E, yield
-    /// stress and post-yield tangent ratio b = Et/E in [0, 1).
+    /// stress and post-yield tangent ratio b = Et/E in (-1, 1). Zero is
+    /// elastic-perfectly plastic; negative is linear softening (decision 0046).
     Bilinear { yield_stress: f64, hardening: f64 },
     /// Elastic-perfectly plastic: yields at `yield_stress` and keeps the
     /// stress there under further strain in the same direction.
@@ -697,6 +704,105 @@ pub enum GeometricNonlinearity {
     PDelta,
 }
 
+/// One of the six global joint components, in the model's result naming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DofComponent {
+    #[serde(rename = "UX")]
+    Ux,
+    #[serde(rename = "UY")]
+    Uy,
+    #[serde(rename = "UZ")]
+    Uz,
+    #[serde(rename = "RX")]
+    Rx,
+    #[serde(rename = "RY")]
+    Ry,
+    #[serde(rename = "RZ")]
+    Rz,
+}
+
+impl DofComponent {
+    pub fn index(self) -> usize {
+        match self {
+            DofComponent::Ux => 0,
+            DofComponent::Uy => 1,
+            DofComponent::Uz => 2,
+            DofComponent::Rx => 3,
+            DofComponent::Ry => 4,
+            DofComponent::Rz => 5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DofComponent::Ux => "UX",
+            DofComponent::Uy => "UY",
+            DofComponent::Uz => "UZ",
+            DofComponent::Rx => "RX",
+            DofComponent::Ry => "RY",
+            DofComponent::Rz => "RZ",
+        }
+    }
+}
+
+/// Path control for a nonlinear static case (decision 0046, based on OOFEM
+/// `nlinearstatic.C`, `nrsolver` and `calmls`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum NonlinearControl {
+    /// Equal load increments from 0 to the full reference load, `λ = k/steps`.
+    /// This is the behaviour of models before schema v16 and the default.
+    #[default]
+    Load,
+    /// Direct displacement control: in each of `steps` increments the total
+    /// displacement of the named free component is prescribed to
+    /// `k/steps * target`, and the load factor `λ` is solved.
+    Displacement { joint: Name, component: DofComponent, target: f64 },
+    /// Cylindrical arc-length control (OOFEM CALM): each accepted increment
+    /// satisfies `||Δu||² + (psi ||f_ref|| Δλ)² = ΔL²` around the previous
+    /// equilibrium point, where `f_ref` is the reduced reference load vector.
+    ArcLength {
+        /// Weight of the load-factor term; units length/force in the model's
+        /// declared units (0 reduces the constraint to a displacement sphere).
+        #[serde(default = "NonlinearControl::default_psi")]
+        psi: f64,
+        /// Maximum arc length, in the model's length units.
+        step_length: f64,
+        /// Initial arc length; defaults to `step_length`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_step_length: Option<f64>,
+        /// Minimum arc length allowed when a step is cut back; 0 allows any.
+        #[serde(default)]
+        min_step_length: f64,
+        /// Iteration count the step-length adaptation aims for (OOFEM
+        /// `reqiterations`, default 3, at least 1).
+        #[serde(default = "NonlinearControl::default_required_iterations")]
+        required_iterations: u32,
+        /// Number of restarts with a quarter step length when a step fails to
+        /// converge (OOFEM `maxrestarts`, default 4).
+        #[serde(default = "NonlinearControl::default_max_restarts")]
+        max_restarts: u32,
+    },
+}
+
+impl NonlinearControl {
+    fn default_psi() -> f64 {
+        1.0
+    }
+
+    fn default_required_iterations() -> u32 {
+        3
+    }
+
+    fn default_max_restarts() -> u32 {
+        4
+    }
+
+    fn is_load(control: &Self) -> bool {
+        matches!(control, NonlinearControl::Load)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum LoadCase {
@@ -716,10 +822,14 @@ pub enum LoadCase {
         max_iterations: u32,
         #[serde(default = "LoadCase::default_tolerance")]
         tolerance: f64,
-        /// Equal load increments for material nonlinearity with fiber
-        /// sections (decision 0029); 1 applies the full load in one step.
+        /// Equal increments of the path (load steps, displacement increments
+        /// or arc-length increments; decisions 0029 and 0046); 1 applies the
+        /// full load in one step under load control.
         #[serde(default = "LoadCase::one_step")]
         steps: u32,
+        /// Path control; omitted or `Load` is the historical load stepping.
+        #[serde(default, skip_serializing_if = "NonlinearControl::is_load")]
+        control: NonlinearControl,
     },
     /// Adaptive pushover analysis with concentrated plastic hinges (decision
     /// 0045, ported from PyNiteFEA). `preload` is applied in full; `push` is
@@ -853,9 +963,27 @@ impl Model {
                 law.scale_stress(u.factor(Dim::STRESS));
             }
         }
+        let force_factor = u.factor(Dim::FORCE);
         for c in &mut m.load_cases {
-            if let LoadCase::ResponseSpectrum { scale, .. } = c {
-                *scale *= l;
+            match c {
+                LoadCase::ResponseSpectrum { scale, .. } => *scale *= l,
+                LoadCase::NonlinearStatic { control, .. } => match control {
+                    NonlinearControl::Displacement { component, target, .. } => {
+                        if component.index() < 3 {
+                            *target *= l;
+                        }
+                    }
+                    NonlinearControl::ArcLength { psi, step_length, initial_step_length, min_step_length, .. } => {
+                        *psi *= l / force_factor;
+                        *step_length *= l;
+                        if let Some(s) = initial_step_length {
+                            *s *= l;
+                        }
+                        *min_step_length *= l;
+                    }
+                    NonlinearControl::Load => {}
+                },
+                _ => {}
             }
         }
         for s in &mut m.sections {

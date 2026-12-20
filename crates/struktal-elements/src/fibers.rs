@@ -35,8 +35,9 @@ pub struct FiberState {
 /// OOFEM `isoasymm1d` asymmetric elastic law (decision 0032).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FiberMaterial {
-    /// Bilinear kinematic hardening; `hardening` is Et/E in [0, 1). Zero is
-    /// elastic-perfectly plastic; `fy = inf` is linear elastic.
+    /// Bilinear kinematic hardening; `hardening` is Et/E in (-1, 1). Zero is
+    /// elastic-perfectly plastic, negative is linear softening (decision
+    /// 0046); `fy = inf` is linear elastic.
     Bilinear { e: f64, fy: f64, hardening: f64 },
     /// OOFEM `isoasymm1d` (LGPL-2.1-or-later): different moduli in tension and
     /// compression, smooth transition `0.5*(Et-Ec)*ln(cosh(m eps))/m` and
@@ -80,7 +81,9 @@ impl FiberMaterial {
             FiberMaterial::Bilinear { e, fy, hardening } => {
                 let ep = committed.plastic_strain;
                 let sigma_trial = e * (strain - ep);
-                let h = if hardening > 0.0 { hardening * e / (1.0 - hardening) } else { 0.0 };
+                // Kinematic hardening modulus h = b E/(1-b), valid for b in
+                // (-1, 1): h = 0 is perfect plasticity and b < 0 softens.
+                let h = hardening * e / (1.0 - hardening);
                 let eta = sigma_trial - h * ep;
                 if eta.abs() <= fy {
                     return MaterialPoint { stress: sigma_trial, tangent: e, state: committed };
@@ -356,6 +359,24 @@ mod tests {
         let compression = mat.response(-0.001, FiberState::default());
         assert!(tension.tangent > compression.tangent);
         assert!(tension.stress > -compression.stress);
+    }
+
+    #[test]
+    fn negative_hardening_softens_with_the_expected_tangent() {
+        let (e, fy, b) = (200e9, 250e6, -0.05);
+        let mat = FiberMaterial::Bilinear { e, fy, hardening: b };
+        let ey = fy / e;
+        let beyond = mat.response(2.0 * ey, FiberState::default());
+        close(beyond.stress, fy + b * e * ey, 1e-4);
+        close(beyond.tangent, b * e, 1e-3);
+        assert!(beyond.tangent < 0.0);
+        let bigger = mat.response(3.0 * ey, FiberState::default());
+        close(bigger.stress, fy + b * e * 2.0 * ey, 1e-4);
+        assert!(bigger.stress < beyond.stress);
+        // Unloading from the softened state is elastic.
+        let unloaded = mat.response(1.5 * ey, beyond.state);
+        close(unloaded.stress, beyond.stress - 0.5 * e * ey, 1e-2 * fy);
+        close(unloaded.tangent, e, 1e-6);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Informe de compatibilidad — perfil sap2000-ultimate-27.1.0-target
 
-Fecha: 2026-12-19. Motor struktal 0.1.0, licencia AGPL-3.0 (decisión 0026). **Estado del perfil: specified_not_verified.** Plan para alcanzar a OpenSees en `docs/plan-opensees.md`; plan no lineal detallado en `docs/plan-no-lineal.md`; comparativa con OpenSees en `docs/comparativa-no-lineal.md`.
+Fecha: 2026-12-20. Motor struktal 0.1.0, licencia AGPL-3.0 (decisión 0026). **Estado del perfil: specified_not_verified.** Plan para alcanzar a OpenSees en `docs/plan-opensees.md`; plan no lineal detallado en `docs/plan-no-lineal.md`; comparativa con OpenSees en `docs/comparativa-no-lineal.md`.
 
 Se ha ejecutado SAP2000 una vez, el 2026-11-15, para contrastar el **camino estático lineal** con tres modelos escritos a mano (11 casos, 276 valores, sin diferencias; constancia en `verification/oracle/2026-11-15-campana-sap2000.md`). Ningún requisito pasa a `verified_sap`: la campaña no cubre cada contrato, y no se afirma compatibilidad con SAP2000 más allá de lo que esa constancia dice. Los contrastes con archivos reales del usuario no cambian estados.
 
@@ -10,14 +10,14 @@ Denominador: 126 requisitos atómicos, 20 familias.
 
 | Estado global | Requisitos |
 |---|---|
-| verified_independent | 38 |
+| verified_independent | 39 |
 | implemented | 3 |
 | partial | 21 |
 | specified | 62 |
-| blocked | 2 |
+| blocked | 1 |
 | verified_sap | 0 |
 
-Cobertura verificada independientemente: 38/126 (30 %). Cobertura contrastada con SAP2000: 0/126 (0 %) como requisitos, con 11 comparaciones de casos (276 valores) sobre 3 modelos como evidencia parcial del camino estático. El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
+Cobertura verificada independientemente: 39/126 (31 %). Cobertura contrastada con SAP2000: 0/126 (0 %) como requisitos, con 11 comparaciones de casos (276 valores) sobre 3 modelos como evidencia parcial del camino estático. El inventario crecerá en P00; el porcentaje bajará cuando se añadan requisitos descubiertos, y eso es lo esperado.
 
 ## Lo que la campaña del 2026-11-15 establece
 
@@ -34,22 +34,23 @@ Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, 
 ## Lo que existe (subconjunto H0/H1 parcial)
 
 - Pórtico 3D lineal con deformación por cortante (Timoshenko) cuando la sección tiene áreas de cortante, Euler–Bernoulli si son 0; liberaciones de extremo y fijación parcial (decisión 0008); offsets rígidos vectoriales (decisión 0010); diafragmas, body y equal por eliminación exacta (decisión 0011); resortes de nudo y desplazamientos impuestos (decisión 0012): barras, apoyos, cargas nodales, uniformes, trapezoidales y parciales, puntuales, momentos en vano (decisión 0014) y peso propio; casos lineales, combinaciones de suma lineal y envolventes con término gobernante (decisión 0016).
-- Backend por defecto `faer-sparse-ldlt` (decisión 0005); `skyline-ldlt` como referencia.
+- Backend por defecto `faer-sparse-ldlt` (decisión 0005): LDLT para matrices SPD y LU disperso con pivoteo parcial por filas, equilibrado y COLAMD para matrices indefinidas/no simétricas (decisión 0046); `skyline-ldlt` como referencia, con LU denso de referencia para las clases no SPD.
 - Diagnóstico de mecanismo con vectores del espacio nulo verificados: nulidad exacta cuando hay hueco espectral, modos con DOF dominantes y nudos afectados (decisión 0006); rechazo explícito de clases de matriz no admitidas.
 - CLI con manifiesto, hash de snapshot y estados por caso.
-- Láminas de 3 y 4 nudos para losas y muros, con taladro sin rigidez ficticia (decisiones 0019 y 0021); mallado de áreas para el análisis (decisión 0038); secciones de área laminadas con `A` y `D` sin acoplamiento `b` (decisión 0039); áreas planas y axisimétricas con 2 GDL por nudo (decisiones 0040 y 0041, esquema v15); núcleo de sólido de 8 nudos aún sin ensamblar; láminas alabeadas rechazadas por encima del 0,1 % (decisión 0043).
+- Láminas de 3 y 4 nudos para losas y muros, con taladro sin rigidez ficticia (decisiones 0019 y 0021); mallado de áreas para el análisis (decisión 0038); secciones de área laminadas con `A` y `D` sin acoplamiento `b` (decisión 0039); áreas planas y axisimétricas con 2 GDL por nudo (decisiones 0040 y 0041, esquema v16); núcleo de sólido de 8 nudos aún sin ensamblar; láminas alabeadas rechazadas por encima del 0,1 % (decisión 0043).
 - Masas concentradas, fuente de masa con elementos, masas añadidas y patrones, modos propios y espectro de respuesta con CQC y SRSS (decisiones 0020 y 0022).
 - Carga sísmica automática por coeficiente de usuario: `W` con los nudos libres en la dirección y excentricidad accidental por diafragmas (decisiones 0024 y 0044); funciones de norma tabuladas leídas como curva dada.
 - Barras «solo carga», sin rigidez ni masa, desde secciones S2K con modificadores de rigidez nulos (decisión 0042).
 - Mecanismos que las liberaciones dejan con solo redondeo en la diagonal, detectados aparte del control de pivotes (decisión 0025).
 - Estático no lineal con P-Delta en barras: rigidez geométrica consistente de Hermite, iteración hasta converger, límite físico por pérdida de definición positiva y equilibrio en geometría deformada (decisión 0028, fase 1 del plan no lineal).
-- Materiales uniaxiales no lineales (bilineal con endurecimiento cinemático y elastoplástico perfecto) en secciones de fibra homogéneas, con elemento de barra Euler–Bernoulli en desplazamientos, Newton con pasos de carga y estado confirmado por fibra (decisión 0029, fase 2 parcial del plan no lineal); ley asimétrica elástica portada de OOFEM `isoasymm1d` (decisión 0032, V-MAT-001). Faltan hormigón, leyes histéricas, control por desplazamiento/arco, P-Delta combinado, liberaciones en fibras no lineales, secciones mixtas, grandes desplazamientos, historia temporal, enlaces no lineales y láminas/sólidos no lineales.
+- Materiales uniaxiales no lineales (`Bilinear` con endurecimiento cinemático o ablandamiento lineal —`hardening` en `(-1,1)`— y `ElasticPerfectlyPlastic`) en secciones de fibra homogéneas, con elemento de barra Euler–Bernoulli en desplazamientos, Newton con pasos de carga, control directo por desplazamiento y longitud de arco cilíndrica CALM y estado confirmado por fibra (decisiones 0029 y 0046, fase 2 parcial del plan no lineal); ley asimétrica elástica portada de OOFEM `isoasymm1d` (decisión 0032, V-MAT-001). Los sistemas aumentados de control y las tangentes indefinidas se resuelven con LU disperso en faer y LU denso de referencia en skyline (decisión 0046, F08-004); los diafragmas siguen por eliminación exacta. Faltan hormigón, leyes histéricas, búsqueda de línea/variantes de Newton, control en P-Delta y en el pushover concentrado, P-Delta combinado, liberaciones en fibras no lineales, secciones mixtas, grandes desplazamientos, historia temporal, enlaces no lineales y láminas/sólidos no lineales.
 - Barras solo tracción / solo compresión (F04-009, decisión 0031, portado de PyNiteFEA MIT): conjunto activo iterativo en estática no lineal y P-Delta, con V-TC-001 y coincidencia exacta con PyNiteFEA 3.3.0.
 - Secciones generales con `i33`, `i22` o `j` nulos (decisión 0033): V-ZERO-001 con un pórtico 2D de I22 = J = 0 y grados fuera del plano restringidos; cargas de vano en un plano sin rigidez devuelven reacciones nulas sin NaN.
 - Mallado de áreas para el análisis (decisión 0038): `auto_mesh {m, n}` sustituye el objeto por `m × n` sub-áreas (o `n²` triángulos), reutiliza nudos y conserva la resultante de la carga.
 - Áreas planas y axisimétricas con 2 GDL por nudo (decisiones 0040 y 0041): `behavior: "Plane"` es tensión plana en un plano paralelo a uno global y `behavior: "Axisymmetric"` revuelve la sección meridiana alrededor del eje z con peso `2π r` (sin espesor); validación de planos, mezclas, cargas fuera de plano, radio, orden y centrífuga; resultados como tensiones; las fuerzas generalizadas de nudos axisimétricos quedan fuera de las resultantes globales. Casos V-PLANE-001 (solución exacta), V-AXI-001 (Lamé) y V-AXI-002 (disco).
-- Rótulas plásticas concentradas y pushover adaptativo (F12-002/F12-005 parcial, decisión 0045, portados de PyNiteFEA MIT): `sections[].plastic` con interacción P-M-M y `LoadCase::Pushover` por control de carga con pasos adaptativos; V-PUSH-001 contra la superficie cerrada y coincidencia `match` con PyNiteFEA 3.3.0 (factor de colapso y estado final). Sin P-Delta en pushover, sin control por desplazamiento/arco, sin áreas/fibras/T-C/liberaciones/offsets/load_only; `oracle_pending` SAP2000.
-- Banco de 82 casos, 81 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
+- Rótulas plásticas concentradas y pushover adaptativo (F12-002/F12-005 parcial, decisión 0045, portados de PyNiteFEA MIT): `sections[].plastic` con interacción P-M-M y `LoadCase::Pushover` por control de carga con pasos adaptativos; V-PUSH-001 contra la superficie cerrada y coincidencia `match` con PyNiteFEA 3.3.0 (factor de colapso y estado final). El control por desplazamiento y longitud de arco está disponible en `NonlinearStatic` con materiales/fibras (V-CTRL-001/002, decisión 0046), no en este `Pushover`; sin P-Delta en pushover, sin áreas/fibras/T-C/liberaciones/offsets/load_only en pushover; `oracle_pending` SAP2000.
+- Control por desplazamiento y longitud de arco (decisión 0046, esquema v16, resultados v5): `NonlinearControl` (`Load`, `Displacement`, `ArcLength` CALM con `psi`, longitudes inicial/mínima/máxima, iteraciones requeridas y reinicios); sistemas aumentados de Newton no simétricos con LU en ambos backends, adaptación de longitud y reinicios como OOFEM; `Bilinear` admite ablandamiento lineal. V-CTRL-001 (meseta elastoplástica con control por desplazamiento) y V-CTRL-002 (punto límite de ablandamiento con arco) pasan con ambos backends y coinciden con OpenSeesPy 3.8 (`match`, 23 valores).
+- Banco de 84 casos, 83 analíticos y 1 contra valores publicados, todos pasan con ambos backends (rtol 1e-8, o la que fija cada caso).
 
 ## Discrepancias y riesgos conocidos frente a SAP2000
 
@@ -76,16 +77,15 @@ Lo que **no** establece: láminas, modos, espectros, combinaciones no lineales, 
 | Intercambio S2K/OAPI | Lector S2K estricto de barras y áreas, con su malla de análisis, fuente de masa, modos, espectros, sismo por coeficiente y secciones sin rigidez como barras solo carga (decisiones 0018, 0021, 0022, 0024, 0034, 0042 y 0044): un caso que no puede representar es un problema y solo se deja fuera con `--allow-partial`, declarándolo; **contrastado con SAP2000 en estático lineal** (11 casos), sin probar con una malla o un espectro completos reales; sin escritura ni OAPI. |
 | Recuento de modos de mecanismo | Exacto con hueco espectral; por encima de ~10⁵ ecuaciones puede quedar como cota inferior (F08-007, decisión 0006). Formato de aviso de SAP2000 no comparado. |
 | P-Delta | Implementado solo en barras (F08-005, decisión 0028): rigidez geométrica de Hermite con axil medio, sin láminas, sin combinaciones y sin grandes desplazamientos. Frente a OpenSees `PDelta` la convergencia con la malla es O(h⁴) frente a O(h²); Struktal detecta la pérdida de definición positiva en la carga crítica y OpenSees devuelve números. `oracle_pending` frente a SAP2000. |
-| Materiales no lineales y fibras | Fase 2 parcial (decisiones 0029 y 0032): Bilinear, ElasticPerfectlyPlastic y AsymmetricElastic (OOFEM isoasymm1d) en secciones de fibra homogéneas, barras Euler–Bernoulli con Newton y pasos de carga; `steps` solo con `geometric: None`; sin hormigón, histéresis, secciones mixtas, control de desplazamiento/arco ni S2K; `oracle_pending` frente a SAP2000. Coincide con OpenSees `Steel01` + `section Fiber` + `dispBeamColumn` en V-NL-001/002. |
-| Rótulas plásticas y pushover | Parcial (decisión 0045): rótulas concentradas en extremos con `sections[].plastic` y superficie P-M-M `SteelSection.Phi/G` (PyNiteFEA) en `LoadCase::Pushover` adaptativo por control de carga; sin control por desplazamiento/arco, sin P-Delta en pushover, sin ciclos/histéresis, sin áreas/fibras/T-C/liberaciones/offsets/load_only; `oracle_pending` SAP2000. V-PUSH-001 coincide con PyNiteFEA 3.3.0. |
+| Materiales no lineales y fibras | Fase 2 parcial (decisiones 0029, 0032 y 0046): `Bilinear` (endurecimiento o ablandamiento lineal), `ElasticPerfectlyPlastic` y `AsymmetricElastic` (OOFEM isoasymm1d) en secciones de fibra homogéneas, barras Euler–Bernoulli con Newton y control de carga/desplazamiento/arco; `steps` y control solo con `geometric: None`; sin control en P-Delta ni en pushover concentrado, sin búsqueda de línea/variantes de Newton, sin hormigón, histéresis, secciones mixtas ni S2K; `oracle_pending` frente a SAP2000. Coincide con OpenSees `Steel01` + `section Fiber` + `dispBeamColumn` en V-NL-001/002 y con `DisplacementControl`/`ArcLength` en V-CTRL-001/002. |
+| Rótulas plásticas y pushover | Parcial (decisión 0045): rótulas concentradas en extremos con `sections[].plastic` y superficie P-M-M `SteelSection.Phi/G` (PyNiteFEA) en `LoadCase::Pushover` adaptativo por control de carga; sin control por desplazamiento/arco en ese `Pushover` (sí en `NonlinearStatic`, decisión 0046), sin P-Delta en pushover, sin ciclos/histéresis, sin áreas/fibras/T-C/liberaciones/offsets/load_only; `oracle_pending` SAP2000. V-PUSH-001 coincide con PyNiteFEA 3.3.0. |
 | Barras T/C | Implementado (decisión 0031): solo barras, en estática no lineal y P-Delta; sin resortes T/C, sin combinaciones ni materiales de fibra combinados; PyNiteFEA como segunda opinión; `oracle_pending` SAP2000. |
-| Alcance no lineal | Fases 1 y 2 parciales de `docs/plan-no-lineal.md` más barras T/C y pushover con rótulas concentradas: sin leyes de hormigón/histéresis, control por desplazamiento/arco, grandes desplazamientos, pandeo, enlaces no lineales, historia temporal, láminas/sólidos no lineales, etapas ni análisis avanzados. No iguala a OpenSees. |
+| Alcance no lineal | Fases 1 y 2 parciales de `docs/plan-no-lineal.md` más barras T/C y pushover con rótulas concentradas: sin leyes de hormigón/histéresis, búsqueda de línea/variantes de Newton, control en P-Delta/pushover concentrado, grandes desplazamientos, pandeo, enlaces no lineales, historia temporal, láminas/sólidos no lineales, etapas ni análisis avanzados. No iguala a OpenSees. |
 
 ## Bloqueos
 
 - `oracle_pending` en la mayoría de los casos: la campaña del 2026-11-15 cubre 11 casos estáticos de 3 modelos, no el resto.
 - **Build exacto de SAP2000: no se define por ahora** (decisión del mantenedor, 2026-11-16). La campaña queda como evidencia no reproducible en su fecha; cuando se decida, basta con Help → About y actualizar la constancia.
-- F08-004: el backend actual no resuelve matrices indefinidas.
 - F19-009: no hay ruta independiente documentada para leer `.sdb`.
 
 ## Dónde están las capturas

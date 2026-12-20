@@ -3,7 +3,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use std::time::Instant;
-use struktal_core::{Combination, FrameLoadKind, GeometricNonlinearity, LoadCase, LoadDirection, Snapshot};
+use struktal_core::{
+    Combination, FrameLoadKind, GeometricNonlinearity, LoadCase, LoadDirection, NonlinearControl, Snapshot,
+};
 use struktal_elements::fibers::{self, FiberMaterial, FiberPoint, FiberState};
 use struktal_elements::frame3d::{self, LinearSegment, LocalSpanLoads, Mat12, SectionProps, Vec3};
 use struktal_elements::plasticity::{self, PLASTIC_TOL, SteelYield};
@@ -1192,6 +1194,669 @@ fn run_tc_case(
 
 fn norm2(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+struct MaterialEval {
+    f_int_red: Vec<f64>,
+    k_t: struktal_math::Csc,
+    trial_states: Vec<Option<Vec<FiberState>>>,
+    fiber_ends: Vec<Option<[f64; 12]>>,
+}
+
+fn initial_fiber_states(frames: &[FrameData]) -> Vec<Option<Vec<FiberState>>> {
+    frames
+        .iter()
+        .map(|fd| fd.fiber.as_ref().map(|ff| vec![FiberState::default(); fibers::fiber_state_len(ff.fibers.len())]))
+        .collect()
+}
+
+fn commit_trial_states(committed: &mut [Option<Vec<FiberState>>], trial: &mut [Option<Vec<FiberState>>]) {
+    for (slot, ts) in committed.iter_mut().zip(trial.iter_mut()) {
+        if let Some(state) = ts.take() {
+            *slot = Some(state);
+        }
+    }
+}
+
+/// Evaluates internal forces, tangent stiffness and trial fiber states at a
+/// free displacement vector for the material nonlinearity path (decision 0029).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_material(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    linear_fst: &[FrameStiffness],
+    area_data: &[AreaData],
+    committed: &[Option<Vec<FiberState>>],
+    x: &[f64],
+    manifest: &mut Manifest,
+) -> Result<MaterialEval, String> {
+    let m = &s.model;
+    let ndof = 6 * m.joints.len();
+    let u_full = map.expand(x);
+    let mut f_int_full = vec![0.0; ndof];
+    let mut fst_iter = linear_fst.to_vec();
+    let mut trial_states: Vec<Option<Vec<FiberState>>> = vec![None; frames.len()];
+    let mut fiber_ends: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
+    for (f, fd) in frames.iter().enumerate() {
+        let ue: [f64; 12] = fd.dofs.map(|d| u_full[d]);
+        let ul = frame3d::mat_vec(&fd.t, &ue);
+        if let Some(ff) = &fd.fiber {
+            let resp = fibers::fiber_element_response(
+                fd.length,
+                ff.material,
+                ff.g,
+                ff.j,
+                &ff.fibers,
+                committed[f].as_ref().expect("fiber state"),
+                &ul,
+            );
+            let fg = frame3d::mat_t_vec(&fd.t, &resp.end_forces);
+            for (k, &d) in fd.dofs.iter().enumerate() {
+                f_int_full[d] += fg[k];
+            }
+            fst_iter[f] = FrameStiffness { k_local: resp.tangent, cond: None, k_node: resp.tangent };
+            trial_states[f] = Some(resp.trial_states);
+            fiber_ends[f] = Some(resp.end_forces);
+        } else {
+            let fs = &linear_fst[f];
+            let fg = frame3d::mat_t_vec(&fd.t, &frame3d::mat_vec(&fs.k_node, &ul));
+            for (k, &d) in fd.dofs.iter().enumerate() {
+                f_int_full[d] += fg[k];
+            }
+        }
+    }
+    for a in area_data {
+        let ue: [f64; 24] = a.dofs.map(|d| u_full[d]);
+        for (row, &d) in a.k_global.iter().zip(&a.dofs) {
+            f_int_full[d] += row.iter().zip(&ue).map(|(k, v)| k * v).sum::<f64>();
+        }
+    }
+    for (j, joint) in m.joints.iter().enumerate() {
+        for (d, &kd) in joint.springs.iter().enumerate() {
+            if kd != 0.0 {
+                f_int_full[6 * j + d] += kd * u_full[6 * j + d];
+            }
+        }
+    }
+    let t_asm = Instant::now();
+    let k_t = assemble_stiffness(s, map, frames, &fst_iter, area_data)?;
+    manifest.timings.assembly_s += t_asm.elapsed().as_secs_f64();
+    Ok(MaterialEval { f_int_red: map.reduce(&f_int_full), k_t, trial_states, fiber_ends })
+}
+
+fn factor_timed(
+    opts: &Options,
+    k: &struktal_math::Csc,
+    class: MatrixClass,
+    manifest: &mut Manifest,
+) -> Result<struktal_math::Factor, SolverError> {
+    let t = Instant::now();
+    let res = struktal_math::factorize(opts.backend, k, class, opts.memory_budget);
+    manifest.timings.factorization_s += t.elapsed().as_secs_f64();
+    res
+}
+
+fn solve_timed(factor: &struktal_math::Factor, rhs: &[f64], manifest: &mut Manifest) -> Vec<f64> {
+    let t = Instant::now();
+    let x = factor.solve(rhs);
+    manifest.timings.solve_s += t.elapsed().as_secs_f64();
+    x
+}
+
+fn build_bordered(k: &struktal_math::Csc, col: &[f64], row: &[f64], bottom: f64) -> Result<struktal_math::Csc, String> {
+    let n = k.n;
+    let mut tb = TripletBuilder::new(n + 1).map_err(|e| e.to_string())?;
+    for c in 0..n {
+        for (r, v) in k.column(c) {
+            if v != 0.0 {
+                tb.add(r, c, v).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    for i in 0..n {
+        if col.get(i).is_some_and(|v| *v != 0.0) {
+            tb.add(i, n, col[i]).map_err(|e| e.to_string())?;
+        }
+        if row.get(i).is_some_and(|v| *v != 0.0) {
+            tb.add(n, i, row[i]).map_err(|e| e.to_string())?;
+        }
+    }
+    if bottom != 0.0 {
+        tb.add(n, n, bottom).map_err(|e| e.to_string())?;
+    }
+    Ok(tb.to_csc())
+}
+
+struct ControlOutcome {
+    u: Vec<f64>,
+    fiber_ends: Vec<Option<[f64; 12]>>,
+    residual_relative: f64,
+    iterations: u32,
+    external_work: f64,
+    load_factor: f64,
+    controlled_displacement: Option<f64>,
+    final_step_length: Option<f64>,
+}
+
+struct MaterialContext<'a> {
+    s: &'a Snapshot,
+    map: &'a DofMap,
+    frames: &'a [FrameData],
+    linear_fst: &'a [FrameStiffness],
+    area_data: &'a [AreaData],
+    opts: &'a Options,
+    name: &'a str,
+    max_iterations: u32,
+    tolerance: f64,
+}
+
+enum ArcTrialFailure {
+    Singular(SolverError),
+    NoConvergence { iterations: u32, residual: f64 },
+    Numerical(String),
+}
+
+struct ArcTrial {
+    x: Vec<f64>,
+    lambda: f64,
+    trial_states: Vec<Option<Vec<FiberState>>>,
+    fiber_ends: Vec<Option<[f64; 12]>>,
+    iterations: u32,
+    residual_relative: f64,
+}
+
+impl MaterialContext<'_> {
+    fn evaluate(
+        &self,
+        committed: &[Option<Vec<FiberState>>],
+        x: &[f64],
+        manifest: &mut Manifest,
+    ) -> Result<MaterialEval, String> {
+        evaluate_material(self.s, self.map, self.frames, self.linear_fst, self.area_data, committed, x, manifest)
+    }
+
+    fn solve_tangent(
+        &self,
+        k: &struktal_math::Csc,
+        rhs: &[f64],
+        manifest: &mut Manifest,
+    ) -> Result<Vec<f64>, SolverError> {
+        match factor_timed(self.opts, k, MatrixClass::Spd, manifest) {
+            Ok(f) => Ok(solve_timed(&f, rhs, manifest)),
+            Err(SolverError::NotPositiveDefinite { .. } | SolverError::Singular { .. }) => {
+                let f = factor_timed(self.opts, k, MatrixClass::SymmetricIndefinite, manifest)?;
+                Ok(solve_timed(&f, rhs, manifest))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn failed(&self, c: Completion, p: PhysicalStatus, msg: String) -> CaseResult {
+        failed_case(self.name, "nonlinear_static", c, p, vec![msg])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arc_length_trial(
+        &self,
+        committed: &[Option<Vec<FiberState>>],
+        x0: &[f64],
+        lambda0: f64,
+        prev_inc: &Option<(Vec<f64>, f64)>,
+        delta_l: f64,
+        psi2: f64,
+        f_ref: &[f64],
+        f2: f64,
+        manifest: &mut Manifest,
+    ) -> Result<ArcTrial, ArcTrialFailure> {
+        let n = self.map.n;
+        let f_ref_norm = f2.sqrt();
+        let eval0 = self.evaluate(committed, x0, manifest).map_err(ArcTrialFailure::Numerical)?;
+        let (pred_dx, pred_dlam) = match self.solve_tangent(&eval0.k_t, f_ref, manifest) {
+            Ok(du) => {
+                if du.iter().any(|v| !v.is_finite()) {
+                    return Err(ArcTrialFailure::Numerical(
+                        "arc-length predictor produced a non-finite direction".into(),
+                    ));
+                }
+                let p = (dot_vec(&du, &du) + psi2 * f2).sqrt();
+                if p.is_finite() && p > 0.0 {
+                    let sign = match prev_inc {
+                        Some((prev_du, prev_dl)) => {
+                            if dot_vec(prev_du, &du) + psi2 * f2 * prev_dl >= 0.0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        }
+                        None => {
+                            if dot_vec(&du, f_ref) >= 0.0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        }
+                    };
+                    let dlam = sign * delta_l / p;
+                    let dx: Vec<f64> = du.iter().map(|v| dlam * v).collect();
+                    (dx, dlam)
+                } else {
+                    match prev_inc {
+                        Some((prev_du, prev_dl)) => {
+                            let norm_prev = (dot_vec(prev_du, prev_du) + psi2 * f2 * prev_dl * prev_dl).sqrt();
+                            if norm_prev > 0.0 {
+                                let sc = delta_l / norm_prev;
+                                (prev_du.iter().map(|v| sc * v).collect(), prev_dl * sc)
+                            } else {
+                                return Err(ArcTrialFailure::Numerical(
+                                    "arc-length predictor has no usable direction".into(),
+                                ));
+                            }
+                        }
+                        None => {
+                            return Err(ArcTrialFailure::Numerical(
+                                "arc-length predictor is zero at the first step".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(
+                err @ (SolverError::NotPositiveDefinite { .. }
+                | SolverError::Singular { .. }
+                | SolverError::UnsupportedBackend { .. }),
+            ) => {
+                if let Some((prev_du, prev_dl)) = prev_inc {
+                    let norm_prev = (dot_vec(prev_du, prev_du) + psi2 * f2 * prev_dl * prev_dl).sqrt();
+                    if norm_prev > 0.0 {
+                        let sc = delta_l / norm_prev;
+                        (prev_du.iter().map(|v| sc * v).collect(), prev_dl * sc)
+                    } else {
+                        return Err(ArcTrialFailure::Singular(err));
+                    }
+                } else {
+                    return Err(ArcTrialFailure::Singular(err));
+                }
+            }
+            Err(other) => {
+                return Err(ArcTrialFailure::Numerical(format!("arc-length tangent factorization failed: {other}")));
+            }
+        };
+        let mut x = x0.to_vec();
+        for (xi, d) in x.iter_mut().zip(&pred_dx) {
+            *xi += d;
+        }
+        let mut lambda = lambda0 + pred_dlam;
+        let mut iters = 0u32;
+        loop {
+            let eval = self.evaluate(committed, &x, manifest).map_err(ArcTrialFailure::Numerical)?;
+            let r: Vec<f64> = (0..n).map(|i| lambda * f_ref[i] - eval.f_int_red[i]).collect();
+            let scale = (lambda.abs() * f_ref_norm).max(norm2(&eval.f_int_red)).max(f64::MIN_POSITIVE);
+            let rel = norm2(&r) / scale;
+            let d: Vec<f64> = x.iter().zip(x0.iter()).map(|(a, b)| a - b).collect();
+            let dl = lambda - lambda0;
+            let d2 = dot_vec(&d, &d);
+            let load_term = psi2 * f2 * dl * dl;
+            let g = d2 + load_term - delta_l * delta_l;
+            let g_scale = (delta_l * delta_l + d2 + load_term).max(f64::MIN_POSITIVE);
+            let g_rel = g.abs() / g_scale;
+            if iters >= 1 && rel <= self.tolerance && g_rel <= self.tolerance {
+                return Ok(ArcTrial {
+                    x,
+                    lambda,
+                    trial_states: eval.trial_states,
+                    fiber_ends: eval.fiber_ends,
+                    iterations: iters,
+                    residual_relative: rel,
+                });
+            }
+            if iters >= self.max_iterations {
+                return Err(ArcTrialFailure::NoConvergence { iterations: iters, residual: rel });
+            }
+            if !rel.is_finite() || rel > 1e10 {
+                return Err(ArcTrialFailure::NoConvergence { iterations: iters, residual: rel });
+            }
+            let row: Vec<f64> = d.iter().map(|v| 2.0 * v).collect();
+            let col: Vec<f64> = f_ref.iter().map(|v| -v).collect();
+            let bottom = 2.0 * psi2 * f2 * dl;
+            let aug = build_bordered(&eval.k_t, &col, &row, bottom).map_err(ArcTrialFailure::Numerical)?;
+            let mut rhs = vec![0.0; n + 1];
+            rhs[..n].copy_from_slice(&r);
+            rhs[n] = -g;
+            let factor = match factor_timed(self.opts, &aug, MatrixClass::GeneralUnsymmetric, manifest) {
+                Ok(f) => f,
+                Err(
+                    err @ (SolverError::NotPositiveDefinite { .. }
+                    | SolverError::Singular { .. }
+                    | SolverError::UnsupportedBackend { .. }),
+                ) => {
+                    return Err(ArcTrialFailure::Singular(err));
+                }
+                Err(other) => {
+                    return Err(ArcTrialFailure::Numerical(format!(
+                        "arc-length control factorization failed: {other}"
+                    )));
+                }
+            };
+            let sol = solve_timed(&factor, &rhs, manifest);
+            iters += 1;
+            if sol.iter().any(|v| !v.is_finite()) {
+                return Err(ArcTrialFailure::Numerical("arc-length control produced a non-finite increment".into()));
+            }
+            for (xi, d) in x.iter_mut().zip(&sol[..n]) {
+                *xi += d;
+            }
+            lambda += sol[n];
+            if x.iter().any(|v| !v.is_finite()) || !lambda.is_finite() {
+                return Err(ArcTrialFailure::Numerical("arc-length control produced non-finite state values".into()));
+            }
+        }
+    }
+}
+
+/// Path-controlled nonlinear static analysis for material/fiber models
+/// (decision 0046): direct displacement control and cylindrical arc-length
+/// (OOFEM `nrsolver`/`calmls`), with an indefinite/unsymmetric backend for the
+/// bordered Newton systems.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn run_controlled_case(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    linear_fst: &[FrameStiffness],
+    area_data: &[AreaData],
+    cl: &CaseLoads,
+    opts: &Options,
+    name: &str,
+    max_iterations: u32,
+    tolerance: f64,
+    steps: u32,
+    control: &NonlinearControl,
+    manifest: &mut Manifest,
+) -> Result<ControlOutcome, CaseResult> {
+    let ndof = 6 * s.model.joints.len();
+    let f_ext_full = cl.f_full.clone();
+    let f_ref_red = map.reduce(&f_ext_full);
+    let f_ref_norm2 = dot_vec(&f_ref_red, &f_ref_red);
+    let ctx = MaterialContext { s, map, frames, linear_fst, area_data, opts, name, max_iterations, tolerance };
+    if map.n == 0 {
+        return Err(ctx.failed(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            format!("nonlinear static ({name}): path control needs at least one free degree of freedom"),
+        ));
+    }
+    if f_ref_norm2 <= 0.0 || !f_ref_norm2.is_finite() {
+        return Err(ctx.failed(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            format!("nonlinear static ({name}): path control needs a non-zero finite reference load vector"),
+        ));
+    }
+    match control {
+        NonlinearControl::Load => Err(ctx.failed(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            "load control is handled by the load-stepping path".into(),
+        )),
+        NonlinearControl::Displacement { joint, component, target } => {
+            let Some(&j) = s.joint_index.get(joint) else {
+                return Err(ctx.failed(
+                    Completion::Error,
+                    PhysicalStatus::Indeterminate,
+                    format!("displacement control: unknown joint '{joint}'"),
+                ));
+            };
+            let g = 6 * j + component.index();
+            let eq_c = map.eq[g];
+            if eq_c == usize::MAX {
+                return Err(ctx.failed(
+                    Completion::Error,
+                    PhysicalStatus::Indeterminate,
+                    format!(
+                        "displacement control: {} of joint '{joint}' is restrained or tied and cannot be controlled",
+                        component.name()
+                    ),
+                ));
+            }
+            let f_ref_norm = f_ref_norm2.sqrt();
+            let mut committed = initial_fiber_states(frames);
+            let mut x = vec![0.0; map.n];
+            let mut lambda = 0.0_f64;
+            let mut prev_u = vec![0.0; ndof];
+            let mut prev_lambda = 0.0_f64;
+            let mut external_work = 0.0_f64;
+            let mut total_iters = 0u32;
+            let mut final_res = 1.0_f64;
+            let mut final_ends: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
+            let target_scale = target.abs().max(f64::MIN_POSITIVE);
+            for step in 1..=steps {
+                let target_k = target * f64::from(step) / f64::from(steps);
+                let mut converged = false;
+                let mut last_rel = f64::INFINITY;
+                for _ in 0..max_iterations {
+                    let eval = ctx
+                        .evaluate(&committed, &x, manifest)
+                        .map_err(|msg| ctx.failed(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+                    let r: Vec<f64> = (0..map.n).map(|i| lambda * f_ref_red[i] - eval.f_int_red[i]).collect();
+                    let scale = (lambda.abs() * f_ref_norm).max(norm2(&eval.f_int_red)).max(f64::MIN_POSITIVE);
+                    let rel = norm2(&r) / scale;
+                    let g = target_k - x[eq_c];
+                    let g_rel = g.abs() / target_scale;
+                    last_rel = rel;
+                    if rel <= tolerance && g_rel <= tolerance {
+                        let mut eval = eval;
+                        commit_trial_states(&mut committed, &mut eval.trial_states);
+                        final_ends = eval.fiber_ends;
+                        final_res = rel;
+                        converged = true;
+                        break;
+                    }
+                    let mut row = vec![0.0; map.n];
+                    row[eq_c] = 1.0;
+                    let col: Vec<f64> = f_ref_red.iter().map(|v| -v).collect();
+                    let aug = build_bordered(&eval.k_t, &col, &row, 0.0)
+                        .map_err(|msg| ctx.failed(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+                    let mut rhs = vec![0.0; map.n + 1];
+                    rhs[..map.n].copy_from_slice(&r);
+                    rhs[map.n] = g;
+                    let factor = match factor_timed(opts, &aug, MatrixClass::GeneralUnsymmetric, manifest) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            let (c, p, msg) = match &err {
+                                SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. } => (
+                                    Completion::Partial,
+                                    PhysicalStatus::PhysicalLimit,
+                                    format!(
+                                        "displacement control: control system is singular at step {step}/{steps} ({err}):                                          limit point or mechanism"
+                                    ),
+                                ),
+                                other => (
+                                    Completion::Error,
+                                    PhysicalStatus::Indeterminate,
+                                    format!(
+                                        "displacement control: factorization failed at step {step}/{steps}: {other}"
+                                    ),
+                                ),
+                            };
+                            return Err(ctx.failed(c, p, msg));
+                        }
+                    };
+                    let sol = solve_timed(&factor, &rhs, manifest);
+                    total_iters += 1;
+                    if sol.iter().any(|v| !v.is_finite()) {
+                        return Err(ctx.failed(
+                            Completion::Error,
+                            PhysicalStatus::NumericalNonConvergence,
+                            format!("displacement control: non-finite increment at step {step}/{steps}"),
+                        ));
+                    }
+                    for (xi, d) in x.iter_mut().zip(&sol[..map.n]) {
+                        *xi += d;
+                    }
+                    lambda += sol[map.n];
+                    if !lambda.is_finite() {
+                        return Err(ctx.failed(
+                            Completion::Error,
+                            PhysicalStatus::NumericalNonConvergence,
+                            format!("displacement control: non-finite load factor at step {step}/{steps}"),
+                        ));
+                    }
+                }
+                if !converged {
+                    return Err(ctx.failed(
+                        Completion::Error,
+                        PhysicalStatus::NumericalNonConvergence,
+                        format!(
+                            "displacement control: step {step}/{steps} did not converge in {max_iterations} iteration(s):                              relative residual {last_rel:e}, tolerance {tolerance:e}"
+                        ),
+                    ));
+                }
+                let u_full = map.expand(&x);
+                let du: Vec<f64> = u_full.iter().zip(&prev_u).map(|(a, b)| a - b).collect();
+                external_work += 0.5 * (prev_lambda + lambda) * dot_vec(&f_ext_full, &du);
+                prev_u = u_full;
+                prev_lambda = lambda;
+            }
+            let u = map.expand(&x);
+            Ok(ControlOutcome {
+                u,
+                fiber_ends: final_ends,
+                residual_relative: final_res,
+                iterations: total_iters,
+                external_work,
+                load_factor: lambda,
+                controlled_displacement: Some(x[eq_c]),
+                final_step_length: None,
+            })
+        }
+        NonlinearControl::ArcLength {
+            psi,
+            step_length,
+            initial_step_length,
+            min_step_length,
+            required_iterations,
+            max_restarts,
+        } => {
+            let psi2 = psi * psi;
+            let f2 = f_ref_norm2;
+            let mut committed = initial_fiber_states(frames);
+            let mut x = vec![0.0; map.n];
+            let mut lambda = 0.0_f64;
+            let mut prev_u = vec![0.0; ndof];
+            let mut prev_lambda = 0.0_f64;
+            let mut prev_inc: Option<(Vec<f64>, f64)> = None;
+            let mut external_work = 0.0_f64;
+            let mut total_iters = 0u32;
+            let mut delta_l = initial_step_length.unwrap_or(*step_length);
+            let mut final_ends: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
+            let mut final_res = 1.0_f64;
+            for step in 1..=steps {
+                let x0 = x.clone();
+                let lambda0 = lambda;
+                let mut restarts = 0u32;
+                loop {
+                    let trial = ctx
+                        .arc_length_trial(&committed, &x0, lambda0, &prev_inc, delta_l, psi2, &f_ref_red, f2, manifest);
+                    match trial {
+                        Ok(t) => {
+                            let ArcTrial {
+                                x: x_new,
+                                lambda: lambda_new,
+                                mut trial_states,
+                                fiber_ends,
+                                iterations,
+                                residual_relative,
+                            } = t;
+                            commit_trial_states(&mut committed, &mut trial_states);
+                            x = x_new;
+                            lambda = lambda_new;
+                            final_ends = fiber_ends;
+                            final_res = residual_relative;
+                            total_iters += iterations;
+                            let d_new: Vec<f64> = x.iter().zip(&x0).map(|(a, b)| a - b).collect();
+                            prev_inc = Some((d_new, lambda - lambda0));
+                            let u_full = map.expand(&x);
+                            let du: Vec<f64> = u_full.iter().zip(&prev_u).map(|(a, b)| a - b).collect();
+                            external_work += 0.5 * (prev_lambda + lambda) * dot_vec(&f_ext_full, &du);
+                            prev_u = u_full;
+                            prev_lambda = lambda;
+                            let req = f64::from(*required_iterations);
+                            let it = f64::from(iterations.max(1));
+                            delta_l = if it > req { delta_l * req / it } else { delta_l * (req / it).sqrt().sqrt() };
+                            if *min_step_length > 0.0 && delta_l < *min_step_length {
+                                delta_l = *min_step_length;
+                            }
+                            if delta_l > *step_length {
+                                delta_l = *step_length;
+                            }
+                            if !delta_l.is_finite() || delta_l <= 0.0 {
+                                return Err(ctx.failed(
+                                    Completion::Error,
+                                    PhysicalStatus::Indeterminate,
+                                    format!("arc-length control: invalid adjusted step length {delta_l:e}"),
+                                ));
+                            }
+                            break;
+                        }
+                        Err(ArcTrialFailure::Singular(err)) => {
+                            restarts += 1;
+                            if restarts > *max_restarts {
+                                return Err(ctx.failed(
+                                    Completion::Partial,
+                                    PhysicalStatus::PhysicalLimit,
+                                    format!(
+                                        "arc-length control: control matrix is singular at step {step}/{steps} ({err}):                                          limit point or bifurcation"
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(ArcTrialFailure::NoConvergence { iterations, residual }) => {
+                            restarts += 1;
+                            if restarts > *max_restarts {
+                                return Err(ctx.failed(
+                                    Completion::Error,
+                                    PhysicalStatus::NumericalNonConvergence,
+                                    format!(
+                                        "arc-length control: step {step}/{steps} did not converge in {iterations}                                          iteration(s) after {max_restarts} restart(s): relative residual {residual:e},                                          tolerance {tolerance:e}"
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(ArcTrialFailure::Numerical(msg)) => {
+                            return Err(ctx.failed(
+                                Completion::Error,
+                                PhysicalStatus::NumericalNonConvergence,
+                                format!("arc-length control at step {step}/{steps}: {msg}"),
+                            ));
+                        }
+                    }
+                    delta_l *= 0.25;
+                    if *min_step_length > 0.0 && delta_l < *min_step_length {
+                        delta_l = *min_step_length;
+                    }
+                    if !delta_l.is_finite() || delta_l <= 0.0 {
+                        return Err(ctx.failed(
+                            Completion::Error,
+                            PhysicalStatus::NumericalNonConvergence,
+                            format!("arc-length control: step {step}/{steps} shrank to zero step length"),
+                        ));
+                    }
+                }
+            }
+            let u = map.expand(&x);
+            Ok(ControlOutcome {
+                u,
+                fiber_ends: final_ends,
+                residual_relative: final_res,
+                iterations: total_iters,
+                external_work,
+                load_factor: lambda,
+                controlled_displacement: None,
+                final_step_length: Some(delta_l),
+            })
+        }
+    }
 }
 
 struct MaterialOutcome {
@@ -2493,8 +3158,8 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         }
         let (name, loads, nonlinear_opts) = match case {
             LoadCase::LinearStatic { name, loads } => (name, loads, None),
-            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps } => {
-                (name, loads, Some((*geometric, *max_iterations, *tolerance, *steps)))
+            LoadCase::NonlinearStatic { name, loads, geometric, max_iterations, tolerance, steps, control } => {
+                (name, loads, Some((*geometric, *max_iterations, *tolerance, *steps, control)))
             }
             LoadCase::Modal { name, modes } => {
                 let cr = dynamics::modal_case(name, *modes as usize, s, &map, &k, factor.as_ref(), mass.as_ref());
@@ -2554,20 +3219,25 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         let residual: f64;
         let mut u: Vec<f64> = Vec::new();
         let mut work_override: Option<f64> = None;
-        let material_path = matches!(nonlinear_opts, Some((GeometricNonlinearity::None, _, _, _))) && has_fibers;
+        let controlled = nonlinear_opts.is_some_and(|(_, _, _, _, c)| !matches!(c, NonlinearControl::Load));
+        let material_path = nonlinear_opts.is_some_and(|(g, _, _, _, _)| g == GeometricNonlinearity::None)
+            && (has_fibers || controlled);
         let mut used_tc = false;
 
         if material_path {
-            let (_, max_iterations, tolerance, steps) = nonlinear_opts.expect("nonlinear options");
+            let (_, max_iterations, tolerance, steps, control) = nonlinear_opts.expect("nonlinear options");
             if has_tc {
+                let label = match control {
+                    NonlinearControl::Load => "fiber material nonlinearity",
+                    NonlinearControl::Displacement { .. } => "displacement control",
+                    NonlinearControl::ArcLength { .. } => "arc-length control",
+                };
                 out.push(failed_case(
                     name,
                     kind,
                     Completion::Error,
                     PhysicalStatus::Indeterminate,
-                    vec![
-                        "tension/compression-only frames with fiber material nonlinearity are not supported yet".into(),
-                    ],
+                    vec![format!("tension/compression-only frames with {label} are not supported yet")],
                 ));
                 continue;
             }
@@ -2591,41 +3261,98 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 ));
                 continue;
             }
-            let outcome = match run_material_case(
-                s,
-                &map,
-                &frames,
-                &linear_fst,
-                &area_data,
-                &cl,
-                opts,
-                name,
-                max_iterations,
-                tolerance,
-                steps,
-                &mut manifest,
-            ) {
-                Ok(o) => o,
-                Err(cr) => {
-                    out.push(cr);
-                    continue;
-                }
-            };
-            u = outcome.u;
-            residual = outcome.residual_relative;
-            nonlinear_result = Some(NonlinearResult {
-                geometric: "none".into(),
-                iterations: outcome.iterations,
-                relative_change: residual,
-                converged: true,
-                steps,
-            });
-            messages.push(format!(
-                "nonlinear static (material): {steps} load step(s), {} Newton iteration(s), final relative residual {:e}",
-                outcome.iterations, residual
-            ));
-            work_override = Some(outcome.external_work);
-            fiber_ends_for_response = Some(outcome.fiber_ends);
+            if matches!(control, NonlinearControl::Load) {
+                let outcome = match run_material_case(
+                    s,
+                    &map,
+                    &frames,
+                    &linear_fst,
+                    &area_data,
+                    &cl,
+                    opts,
+                    name,
+                    max_iterations,
+                    tolerance,
+                    steps,
+                    &mut manifest,
+                ) {
+                    Ok(o) => o,
+                    Err(cr) => {
+                        out.push(cr);
+                        continue;
+                    }
+                };
+                u = outcome.u;
+                residual = outcome.residual_relative;
+                nonlinear_result = Some(NonlinearResult {
+                    geometric: "none".into(),
+                    iterations: outcome.iterations,
+                    relative_change: residual,
+                    converged: true,
+                    steps,
+                    control: "load".into(),
+                    load_factor: 1.0,
+                    controlled_displacement: None,
+                    final_step_length: None,
+                });
+                messages.push(format!(
+                    "nonlinear static (material): {steps} load step(s), {} Newton iteration(s), final relative residual {:e}",
+                    outcome.iterations, residual
+                ));
+                work_override = Some(outcome.external_work);
+                fiber_ends_for_response = Some(outcome.fiber_ends);
+            } else {
+                let outcome = match run_controlled_case(
+                    s,
+                    &map,
+                    &frames,
+                    &linear_fst,
+                    &area_data,
+                    &cl,
+                    opts,
+                    name,
+                    max_iterations,
+                    tolerance,
+                    steps,
+                    control,
+                    &mut manifest,
+                ) {
+                    Ok(o) => o,
+                    Err(cr) => {
+                        out.push(cr);
+                        continue;
+                    }
+                };
+                let control_name = match control {
+                    NonlinearControl::Displacement { .. } => "displacement",
+                    NonlinearControl::ArcLength { .. } => "arc_length",
+                    NonlinearControl::Load => "load",
+                };
+                // Reactions and checks are for the final applied load factor:
+                // rebuild the case loads scaled by the controlled factor.
+                let scaled: Vec<(usize, f64)> = pats.iter().map(|(p, sc)| (*p, *sc * outcome.load_factor)).collect();
+                cl = build_case_loads(s, &frames, &linear_fst, &area_data, &scaled, &auto_forces);
+                u = outcome.u;
+                residual = outcome.residual_relative;
+                nonlinear_result = Some(NonlinearResult {
+                    geometric: "none".into(),
+                    iterations: outcome.iterations,
+                    relative_change: residual,
+                    converged: true,
+                    steps,
+                    control: control_name.into(),
+                    load_factor: outcome.load_factor,
+                    controlled_displacement: outcome.controlled_displacement,
+                    final_step_length: outcome.final_step_length,
+                });
+                messages.push(format!(
+                    "nonlinear static ({control_name}): {steps} increment(s), {} Newton iteration(s), final relative \
+                     residual {:e}, load factor {:.8}",
+                    outcome.iterations, residual, outcome.load_factor
+                ));
+                work_override = Some(outcome.external_work);
+                fiber_ends_for_response = Some(outcome.fiber_ends);
+            }
         } else {
             let rhs0 = map.reduce(&effective_loads(s, &frames, &linear_fst, &area_data, &cl, &held));
             let t_solve = Instant::now();
@@ -2636,7 +3363,17 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             let mut x = x0;
 
             let mut residual_override: Option<f64> = None;
-            if let Some((geometric, max_iterations, tolerance, _steps)) = nonlinear_opts {
+            if let Some((geometric, max_iterations, tolerance, _steps, control)) = nonlinear_opts {
+                if !matches!(control, NonlinearControl::Load) {
+                    out.push(failed_case(
+                        name,
+                        kind,
+                        Completion::Error,
+                        PhysicalStatus::Indeterminate,
+                        vec!["path control requires geometric None".into()],
+                    ));
+                    continue;
+                }
                 if has_tc {
                     let outcome = match run_tc_case(
                         s,
@@ -2670,6 +3407,10 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                         relative_change: outcome.relative_change,
                         converged: true,
                         steps: 1,
+                        control: "load".into(),
+                        load_factor: 1.0,
+                        controlled_displacement: None,
+                        final_step_length: None,
                     });
                     messages.push(format!(
                         "nonlinear static (tension/compression-only{}): {} active-set iteration(s){}",
@@ -2690,6 +3431,10 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                                 relative_change: 0.0,
                                 converged: true,
                                 steps: 1,
+                                control: "load".into(),
+                                load_factor: 1.0,
+                                controlled_displacement: None,
+                                final_step_length: None,
                             });
                         }
                         GeometricNonlinearity::PDelta => {
@@ -2871,6 +3616,10 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                                 relative_change: last_change,
                                 converged: true,
                                 steps: 1,
+                                control: "load".into(),
+                                load_factor: 1.0,
+                                controlled_displacement: None,
+                                final_step_length: None,
                             });
                         }
                     }
@@ -2894,7 +3643,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work } =
             respond(&fst_case, fiber_ends_for_response.as_deref(), &cl, &u);
 
-        let applied_resultant = if nonlinear_opts.is_some_and(|(g, _, _, _)| g == GeometricNonlinearity::PDelta) {
+        let applied_resultant = if nonlinear_opts.is_some_and(|(g, _, _, _, _)| g == GeometricNonlinearity::PDelta) {
             let geom = geometric_resultant(s, &frames, &linear_fst, &fst_case, &cl, &u);
             std::array::from_fn(|k| cl.resultant[k] - geom[k])
         } else {
@@ -3390,6 +4139,143 @@ mod tests {
                 assert!(p(if case == "T" { "C" } else { "T" }).abs() < 1e-6);
             }
         }
+    }
+
+    fn control_bar_model(law: serde_json::Value, control: serde_json::Value, steps: u32) -> serde_json::Value {
+        let a = 1e-3;
+        serde_json::json!({
+            "schema_version": 16,
+            "materials": [{"name": "S", "e": 2e11, "nu": 0.3, "unit_weight": 0.0, "nonlinear": law}],
+            "sections": [{
+                "name": "B", "material": "S", "j": 1e-6,
+                "fibers": [
+                    {"area": a / 4.0, "y": -0.02, "z": -0.02},
+                    {"area": a / 4.0, "y": 0.02, "z": -0.02},
+                    {"area": a / 4.0, "y": -0.02, "z": 0.02},
+                    {"area": a / 4.0, "y": 0.02, "z": 0.02}
+                ]
+            }],
+            "joints": [
+                {"name": "1", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "2", "x": 2.0, "y": 0.0, "z": 0.0, "restraint": [false, true, true, true, true, true]}
+            ],
+            "frames": [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "2", "values": [500e3, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "load_cases": [{
+                "type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+                "geometric": "None", "steps": steps, "max_iterations": 50, "tolerance": 1e-11,
+                "control": control
+            }]
+        })
+    }
+
+    fn run_control(model: serde_json::Value, backend: Backend) -> RunResult {
+        let s = snapshot(model);
+        run(&s, &Options { stations: 3, backend, ..Default::default() })
+    }
+
+    #[test]
+    fn displacement_control_reaches_the_perfectly_plastic_plateau_on_both_backends() {
+        let law = serde_json::json!({"kind": "ElasticPerfectlyPlastic", "yield_stress": 250e6});
+        let control = serde_json::json!({"type": "Displacement", "joint": "2", "component": "UX", "target": 0.02});
+        for backend in Backend::all() {
+            let r = run_control(control_bar_model(law.clone(), control.clone(), 8), backend);
+            let c = r.cases.first().expect("one case");
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let nr = c.nonlinear.as_ref().expect("nonlinear result");
+            assert_eq!(nr.control, "displacement");
+            assert!((nr.load_factor - 0.5).abs() < 1e-12, "{backend:?}: {}", nr.load_factor);
+            assert_eq!(nr.controlled_displacement, Some(0.02));
+            let tip = c.joints.iter().find(|j| j.joint == "2").expect("2");
+            let base = c.joints.iter().find(|j| j.joint == "1").expect("1");
+            assert!((tip.displacement[0] - 0.02).abs() < 1e-14, "{backend:?}");
+            assert!((base.reaction.expect("r")[0] + 250e3).abs() < 1e-8, "{backend:?}");
+            let checks = c.checks.as_ref().expect("checks");
+            assert!(
+                checks.residual_relative < 1e-12 && checks.equilibrium_force_error < 1e-12,
+                "{backend:?}: {checks:?}"
+            );
+            // Closed form: 0.5 Fy uy + Fy (u - uy).
+            assert!((checks.external_work - 4687.5).abs() < 1e-9, "{backend:?}: {}", checks.external_work);
+        }
+    }
+
+    #[test]
+    fn arc_length_follows_a_softening_bar_past_the_limit_point_on_both_backends() {
+        let law = serde_json::json!({"kind": "Bilinear", "yield_stress": 250e6, "hardening": -0.05});
+        let control = serde_json::json!({
+            "type": "ArcLength", "psi": 1e-8, "step_length": 0.02, "initial_step_length": 0.02,
+            "min_step_length": 0.0, "required_iterations": 3, "max_restarts": 4
+        });
+        let (e, a, l, fy, b): (f64, f64, f64, f64, f64) = (2e11, 1e-3, 2.0, 250e6, -0.05);
+        let uy = fy / e * l;
+        let fy_total = fy * a;
+        let kpost = b * e * a / l;
+        let p: f64 = 500e3;
+        let psi: f64 = 1e-8;
+        let dl: f64 = 0.02;
+        let c1 = kpost / p;
+        let c0 = (fy_total - kpost * uy) / p;
+        let p2 = (psi * p).powi(2);
+        let qa = 1.0 + p2 * c1 * c1;
+        let qb = 2.0 * p2 * c0 * c1;
+        let qc = p2 * c0 * c0 - dl * dl;
+        let u_ref = [
+            (-qb + (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa),
+            (-qb - (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa),
+        ]
+        .into_iter()
+        .find(|&u| u > uy)
+        .expect("post-peak root");
+        let f_ref = fy_total + kpost * (u_ref - uy);
+        let lam_ref = f_ref / p;
+        for backend in Backend::all() {
+            let r = run_control(control_bar_model(law.clone(), control.clone(), 1), backend);
+            let c = r.cases.first().expect("one case");
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let nr = c.nonlinear.as_ref().expect("nonlinear result");
+            assert_eq!(nr.control, "arc_length");
+            assert!(
+                (nr.load_factor - lam_ref).abs() <= 1e-11 * lam_ref,
+                "{backend:?}: {} vs {lam_ref}",
+                nr.load_factor
+            );
+            let tip = c.joints.iter().find(|j| j.joint == "2").expect("2");
+            let base = c.joints.iter().find(|j| j.joint == "1").expect("1");
+            assert!((tip.displacement[0] - u_ref).abs() <= 1e-11 * u_ref, "{backend:?}");
+            assert!((base.reaction.expect("r")[0] + f_ref).abs() <= 1e-6 * f_ref, "{backend:?}");
+            let checks = c.checks.as_ref().expect("checks");
+            assert!(checks.residual_relative < 1e-12 && checks.equilibrium_force_error < 1e-12, "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn arc_length_continues_on_the_perfectly_plastic_plateau_with_a_singular_tangent() {
+        let law = serde_json::json!({"kind": "ElasticPerfectlyPlastic", "yield_stress": 250e6});
+        let control = serde_json::json!({
+            "type": "ArcLength", "psi": 0.0, "step_length": 0.01, "initial_step_length": 0.01,
+            "min_step_length": 0.0, "required_iterations": 3, "max_restarts": 4
+        });
+        for backend in Backend::all() {
+            let r = run_control(control_bar_model(law.clone(), control.clone(), 2), backend);
+            let c = r.cases.first().expect("one case");
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let nr = c.nonlinear.as_ref().expect("nonlinear result");
+            assert!((nr.load_factor - 0.5).abs() < 1e-12, "{backend:?}: {}", nr.load_factor);
+            let tip = c.joints.iter().find(|j| j.joint == "2").expect("2");
+            assert!((tip.displacement[0] - 0.02).abs() < 1e-14, "{backend:?}: {:?}", tip.displacement);
+        }
+    }
+
+    #[test]
+    fn load_control_on_a_softening_bar_stops_at_the_physical_limit() {
+        let law = serde_json::json!({"kind": "Bilinear", "yield_stress": 250e6, "hardening": -0.05});
+        let r = run_model(control_bar_model(law, serde_json::json!({"type": "Load"}), 1));
+        let c = r.cases.first().expect("one case");
+        assert_eq!(c.status.completion(), Completion::Partial);
+        assert_eq!(c.status.physical_status(), PhysicalStatus::PhysicalLimit);
+        assert!(c.messages.iter().any(|m| m.contains("not positive definite")), "{:?}", c.messages);
     }
 
     fn pushover_cantilever(steps: u32) -> serde_json::Value {

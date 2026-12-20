@@ -174,6 +174,17 @@ fn lookup(r: &RunResult, e: &Expected) -> Result<f64, String> {
             let p = c.pushover.as_ref().ok_or_else(|| "case has no pushover result".to_string())?;
             p.stiffness_ratio.ok_or_else(|| "pushover result has no stiffness ratio".into())
         }
+        "nonlinear_load_factor" => {
+            c.nonlinear.as_ref().map(|n| n.load_factor).ok_or_else(|| "case has no nonlinear result".into())
+        }
+        "nonlinear_controlled_displacement" => {
+            let n = c.nonlinear.as_ref().ok_or_else(|| "case has no nonlinear result".to_string())?;
+            n.controlled_displacement.ok_or_else(|| "nonlinear result has no controlled displacement".into())
+        }
+        "nonlinear_final_step_length" => {
+            let n = c.nonlinear.as_ref().ok_or_else(|| "case has no nonlinear result".to_string())?;
+            n.final_step_length.ok_or_else(|| "nonlinear result has no final step length".into())
+        }
         "modal_period" | "modal_mass_ratio" => {
             let modal = c.modal.as_ref().ok_or("case has no modes")?;
             let n: usize = e.entity.parse().map_err(|_| format!("mode number, got '{}'", e.entity))?;

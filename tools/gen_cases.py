@@ -2920,4 +2920,95 @@ write("V-PUSH-001", "Concentrated plastic hinge: cantilever under axial preload 
     exp("joint_reaction", "PO", "A", "MY", -Mcap_po, "N*m"),
 ])
 
+# ---------------------------------------------------------------- path control (decision 0046)
+# A one-degree-of-freedom fiber bar (joint 2 only free in UX): uniform axial
+# strain eps = u/L and four equal fibers, so the internal force is A * sigma(eps).
+# The reference load is P_ref = 500 kN; the load factor is lambda = F_int / P_ref.
+Lc, Ac, fyc = 2.0, 1e-3, 250e6
+fib_ctrl = [{"area": Ac / 4.0, "y": y, "z": z} for y in (-0.02, 0.02) for z in (-0.02, 0.02)]
+Pc = 500_000.0
+Fyc = fyc * Ac
+uyc = fyc / E * Lc
+uc_target = 0.02
+steps_ctrl = 8
+lam_ctrl = Fyc / Pc
+work_ctrl = Fyc * (uc_target - 0.5 * uyc)
+write("V-CTRL-001", "Displacement control of an elastic-perfectly plastic fiber bar: collapse plateau against the closed form",
+      ["F12-005", "F12-001", "F08-004"], model(
+    "V-CTRL-001 displacement control plateau",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_ctrl}], [{"name": "P"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "ElasticPerfectlyPlastic", "yield_stress": fyc}}],
+    joint_loads=[{"pattern": "P", "joint": "2", "values": [Pc, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+            "geometric": "None", "steps": steps_ctrl, "max_iterations": 50, "tolerance": 1e-11,
+            "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": uc_target}}],
+    schema=16,
+), {"kind": "analytical",
+    "source": "Uniaxial elastic-perfectly plastic bar under prescribed tip displacement: yield plateau, closed form",
+    "derivation": [
+        f"yield displacement uy = fy L / E = {uyc:.12g} m; yield force Fy = fy A = {Fyc:.12g} N",
+        f"target u = {uc_target} m in {steps_ctrl} increments; load factor lambda = Fy / P_ref = {lam_ctrl:.12g}",
+        "external work along the equilibrium path: 0.5 Fy uy + Fy (u - uy)",
+        "reaction at the fixed end FX = -Fy; axial force P = +Fy"]}, [
+    exp("joint_displacement", "NL", "2", "UX", uc_target, "m"),
+    exp("nonlinear_load_factor", "NL", "", "", lam_ctrl, "1"),
+    exp("nonlinear_controlled_displacement", "NL", "", "", uc_target, "m"),
+    exp("joint_reaction", "NL", "1", "FX", -Fyc, "N"),
+    exp("frame_station", "NL", "BAR", "P", Fyc, "N", 0.5),
+    exp("external_work", "NL", "", "", work_ctrl, "J"),
+])
+
+# Softening fiber bar (Bilinear with b = -0.05) under one cylindrical
+# arc-length increment from the origin. The equilibrium on the post-peak
+# branch is lambda(u) = (Fy + k_post (u - uy)) / P_ref, and the CALM sphere is
+# u^2 + (psi P_ref lambda)^2 = dL^2; solving the quadratic gives u and lambda.
+bct = -0.05
+psi_arc, dl_arc = 1e-8, 0.02
+kpost = bct * E * Ac / Lc
+c1 = kpost / Pc
+c0 = (Fyc - kpost * uyc) / Pc
+p2 = (psi_arc * Pc) ** 2
+qa = 1.0 + p2 * c1 * c1
+qb = 2.0 * p2 * c0 * c1
+qc = p2 * c0 * c0 - dl_arc * dl_arc
+disc = qb * qb - 4.0 * qa * qc
+assert disc > 0.0
+roots = [(-qb + math.sqrt(disc)) / (2.0 * qa), (-qb - math.sqrt(disc)) / (2.0 * qa)]
+post_peak = [r for r in roots if r > uyc]
+assert len(post_peak) == 1, post_peak
+u_arc = post_peak[0]
+fint_arc = Fyc + kpost * (u_arc - uyc)
+lam_arc = fint_arc / Pc
+assert abs(u_arc**2 + p2 * lam_arc**2 - dl_arc**2) < 1e-18
+write("V-CTRL-002", "Cylindrical arc-length on a softening fiber bar: post-peak limit point against the closed form",
+      ["F12-005", "F12-001", "F08-004"], model(
+    "V-CTRL-002 arc-length softening bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_ctrl}], [{"name": "P"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fyc, "hardening": bct}}],
+    joint_loads=[{"pattern": "P", "joint": "2", "values": [Pc, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+            "geometric": "None", "steps": 1, "max_iterations": 50, "tolerance": 1e-11,
+            "control": {"type": "ArcLength", "psi": psi_arc, "step_length": dl_arc,
+                        "initial_step_length": dl_arc, "min_step_length": 0.0,
+                        "required_iterations": 3, "max_restarts": 4}}],
+    schema=16,
+), {"kind": "analytical",
+    "source": "Bilinear kinematic-hardening/softening fiber bar (b = -0.05) with one OOFEM CALM cylindrical arc-length increment",
+    "derivation": [
+        f"post-yield slope k_post = b E A / L = {kpost:.12g} N/m; equilibrium lambda(u) = (Fy + k_post (u - uy))/P_ref",
+        f"arc-length constraint ||Δu||^2 + (psi P_ref Δlambda)^2 = dL^2 with psi = {psi_arc:g}, dL = {dl_arc}",
+        "the quadratic in u has one root above uy (the forward post-peak branch); its equilibrium point gives u and lambda",
+        f"u = {u_arc:.12g} m, lambda = {lam_arc:.12g}, internal force = {fint_arc:.12g} N"]}, [
+    exp("joint_displacement", "NL", "2", "UX", u_arc, "m"),
+    exp("nonlinear_load_factor", "NL", "", "", lam_arc, "1"),
+    exp("joint_reaction", "NL", "1", "FX", -fint_arc, "N"),
+    exp("frame_station", "NL", "BAR", "P", fint_arc, "N", 0.5),
+])
+
 print("cases written to", ROOT)

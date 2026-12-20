@@ -460,6 +460,6 @@ fn capabilities_declares_unsupported_families() {
     let backends = v["solver_backends"].as_array().expect("array");
     assert_eq!(backends.len(), 2);
     for b in backends {
-        assert_eq!(b["matrix_classes"], serde_json::json!(["spd"]));
+        assert_eq!(b["matrix_classes"], serde_json::json!(["spd", "symmetric_indefinite", "general_unsymmetric"]));
     }
 }
