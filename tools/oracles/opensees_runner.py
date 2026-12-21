@@ -72,8 +72,11 @@ def to_ends(fr, span):
 
 def check_supported(m):
     for mat in m["materials"]:
-        if mat.get("nonlinear", {}).get("kind") == "AsymmetricElastic":
+        kind = mat.get("nonlinear", {}).get("kind")
+        if kind == "AsymmetricElastic":
             raise Unsupported(f"material {mat['name']}: OOFEM isoasymm1d asymmetric elastic is not translated to OpenSees")
+        if kind == "Mazars":
+            raise Unsupported(f"material {mat['name']}: OOFEM Mazars damage is not translated to OpenSees")
     for fr in m["frames"]:
         if fr.get("tension_only") or fr.get("compression_only"):
             raise Unsupported(f"frame {fr['orig']}: tension/compression-only is compared with Pynite, not translated to OpenSees")
@@ -211,8 +214,22 @@ def solve_case(m, loads):
                 if mat["name"] not in fiber_mat_tags:
                     if mat.get("nonlinear") is not None:
                         law = mat["nonlinear"]
-                        hardening = law.get("hardening", 0.0)
-                        ops.uniaxialMaterial("Steel01", next_mat, law["yield_stress"], mat["e"], hardening)
+                        if law["kind"] in ("Bilinear", "ElasticPerfectlyPlastic"):
+                            hardening = law.get("hardening", 0.0)
+                            ops.uniaxialMaterial("Steel01", next_mat, law["yield_stress"], mat["e"], hardening)
+                        elif law["kind"] == "Concrete":
+                            # Concrete02 takes negative compression strengths and
+                            # strains, plus positive ft and Ets (our tension
+                            # softening slope magnitude).
+                            ops.uniaxialMaterial(
+                                "Concrete02", next_mat,
+                                -law["compressive_strength"], -law["peak_strain"],
+                                -law["residual_strength"], -law["ultimate_strain"],
+                                law["unloading_slope_ratio"],
+                                law["tensile_strength"], law["tension_softening_modulus"],
+                            )
+                        else:
+                            raise Unsupported(f"material {mat['name']}: {law['kind']} is not translated to OpenSees")
                     else:
                         ops.uniaxialMaterial("Elastic", next_mat, mat["e"])
                     fiber_mat_tags[mat["name"]] = next_mat

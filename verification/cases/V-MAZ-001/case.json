@@ -1,0 +1,110 @@
+{
+  "case_id": "V-MAZ-001",
+  "title": "Mazars scalar damage law in a fiber bar: tension and compression damage under displacement control",
+  "feature_ids": [
+    "F12-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "e42229d48686f953331b22b1108f0f4bd429aec621f8b13dcc88c7195a588516",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "OOFEM MazarsMaterial uniaxial reduction in tools/gen_cases.py: kappa = eps in tension and kappa = sqrt(2) nu |eps| in compression, gt/gc power-law damage from MazarsMaterial::computeGt/computeGc, sigma = (1-omega) E eps",
+    "derivation": [
+      "threshold e0 = 0.0001; tension eps = 0.0004: kappa = 0.0004, damage = 0.510950691125, sigma = 5868591.7065 Pa",
+      "compression eps = -0.001: lateral Poisson strain gives kappa = sqrt(2) nu |eps| = 0.000282842712475, damage = 0.262970001816, sigma = -22110899.9455 Pa",
+      "secant stiffness (1-damage) E; uniform fiber bar u = eps L, N = sigma A, reference pattern equals N so the load factor is 1",
+      "reactions are -N; damage grows monotonically and is committed only when a displacement step converges"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "TENS",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.0008,
+      "unit": "m"
+    },
+    {
+      "result": "nonlinear_load_factor",
+      "case": "TENS",
+      "entity": "",
+      "component": "",
+      "value": 1.0,
+      "unit": "1"
+    },
+    {
+      "result": "nonlinear_controlled_displacement",
+      "case": "TENS",
+      "entity": "",
+      "component": "",
+      "value": 0.0008,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "TENS",
+      "entity": "1",
+      "component": "FX",
+      "value": -58685.91706502652,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "TENS",
+      "entity": "BAR",
+      "component": "P",
+      "value": 58685.91706502652,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "joint_displacement",
+      "case": "COMP",
+      "entity": "2",
+      "component": "UX",
+      "value": -0.002,
+      "unit": "m"
+    },
+    {
+      "result": "nonlinear_load_factor",
+      "case": "COMP",
+      "entity": "",
+      "component": "",
+      "value": 1.0,
+      "unit": "1"
+    },
+    {
+      "result": "nonlinear_controlled_displacement",
+      "case": "COMP",
+      "entity": "",
+      "component": "",
+      "value": -0.002,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "COMP",
+      "entity": "1",
+      "component": "FX",
+      "value": 221108.99945507027,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "COMP",
+      "entity": "BAR",
+      "component": "P",
+      "value": -221108.99945507027,
+      "unit": "N",
+      "rel": 0.5
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

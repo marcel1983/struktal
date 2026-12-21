@@ -12,6 +12,11 @@
 //! `IsotropicAsymmetric1DMaterial` (`src/sm/Materials/1D/isoasymm1d.C`,
 //! Copyright (C) 1993-2025 Borek Patzak, LGPL-2.1-or-later; see
 //! THIRD_PARTY_NOTICES.md and LICENSES/LGPL-2.1.txt, decision 0032).
+//! `FiberMaterial::Mazars` reduces the OOFEM `MazarsMaterial`
+//! (`src/sm/Materials/ConcreteMaterials/mazarsmodel.C`, same copyright and
+//! license) to uniaxial stress; `FiberMaterial::Concrete` is a compressive/
+//! tensile concrete law with hysteresis, implemented independently (decision
+//! 0049).
 
 use struktal_core::UniaxialLaw;
 
@@ -25,14 +30,24 @@ pub struct FiberPoint {
     pub z: f64,
 }
 
-/// Committed state of one material point: plastic strain.
+/// Committed state of one material point. Each law uses the fields it needs;
+/// the others stay zero. Commit/revert replaces the whole state, so a failed
+/// Newton iteration leaves the committed history untouched.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FiberState {
+    /// Plastic strain of the bilinear steel law.
     pub plastic_strain: f64,
+    /// Largest compressive strain magnitude reached (concrete law), >= 0.
+    pub compression_max: f64,
+    /// Largest tensile strain reached (concrete law), >= 0.
+    pub tension_max: f64,
+    /// Maximum scalar damage reached (Mazars law), in [0, 1].
+    pub damage: f64,
 }
 
-/// Uniaxial material law used by the fiber element (decision 0029) plus the
-/// OOFEM `isoasymm1d` asymmetric elastic law (decision 0032).
+/// Uniaxial material law used by the fiber element: the laws of decision 0029,
+/// the OOFEM `isoasymm1d` asymmetric elastic law (decision 0032), and the
+/// concrete and Mazars damage laws of decision 0049.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FiberMaterial {
     /// Bilinear kinematic hardening; `hardening` is Et/E in (-1, 1). Zero is
@@ -43,6 +58,11 @@ pub enum FiberMaterial {
     /// compression, smooth transition `0.5*(Et-Ec)*ln(cosh(m eps))/m` and
     /// optional failure strains (stress and tangent zero beyond them).
     AsymmetricElastic { ec: f64, et: f64, tension_failure: Option<f64>, compression_failure: Option<f64>, m: f64 },
+    /// Concrete with parabolic compression, linear softening to residual
+    /// strength, linear tension softening and hysteretic unloading/reloading.
+    Concrete { e: f64, fc: f64, eps_c0: f64, fc_u: f64, eps_cu: f64, lambda: f64, ft: f64, e_ts: f64 },
+    /// One-dimensional Mazars scalar damage law (OOFEM `mazarsmodel`).
+    Mazars { e: f64, nu: f64, e0: f64, at: f64, bt: f64, ac: f64, bc: f64, beta: f64 },
 }
 
 impl FiberMaterial {
@@ -50,7 +70,7 @@ impl FiberMaterial {
         FiberMaterial::Bilinear { e, fy: f64::INFINITY, hardening: 0.0 }
     }
 
-    pub fn new(e: f64, law: UniaxialLaw) -> Self {
+    pub fn new(e: f64, nu: f64, law: UniaxialLaw) -> Self {
         match law {
             UniaxialLaw::Bilinear { yield_stress, hardening } => {
                 FiberMaterial::Bilinear { e, fy: yield_stress, hardening }
@@ -69,6 +89,41 @@ impl FiberMaterial {
                 tension_failure: tension_failure_strain,
                 compression_failure: compression_failure_strain,
                 m: smoothing,
+            },
+            UniaxialLaw::Concrete {
+                compressive_strength,
+                peak_strain,
+                residual_strength,
+                ultimate_strain,
+                unloading_slope_ratio,
+                tensile_strength,
+                tension_softening_modulus,
+            } => FiberMaterial::Concrete {
+                e,
+                fc: compressive_strength,
+                eps_c0: peak_strain,
+                fc_u: residual_strength,
+                eps_cu: ultimate_strain,
+                lambda: unloading_slope_ratio,
+                ft: tensile_strength,
+                e_ts: tension_softening_modulus,
+            },
+            UniaxialLaw::Mazars {
+                threshold_strain,
+                tensile_parameter,
+                tensile_rate,
+                compressive_parameter,
+                compressive_rate,
+                beta,
+            } => FiberMaterial::Mazars {
+                e,
+                nu,
+                e0: threshold_strain,
+                at: tensile_parameter,
+                bt: tensile_rate,
+                ac: compressive_parameter,
+                bc: compressive_rate,
+                beta,
             },
         }
     }
@@ -100,7 +155,7 @@ impl FiberMaterial {
                 let new_ep = ep + dgamma * sign;
                 let stress = e * (strain - new_ep);
                 let tangent = if e + h > 0.0 { e * h / (e + h) } else { 0.0 };
-                MaterialPoint { stress, tangent, state: FiberState { plastic_strain: new_ep } }
+                MaterialPoint { stress, tangent, state: FiberState { plastic_strain: new_ep, ..committed } }
             }
             FiberMaterial::AsymmetricElastic { ec, et, tension_failure, compression_failure, m } => {
                 let failed_tension = strain > 0.0 && tension_failure.is_some_and(|limit| strain > limit);
@@ -116,8 +171,147 @@ impl FiberMaterial {
                 let tangent = ec + 0.5 * (1.0 + x.tanh()) * (et - ec);
                 MaterialPoint { stress, tangent, state: committed }
             }
+            FiberMaterial::Concrete { e, fc, eps_c0, fc_u, eps_cu, lambda, ft, e_ts } => {
+                concrete_response(e, fc, eps_c0, fc_u, eps_cu, lambda, ft, e_ts, strain, committed)
+            }
+            FiberMaterial::Mazars { e, nu, e0, at, bt, ac, bc, beta } => {
+                mazars_response(e, nu, e0, at, bt, ac, bc, beta, strain, committed)
+            }
         }
     }
+}
+
+/// Compression envelope of the concrete law at compression magnitude `c =
+/// -strain`: returns `(stress, d stress / d strain)`.
+fn concrete_compression(e: f64, fc: f64, eps_c0: f64, fc_u: f64, eps_cu: f64, c: f64) -> (f64, f64) {
+    if c <= eps_c0 {
+        let r = c / eps_c0;
+        (-fc * (2.0 * r - r * r), e * (1.0 - r))
+    } else if c <= eps_cu {
+        let slope = (fc - fc_u) / (eps_cu - eps_c0);
+        (-fc + slope * (c - eps_c0), -slope)
+    } else {
+        (-fc_u, 0.0)
+    }
+}
+
+/// Tension envelope of the concrete law: returns `(stress, tangent)`.
+fn concrete_tension(e: f64, ft: f64, e_ts: f64, strain: f64) -> (f64, f64) {
+    if strain <= 0.0 || ft <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let eps_t0 = ft / e;
+    if strain <= eps_t0 {
+        (e * strain, e)
+    } else {
+        let eps_tu = eps_t0 + ft / e_ts;
+        if strain >= eps_tu { (0.0, 0.0) } else { (ft - e_ts * (strain - eps_t0), -e_ts) }
+    }
+}
+
+/// Unloading slope of the concrete law for a committed compression maximum
+/// `compression_max`: `e` up to `peak_strain`, degrading linearly to
+/// `lambda * e` at `ultimate_strain`.
+fn concrete_unloading_slope(e: f64, eps_c0: f64, eps_cu: f64, lambda: f64, compression_max: f64) -> f64 {
+    let frac = ((compression_max - eps_c0) / (eps_cu - eps_c0)).clamp(0.0, 1.0);
+    e * (1.0 - (1.0 - lambda) * frac)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn concrete_response(
+    e: f64,
+    fc: f64,
+    eps_c0: f64,
+    fc_u: f64,
+    eps_cu: f64,
+    lambda: f64,
+    ft: f64,
+    e_ts: f64,
+    strain: f64,
+    committed: FiberState,
+) -> MaterialPoint {
+    let mut state = committed;
+    if strain <= -committed.compression_max {
+        let c = -strain;
+        let (stress, tangent) = concrete_compression(e, fc, eps_c0, fc_u, eps_cu, c);
+        state.compression_max = committed.compression_max.max(c);
+        MaterialPoint { stress, tangent, state }
+    } else if strain < 0.0 {
+        let cmax = committed.compression_max;
+        let (sigma_c, _) = concrete_compression(e, fc, eps_c0, fc_u, eps_cu, cmax);
+        let e_un = concrete_unloading_slope(e, eps_c0, eps_cu, lambda, cmax);
+        // Zero-stress residual compressive strain of the unloading line.
+        let eps_p = (-cmax - sigma_c / e_un).min(0.0);
+        if strain <= eps_p {
+            // Reloading along the line from (eps_p, 0) to the maximum point.
+            MaterialPoint { stress: e_un * (strain - eps_p), tangent: e_un, state }
+        } else {
+            // Open gap between the compressive residual strain and zero.
+            MaterialPoint { stress: 0.0, tangent: 0.0, state }
+        }
+    } else {
+        let tmax = committed.tension_max;
+        if strain > tmax {
+            let (stress, tangent) = concrete_tension(e, ft, e_ts, strain);
+            state.tension_max = strain;
+            MaterialPoint { stress, tangent, state }
+        } else {
+            let (sig_max, _) = concrete_tension(e, ft, e_ts, tmax);
+            let e_sec = if tmax > 0.0 { sig_max / tmax } else { e };
+            MaterialPoint { stress: e_sec * strain, tangent: e_sec, state }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mazars_response(
+    e: f64,
+    nu: f64,
+    e0: f64,
+    at: f64,
+    bt: f64,
+    ac: f64,
+    bc: f64,
+    beta: f64,
+    strain: f64,
+    committed: FiberState,
+) -> MaterialPoint {
+    let sqrt2_nu = std::f64::consts::SQRT_2 * nu;
+    let (kappa, dkappa_deps) = if strain > 0.0 {
+        (strain, 1.0)
+    } else if strain < 0.0 {
+        (-sqrt2_nu * strain, -sqrt2_nu)
+    } else {
+        (0.0, 0.0)
+    };
+    let (gt, dgt) = if kappa > e0 {
+        let q = (-bt * (kappa - e0)).exp();
+        let g = 1.0 - (1.0 - at) * e0 / kappa - at * q;
+        let dg = (1.0 - at) * e0 / (kappa * kappa) + at * bt * q;
+        (g.clamp(0.0, 1.0), dg)
+    } else {
+        (0.0, 0.0)
+    };
+    let (gc, dgc) = if kappa > e0 {
+        let q = (-bc * (kappa - e0)).exp();
+        let g = 1.0 - (1.0 - ac) * e0 / kappa - ac * q;
+        let dg = (1.0 - ac) * e0 / (kappa * kappa) + ac * bc * q;
+        (g.clamp(0.0, 1.0), dg)
+    } else {
+        (0.0, 0.0)
+    };
+    // Uniaxial state: alpha is 1 in tension and 0 in compression, so the two
+    // powers keep the same convention as the multi-axial combination in OOFEM.
+    let alpha: f64 = if strain > 0.0 { 1.0 } else { 0.0 };
+    let alpha_t = alpha.powf(beta);
+    let alpha_c = (1.0 - alpha).powf(beta);
+    let candidate = alpha_t * gt + alpha_c * gc;
+    let domega_deps = (alpha_t * dgt + alpha_c * dgc) * dkappa_deps;
+    let omega = committed.damage.max(candidate);
+    let stress = (1.0 - omega) * e * strain;
+    let tangent =
+        if candidate > committed.damage { (1.0 - omega) * e - e * strain * domega_deps } else { (1.0 - omega) * e };
+    MaterialPoint { stress, tangent, state: FiberState { damage: omega, ..committed } }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -348,7 +542,7 @@ mod tests {
             compression_failure_strain: Some(-0.03),
             smoothing: m,
         };
-        let mat = FiberMaterial::new(ec, law);
+        let mat = FiberMaterial::new(ec, 0.2, law);
         for eps in [-0.015, -0.002, 0.0, 0.002, 0.01] {
             let r = mat.response(eps, FiberState::default());
             let x = m * eps;
@@ -390,7 +584,7 @@ mod tests {
     fn perfectly_plastic_material_caps_stress_and_has_zero_tangent() {
         let (e, fy) = (200e9, 250e6);
         let law = UniaxialLaw::ElasticPerfectlyPlastic { yield_stress: fy };
-        let mat = FiberMaterial::new(e, law);
+        let mat = FiberMaterial::new(e, 0.2, law);
         let ey = fy / e;
         let yield_point = mat.response(ey, FiberState::default());
         close(yield_point.stress, fy, 1e-3);
@@ -404,5 +598,143 @@ mod tests {
         let unloaded = mat.response(yield_point.state.plastic_strain - 0.25 * ey, yield_point.state);
         close(unloaded.stress, -0.25 * fy, 1e-2);
         close(unloaded.tangent, e, 1e-6);
+    }
+
+    fn concrete_test_material() -> FiberMaterial {
+        FiberMaterial::Concrete {
+            e: 30e9,
+            fc: 30e6,
+            eps_c0: 0.002,
+            fc_u: 5e6,
+            eps_cu: 0.01,
+            lambda: 0.1,
+            ft: 3e6,
+            e_ts: 3e10,
+        }
+    }
+
+    #[test]
+    fn concrete_envelopes_match_the_parabolic_softening_and_tension_laws() {
+        let mat = concrete_test_material();
+        let s = FiberState::default();
+        let elastic = mat.response(-0.001, s);
+        close(elastic.stress, -22.5e6, 1e-3);
+        close(elastic.tangent, 15e9, 1e-3);
+        let peak = mat.response(-0.002, s);
+        close(peak.stress, -30e6, 1e-3);
+        close(peak.tangent, 0.0, 1e-6);
+        let softening = mat.response(-0.005, s);
+        close(softening.stress, -20.625e6, 1e-3);
+        close(softening.tangent, -3.125e9, 1e-3);
+        let residual = mat.response(-0.012, s);
+        close(residual.stress, -5e6, 1e-3);
+        close(residual.tangent, 0.0, 1e-6);
+        for (eps, sig, tangent) in [
+            (0.00005, 1.5e6, 30e9),
+            (0.0001, 3e6, 30e9),
+            (0.00015, 1.5e6, -3e10),
+            (0.0002, 0.0, 0.0),
+            (0.0003, 0.0, 0.0),
+        ] {
+            let r = mat.response(eps, s);
+            close(r.stress, sig, 1e-3);
+            close(r.tangent, tangent, 1e-3);
+        }
+    }
+
+    #[test]
+    fn concrete_hysteresis_unloads_to_residual_strain_and_reloads() {
+        let mat = concrete_test_material();
+        let loaded = mat.response(-0.005, FiberState::default());
+        close(loaded.state.compression_max, 0.005, 1e-12);
+        let e_un = 19.875e9;
+        let eps_p = -0.005 + 20.625e6 / e_un;
+        let unload = mat.response(eps_p, loaded.state);
+        close(unload.stress, 0.0, 1e-2);
+        close(unload.tangent, e_un, 1e-3);
+        let reload = mat.response(-0.0045, loaded.state);
+        close(reload.stress, e_un * (-0.0045 - eps_p), 1e-2);
+        close(reload.tangent, e_un, 1e-3);
+        // The gap between the residual compressive strain and zero has no stress.
+        let gap = mat.response(-0.002, loaded.state);
+        assert_eq!((gap.stress, gap.tangent), (0.0, 0.0));
+        // Tension after compression uses the virgin tensile envelope.
+        let tension = mat.response(0.00015, loaded.state);
+        close(tension.stress, 1.5e6, 1e-3);
+        close(tension.tangent, -3e10, 1e-3);
+        assert_eq!(tension.state.tension_max, 0.00015);
+        assert_eq!(tension.state.compression_max, 0.005);
+
+        // Unload from tension along the degraded secant to the origin.
+        let t_loaded = mat.response(0.00015, FiberState::default());
+        let t_sec = 1.5e6 / 0.00015;
+        let t_unload = mat.response(0.000075, t_loaded.state);
+        close(t_unload.stress, t_sec * 0.000075, 1e-3);
+        close(t_unload.tangent, t_sec, 1e-3);
+        let t_beyond = mat.response(0.00025, t_loaded.state);
+        assert_eq!((t_beyond.stress, t_beyond.tangent), (0.0, 0.0));
+        assert_eq!(t_beyond.state.tension_max, 0.00025);
+    }
+
+    #[test]
+    fn mazars_damage_matches_the_uniaxial_formula_and_unloads_with_secant_stiffness() {
+        let (e, nu) = (30e9, 0.2);
+        let law = UniaxialLaw::Mazars {
+            threshold_strain: 1e-4,
+            tensile_parameter: 0.8,
+            tensile_rate: 2000.0,
+            compressive_parameter: 0.8,
+            compressive_rate: 1000.0,
+            beta: 1.06,
+        };
+        let mat = FiberMaterial::new(e, nu, law);
+        let elastic = mat.response(5e-5, FiberState::default());
+        close(elastic.stress, e * 5e-5, 1e-3);
+        close(elastic.tangent, e, 1e-3);
+        assert_eq!(elastic.state.damage, 0.0);
+
+        let eps_t: f64 = 4e-4;
+        let damage_t = 1.0 - 0.2 * 1e-4 / eps_t - 0.8 * (-2000.0 * (eps_t - 1e-4)).exp();
+        let r = mat.response(eps_t, FiberState::default());
+        close(r.state.damage, damage_t, 1e-9);
+        close(r.stress, (1.0 - damage_t) * e * eps_t, 1e-2);
+        let tangent_t = (1.0 - damage_t) * e
+            - e * eps_t * (0.2 * 1e-4 / (eps_t * eps_t) + 0.8 * 2000.0 * (-2000.0 * (eps_t - 1e-4)).exp());
+        close(r.tangent, tangent_t, 1e-6 * tangent_t.abs());
+
+        // Unloading keeps the maximum damage and uses the secant stiffness.
+        let unloaded = mat.response(1e-4, r.state);
+        close(unloaded.stress, (1.0 - damage_t) * e * 1e-4, 1e-2);
+        close(unloaded.tangent, (1.0 - damage_t) * e, 1e-6 * e);
+        close(unloaded.state.damage, damage_t, 1e-12);
+        // Reloading to the previous strain recovers the previous point.
+        let again = mat.response(eps_t, r.state);
+        close(again.stress, r.stress, 1e-6);
+        close(again.state.damage, damage_t, 1e-12);
+
+        // Compression equivalent strain includes the lateral Poisson strain.
+        let eps_c = -0.001;
+        let kappa_c = std::f64::consts::SQRT_2 * nu * (-eps_c);
+        let damage_c = 1.0 - 0.2 * 1e-4 / kappa_c - 0.8 * (-1000.0 * (kappa_c - 1e-4)).exp();
+        let c = mat.response(eps_c, FiberState::default());
+        close(c.state.damage, damage_c, 1e-9);
+        close(c.stress, (1.0 - damage_c) * e * eps_c, 1e-2);
+        let dc_deps = (0.2 * 1e-4 / (kappa_c * kappa_c) + 0.8 * 1000.0 * (-1000.0 * (kappa_c - 1e-4)).exp())
+            * (-std::f64::consts::SQRT_2 * nu);
+        close(c.tangent, (1.0 - damage_c) * e - e * eps_c * dc_deps, 1e-6 * e);
+
+        // A later compression with smaller damage does not heal the material.
+        let healed = mat.response(-0.0005, r.state);
+        close(healed.state.damage, damage_t, 1e-12);
+        close(healed.tangent, (1.0 - damage_t) * e, 1e-6 * e);
+
+        // Finite-difference check of the tangent while damage grows.
+        let h = 1e-7;
+        let plus = mat.response(eps_t + h, FiberState::default());
+        let minus = mat.response(eps_t - h, FiberState::default());
+        close(r.tangent, (plus.stress - minus.stress) / (2.0 * h), 1e-6 * r.tangent.abs().max(1.0));
+        let cplus = mat.response(eps_c + h, FiberState::default());
+        let cminus = mat.response(eps_c - h, FiberState::default());
+        close(c.tangent, (cplus.stress - cminus.stress) / (2.0 * h), 1e-6 * c.tangent.abs().max(1.0));
     }
 }

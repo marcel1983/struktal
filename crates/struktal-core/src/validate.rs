@@ -308,6 +308,22 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
             return Err(newer("NonlinearStatic.geometric: Corotational"));
         }
     }
+    // v19: concrete and Mazars damage uniaxial laws (decision 0049).
+    if ver < 19 {
+        let found = raw.get("materials").and_then(|v| v.as_array()).and_then(|materials| {
+            materials.iter().find_map(|m| {
+                let kind = m.get("nonlinear").and_then(|n| n.get("kind")).and_then(|k| k.as_str())?;
+                match kind {
+                    "Concrete" => Some("materials[].nonlinear.kind: Concrete"),
+                    "Mazars" => Some("materials[].nonlinear.kind: Mazars"),
+                    _ => None,
+                }
+            })
+        });
+        if let Some(field) = found {
+            return Err(newer(field));
+        }
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -1187,6 +1203,86 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                     {
                         issues.push(issue(&e, "nonlinear.compression_failure_strain", "must be finite and < 0"));
                     }
+                }
+                UniaxialLaw::Concrete {
+                    compressive_strength,
+                    peak_strain,
+                    residual_strength,
+                    ultimate_strain,
+                    unloading_slope_ratio,
+                    tensile_strength,
+                    tension_softening_modulus,
+                } => {
+                    check_positive(compressive_strength, &e, "nonlinear.compressive_strength", &mut issues);
+                    check_positive(peak_strain, &e, "nonlinear.peak_strain", &mut issues);
+                    if !residual_strength.is_finite()
+                        || residual_strength < 0.0
+                        || residual_strength > compressive_strength
+                    {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.residual_strength",
+                            format!("must be finite and in [0, compressive_strength], got {residual_strength}"),
+                        ));
+                    }
+                    if !ultimate_strain.is_finite() || ultimate_strain <= peak_strain {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.ultimate_strain",
+                            format!("must be finite and > peak_strain, got {ultimate_strain}"),
+                        ));
+                    }
+                    if !unloading_slope_ratio.is_finite() || unloading_slope_ratio <= 0.0 || unloading_slope_ratio > 1.0
+                    {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.unloading_slope_ratio",
+                            format!("must be finite and in (0, 1], got {unloading_slope_ratio}"),
+                        ));
+                    }
+                    if !tensile_strength.is_finite() || tensile_strength < 0.0 {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.tensile_strength",
+                            format!("must be finite and >= 0, got {tensile_strength}"),
+                        ));
+                    }
+                    check_positive(tension_softening_modulus, &e, "nonlinear.tension_softening_modulus", &mut issues);
+                    let initial = 2.0 * compressive_strength / peak_strain;
+                    if initial.is_finite() && (mat.e - initial).abs() > 1e-6 * mat.e.abs().max(initial.abs()) {
+                        issues.push(issue(
+                            &e,
+                            "nonlinear.peak_strain",
+                            format!(
+                                "Concrete initial modulus 2*compressive_strength/peak_strain = {initial:e} must equal material e = {:e}",
+                                mat.e
+                            ),
+                        ));
+                    }
+                }
+                UniaxialLaw::Mazars {
+                    threshold_strain,
+                    tensile_parameter,
+                    tensile_rate,
+                    compressive_parameter,
+                    compressive_rate,
+                    beta,
+                } => {
+                    check_positive(threshold_strain, &e, "nonlinear.threshold_strain", &mut issues);
+                    for (v, name) in
+                        [(tensile_parameter, "tensile_parameter"), (compressive_parameter, "compressive_parameter")]
+                    {
+                        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                            issues.push(issue(
+                                &e,
+                                &format!("nonlinear.{name}"),
+                                format!("must be finite and in [0, 1], got {v}"),
+                            ));
+                        }
+                    }
+                    check_positive(tensile_rate, &e, "nonlinear.tensile_rate", &mut issues);
+                    check_positive(compressive_rate, &e, "nonlinear.compressive_rate", &mut issues);
+                    check_positive(beta, &e, "nonlinear.beta", &mut issues);
                 }
             }
         }
@@ -3462,6 +3558,181 @@ mod tests {
             m.materials[0].nonlinear = Some(UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: bad });
             assert!(validate(&m).expect_err("reject").iter().any(|i| i.field == "nonlinear.hardening"), "{bad}");
         }
+    }
+
+    #[test]
+    fn concrete_and_mazars_validation_units_and_schema_19() {
+        let concrete = UniaxialLaw::Concrete {
+            compressive_strength: 30e6,
+            peak_strain: 0.002,
+            residual_strength: 5e6,
+            ultimate_strain: 0.01,
+            unloading_slope_ratio: 0.1,
+            tensile_strength: 3e6,
+            tension_softening_modulus: 30e9,
+        };
+        let mazars = UniaxialLaw::Mazars {
+            threshold_strain: 1e-4,
+            tensile_parameter: 0.8,
+            tensile_rate: 2000.0,
+            compressive_parameter: 0.8,
+            compressive_rate: 1000.0,
+            beta: 1.06,
+        };
+        let mut m = fiber_cantilever();
+        m.materials[0].e = 30e9;
+        m.materials[0].nu = 0.2;
+        m.materials[0].nonlinear = Some(concrete);
+        let ok = validate(&m).expect("valid concrete");
+        assert_eq!(ok.model.materials[0].nonlinear, Some(concrete));
+
+        // The initial concrete modulus is 2 f_c / eps_c0 and must match e.
+        let mut bad_e = m.clone();
+        bad_e.materials[0].e = 29e9;
+        assert!(validate(&bad_e).expect_err("fail").iter().any(|i| i.field == "nonlinear.peak_strain"));
+
+        // Units: kN/mm convert stress fields to SI.
+        let mut mm = m.clone();
+        mm.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        mm.materials[0].e = 30.0;
+        mm.materials[0].nonlinear = Some(UniaxialLaw::Concrete {
+            compressive_strength: 0.03,
+            peak_strain: 0.002,
+            residual_strength: 0.005,
+            ultimate_strain: 0.01,
+            unloading_slope_ratio: 0.1,
+            tensile_strength: 0.003,
+            tension_softening_modulus: 30.0,
+        });
+        let scaled = validate(&mm).expect("scaled concrete");
+        let Some(UniaxialLaw::Concrete {
+            compressive_strength,
+            residual_strength,
+            tensile_strength,
+            tension_softening_modulus,
+            ..
+        }) = scaled.model.materials[0].nonlinear
+        else {
+            panic!("concrete")
+        };
+        assert!((compressive_strength - 30e6).abs() <= 1e-3);
+        assert!((residual_strength - 5e6).abs() <= 1e-3);
+        assert!((tensile_strength - 3e6).abs() <= 1e-3);
+        assert!((tension_softening_modulus - 30e9).abs() <= 1e3);
+
+        // Concrete parameter bounds.
+        let base = |mutate: fn(&mut UniaxialLaw)| {
+            let mut law = concrete;
+            mutate(&mut law);
+            let mut bad = m.clone();
+            bad.materials[0].nonlinear = Some(law);
+            validate(&bad).expect_err("bad concrete")
+        };
+        for mutate in [
+            (|l: &mut UniaxialLaw| {
+                if let UniaxialLaw::Concrete { compressive_strength, .. } = l {
+                    *compressive_strength = 0.0
+                }
+            }) as fn(&mut UniaxialLaw),
+            |l| {
+                if let UniaxialLaw::Concrete { peak_strain, .. } = l {
+                    *peak_strain = 0.0
+                }
+            },
+            |l| {
+                if let UniaxialLaw::Concrete { residual_strength, .. } = l {
+                    *residual_strength = -1.0
+                }
+            },
+            |l| {
+                if let UniaxialLaw::Concrete { residual_strength, .. } = l {
+                    *residual_strength = 31e6
+                }
+            },
+            |l| {
+                if let UniaxialLaw::Concrete { ultimate_strain, .. } = l {
+                    *ultimate_strain = 0.002
+                }
+            },
+            |l| {
+                if let UniaxialLaw::Concrete { unloading_slope_ratio, .. } = l {
+                    *unloading_slope_ratio = 0.0
+                }
+            },
+            |l| {
+                if let UniaxialLaw::Concrete { unloading_slope_ratio, .. } = l {
+                    *unloading_slope_ratio = 1.1
+                }
+            },
+            |l| {
+                if let UniaxialLaw::Concrete { tensile_strength, .. } = l {
+                    *tensile_strength = -1.0
+                }
+            },
+            |l| {
+                if let UniaxialLaw::Concrete { tension_softening_modulus, .. } = l {
+                    *tension_softening_modulus = 0.0
+                }
+            },
+        ] {
+            assert!(!base(mutate).is_empty());
+        }
+
+        // Mazars is valid standalone and its parameters are checked.
+        m.materials[0].nonlinear = Some(mazars);
+        let ok = validate(&m).expect("valid mazars");
+        assert_eq!(ok.model.materials[0].nonlinear, Some(mazars));
+        let mx = |threshold_strain, tensile_parameter, tensile_rate, compressive_parameter, compressive_rate, beta| {
+            UniaxialLaw::Mazars {
+                threshold_strain,
+                tensile_parameter,
+                tensile_rate,
+                compressive_parameter,
+                compressive_rate,
+                beta,
+            }
+        };
+        let bad_mazars = [
+            mx(0.0, 0.8, 2000.0, 0.8, 1000.0, 1.06),
+            mx(1e-4, -0.1, 2000.0, 0.8, 1000.0, 1.06),
+            mx(1e-4, 1.1, 2000.0, 0.8, 1000.0, 1.06),
+            mx(1e-4, 0.8, 0.0, 0.8, 1000.0, 1.06),
+            mx(1e-4, 0.8, 2000.0, 1.5, 1000.0, 1.06),
+            mx(1e-4, 0.8, 2000.0, 0.8, -1.0, 1.06),
+            mx(1e-4, 0.8, 2000.0, 0.8, 1000.0, 0.0),
+        ];
+        for law in bad_mazars {
+            let mut bad = m.clone();
+            bad.materials[0].nonlinear = Some(law);
+            assert!(validate(&bad).is_err(), "{law:?}");
+        }
+
+        // The JSON default for beta is 1.06, and older files reject both kinds.
+        let v: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+        let law = v["materials"][0]["nonlinear"].as_object().expect("law");
+        assert_eq!(law["kind"], "Mazars");
+        let mut no_beta = v.clone();
+        no_beta["materials"][0]["nonlinear"].as_object_mut().expect("law").remove("beta");
+        let parsed = model_from_json(&no_beta.to_string()).expect("default beta");
+        assert_eq!(parsed.materials[0].nonlinear, Some(mazars));
+        for law_json in [
+            serde_json::json!({"kind": "Concrete", "compressive_strength": 30e6, "peak_strain": 0.002,
+                "residual_strength": 5e6, "ultimate_strain": 0.01, "unloading_slope_ratio": 0.1,
+                "tensile_strength": 3e6, "tension_softening_modulus": 30e9}),
+            serde_json::json!({"kind": "Mazars", "threshold_strain": 1e-4, "tensile_parameter": 0.8,
+                "tensile_rate": 2000.0, "compressive_parameter": 0.8, "compressive_rate": 1000.0}),
+        ] {
+            let mut old = v.clone();
+            old["schema_version"] = 18.into();
+            old["materials"][0]["nonlinear"] = law_json;
+            assert!(matches!(model_from_json(&old.to_string()), Err(LoadError::NewerField { found: 18, .. })));
+        }
+        let mut old_bilinear = fiber_cantilever();
+        old_bilinear.materials[0].nonlinear = Some(UniaxialLaw::Bilinear { yield_stress: 250e6, hardening: 0.01 });
+        let mut plain_json: serde_json::Value = serde_json::from_str(&model_to_json(&old_bilinear)).expect("json");
+        plain_json["schema_version"] = 18.into();
+        let migrated = model_from_json(&plain_json.to_string()).expect("v18 migrates");
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
     }
 
     #[test]

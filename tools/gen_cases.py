@@ -2541,6 +2541,106 @@ write("V-MAT-001", "OOFEM isoasymm1d asymmetric elastic material in a fiber bar:
     exp("joint_reaction", "C", "1", "FX", Pmat, "N"),
 ])
 
+# ---------------------------------------------------------------- concrete and Mazars damage (decision 0049)
+Econ, nuc, fc, epsc0, fcu, epscu, lamc, ftc, Ets = 30e9, 0.2, 30e6, 0.002, 5e6, 0.01, 0.1, 3e6, 30e9
+Lc, Ac = 2.0, 0.01
+a_conc = 0.02
+fib_conc = [{"area": Ac / 4.0, "y": y, "z": z} for y in (-a_conc, a_conc) for z in (-a_conc, a_conc)]
+eps_conc_c, eps_conc_t = -0.006, 0.00015
+sig_conc_c = -fc + (fc - fcu) * ((-eps_conc_c) - epsc0) / (epscu - epsc0)
+sig_conc_t = ftc - Ets * (eps_conc_t - ftc / Econ)
+N_conc_c, N_conc_t = sig_conc_c * Ac, sig_conc_t * Ac
+write("V-CONC-001", "Concrete uniaxial law in a fiber bar: compression softening and tension softening under displacement control",
+      ["F12-001"], model(
+    "V-CONC-001 concrete fiber bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "C", "j": 1e-6, "fibers": fib_conc}], [{"name": "COMP"}, {"name": "TENS"}],
+    materials=[{"name": "C", "e": Econ, "nu": nuc, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Concrete", "compressive_strength": fc, "peak_strain": epsc0,
+                              "residual_strength": fcu, "ultimate_strain": epscu,
+                              "unloading_slope_ratio": lamc, "tensile_strength": ftc,
+                              "tension_softening_modulus": Ets}}],
+    joint_loads=[{"pattern": "COMP", "joint": "2", "values": [N_conc_c, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "TENS", "joint": "2", "values": [N_conc_t, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "COMP", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 6, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_conc_c * Lc}},
+        {"type": "NonlinearStatic", "name": "TENS", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_conc_t * Lc}},
+    ],
+    schema=19,
+), {"kind": "analytical",
+    "source": "Uniaxial concrete envelope in tools/gen_cases.py: parabolic compression, linear softening to residual strength, linear tension softening",
+    "derivation": [
+        f"E0 = 2 fc/epsc0 = {2*fc/epsc0:.12g} Pa; compression at eps = {eps_conc_c}: sigma = -fc + (fc - fcu)(|eps| - epsc0)/(epscu - epsc0) = {sig_conc_c:.12g} Pa",
+        f"tension peak strain ft/E0 = {ftc/Econ:.12g}; at eps = {eps_conc_t}: sigma = ft - Ets (eps - ft/E0) = {sig_conc_t:.12g} Pa",
+        f"uniform fiber bar: u = eps L (compression {eps_conc_c*Lc:.12g} m, tension {eps_conc_t*Lc:.12g} m); N = sigma A = {N_conc_c:.12g} N and {N_conc_t:.12g} N",
+        "load factor is 1 because each reference pattern is the equilibrium nodal force; reactions are -N; the controlled path crosses the compression peak into the softening branch",
+    ]}, [
+    exp("joint_displacement", "COMP", "2", "UX", eps_conc_c * Lc, "m"),
+    exp("nonlinear_load_factor", "COMP", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "COMP", "", "", eps_conc_c * Lc, "m"),
+    exp("joint_reaction", "COMP", "1", "FX", -N_conc_c, "N"),
+    exp("frame_station", "COMP", "BAR", "P", N_conc_c, "N", 0.5),
+    exp("joint_displacement", "TENS", "2", "UX", eps_conc_t * Lc, "m"),
+    exp("nonlinear_load_factor", "TENS", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "TENS", "", "", eps_conc_t * Lc, "m"),
+    exp("joint_reaction", "TENS", "1", "FX", -N_conc_t, "N"),
+    exp("frame_station", "TENS", "BAR", "P", N_conc_t, "N", 0.5),
+])
+
+Ema, numa, e0m, atm, btm, acm, bcm = 30e9, 0.2, 1e-4, 0.8, 2000.0, 0.8, 1000.0
+eps_ma_t, eps_ma_c = 4e-4, -0.001
+kap_ma_t = eps_ma_t
+kap_ma_c = math.sqrt(2.0) * numa * (-eps_ma_c)
+d_ma_t = 1.0 - (1.0 - atm) * e0m / kap_ma_t - atm * math.exp(-btm * (kap_ma_t - e0m))
+d_ma_c = 1.0 - (1.0 - acm) * e0m / kap_ma_c - acm * math.exp(-bcm * (kap_ma_c - e0m))
+sig_ma_t, sig_ma_c = (1.0 - d_ma_t) * Ema * eps_ma_t, (1.0 - d_ma_c) * Ema * eps_ma_c
+N_ma_t, N_ma_c = sig_ma_t * Ac, sig_ma_c * Ac
+write("V-MAZ-001", "Mazars scalar damage law in a fiber bar: tension and compression damage under displacement control",
+      ["F12-001"], model(
+    "V-MAZ-001 Mazars damage fiber bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "M", "j": 1e-6, "fibers": fib_conc}], [{"name": "TENS"}, {"name": "COMP"}],
+    materials=[{"name": "M", "e": Ema, "nu": numa, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Mazars", "threshold_strain": e0m,
+                              "tensile_parameter": atm, "tensile_rate": btm,
+                              "compressive_parameter": acm, "compressive_rate": bcm}}],
+    joint_loads=[{"pattern": "TENS", "joint": "2", "values": [N_ma_t, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "2", "values": [N_ma_c, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "TENS", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_ma_t * Lc}},
+        {"type": "NonlinearStatic", "name": "COMP", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_ma_c * Lc}},
+    ],
+    schema=19,
+), {"kind": "analytical",
+    "source": "OOFEM MazarsMaterial uniaxial reduction in tools/gen_cases.py: kappa = eps in tension and kappa = sqrt(2) nu |eps| in compression, gt/gc power-law damage from MazarsMaterial::computeGt/computeGc, sigma = (1-omega) E eps",
+    "derivation": [
+        f"threshold e0 = {e0m}; tension eps = {eps_ma_t}: kappa = {kap_ma_t:.12g}, damage = {d_ma_t:.12g}, sigma = {sig_ma_t:.12g} Pa",
+        f"compression eps = {eps_ma_c}: lateral Poisson strain gives kappa = sqrt(2) nu |eps| = {kap_ma_c:.12g}, damage = {d_ma_c:.12g}, sigma = {sig_ma_c:.12g} Pa",
+        "secant stiffness (1-damage) E; uniform fiber bar u = eps L, N = sigma A, reference pattern equals N so the load factor is 1",
+        "reactions are -N; damage grows monotonically and is committed only when a displacement step converges",
+    ]}, [
+    exp("joint_displacement", "TENS", "2", "UX", eps_ma_t * Lc, "m"),
+    exp("nonlinear_load_factor", "TENS", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "TENS", "", "", eps_ma_t * Lc, "m"),
+    exp("joint_reaction", "TENS", "1", "FX", -N_ma_t, "N"),
+    exp("frame_station", "TENS", "BAR", "P", N_ma_t, "N", 0.5),
+    exp("joint_displacement", "COMP", "2", "UX", eps_ma_c * Lc, "m"),
+    exp("nonlinear_load_factor", "COMP", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "COMP", "", "", eps_ma_c * Lc, "m"),
+    exp("joint_reaction", "COMP", "1", "FX", -N_ma_c, "N"),
+    exp("frame_station", "COMP", "BAR", "P", N_ma_c, "N", 0.5),
+])
+
 # ---------------------------------------------------------------- zero I22 and J section (2D frame)
 Lz0, Pz0 = 4.0, 10_000.0
 Z2D = {"name": "B", "material": "STEEL", "area": 0.01, "i33": 1e-4, "i22": 0.0, "j": 0.0}

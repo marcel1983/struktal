@@ -661,7 +661,7 @@ mod tests {
         let mat = FiberMaterial::Bilinear { e: 200e9, fy: 250e6, hardening: 0.01 };
         let g = 76.9e9;
         let j = 1e-4;
-        let committed = vec![FiberState { plastic_strain: 0.002 }; fiber_state_len(fibers.len())];
+        let committed = vec![FiberState { plastic_strain: 0.002, ..Default::default() }; fiber_state_len(fibers.len())];
         let u = [0.0, 0.0, 0.0, 0.0, 0.0, 0.02, 0.004, 0.0, 0.0, 0.0, 0.0, 0.05];
         let q = local_deformation(&geom, &u);
         let resp = fiber_element_response(l, mat, g, j, &fibers, &committed, &q);

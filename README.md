@@ -2,7 +2,7 @@
 
 Motor de elementos finitos en Rust con el objetivo, **todavía no verificado**, de cubrir el perfil `sap2000` (ver `spec/sap_profile.yaml`).
 
-La versión 0.1.0 es un subconjunto: análisis estático lineal, estático no lineal con P-Delta en barras, P-Delta con fibras y grandes desplazamientos corotacionales, pandeo lineal de barras, control por desplazamiento y longitud de arco CALM con backend indefinido/no simétrico, barras solo tracción/compresión, materiales uniaxiales bilineal (con ablandamiento lineal opcional)/elastoplástico perfecto/ley asimétrica en secciones de fibra y pushover adaptativo con rótulas plásticas concentradas (fases 1 y 2 parcial del plan no lineal), modos propios y espectro de respuesta de pórticos 3D (Timoshenko, o Euler–Bernoulli si el área de cortante es 0), láminas de 3 y 4 nudos con secciones laminadas, mallado de áreas, áreas planas y axisimétricas con 2 GDL por nudo, y núcleo de sólido de 8 nudos aún sin ensamblar, con liberaciones, offsets rígidos, restricciones (diafragma, body, equal), resortes de nudo, asientos, carga sísmica por coeficiente y diagnóstico de mecanismos. No es equivalente a SAP2000 ni iguala todavía el alcance no lineal de OpenSees. Cobertura y discrepancias en `docs/compatibility-report.md`; plan para alcanzar a OpenSees en `docs/plan-opensees.md` (con PyNiteFEA y OOFEM como bases, ver `THIRD_PARTY_NOTICES.md`), cola de tareas en `docs/task-queue.md`, plan no lineal detallado en `docs/plan-no-lineal.md` y comparativa con OpenSees en `docs/comparativa-no-lineal.md`; estado para retomar el trabajo en `docs/agent-state.md`.
+La versión 0.1.0 es un subconjunto: análisis estático lineal, estático no lineal con P-Delta en barras, P-Delta con fibras y grandes desplazamientos corotacionales, pandeo lineal de barras, control por desplazamiento y longitud de arco CALM con backend indefinido/no simétrico, barras solo tracción/compresión, materiales uniaxiales bilineal (con ablandamiento lineal opcional)/elastoplástico perfecto/ley asimétrica/hormigón con histéresis/daño Mazars en secciones de fibra y pushover adaptativo con rótulas plásticas concentradas (fases 1 y 2 parcial del plan no lineal), modos propios y espectro de respuesta de pórticos 3D (Timoshenko, o Euler–Bernoulli si el área de cortante es 0), láminas de 3 y 4 nudos con secciones laminadas, mallado de áreas, áreas planas y axisimétricas con 2 GDL por nudo, y núcleo de sólido de 8 nudos aún sin ensamblar, con liberaciones, offsets rígidos, restricciones (diafragma, body, equal), resortes de nudo, asientos, carga sísmica por coeficiente y diagnóstico de mecanismos. No es equivalente a SAP2000 ni iguala todavía el alcance no lineal de OpenSees. Cobertura y discrepancias en `docs/compatibility-report.md`; plan para alcanzar a OpenSees en `docs/plan-opensees.md` (con PyNiteFEA y OOFEM como bases, ver `THIRD_PARTY_NOTICES.md`), cola de tareas en `docs/task-queue.md`, plan no lineal detallado en `docs/plan-no-lineal.md` y comparativa con OpenSees en `docs/comparativa-no-lineal.md`; estado para retomar el trabajo en `docs/agent-state.md`.
 
 ## Uso
 
@@ -17,6 +17,8 @@ cargo build --release
 ./target/release/struktal solve verification/cases/V-CTRL-002/model.json # longitud de arco (punto límite por ablandamiento)
 ./target/release/struktal solve verification/cases/V-BUCK-002/model.json # pandeo lineal (pórtico)
 ./target/release/struktal solve verification/cases/V-CORO-003/model.json # grandes desplazamientos corotacionales con fibras
+./target/release/struktal solve verification/cases/V-CONC-001/model.json # hormigón con ablandamiento e histéresis
+./target/release/struktal solve verification/cases/V-MAZ-001/model.json  # daño escalar de Mazars
 ./target/release/struktal solve verification/cases/V-PUSH-001/model.json  # pushover con rótula plástica
 ./target/release/struktal import modelo.s2k -o modelo.json
 ./target/release/struktal import modelo.s2k --allow-partial -o modelo.json   # deja fuera los casos que no puede representar
@@ -35,7 +37,7 @@ El importador es estricto (decisión 0034): si el fichero declara un caso de car
 
 | Ruta | Contenido |
 |---|---|
-| `crates/struktal-core` | Modelo canónico (esquema v18, migra los anteriores), unidades, validación, hash de snapshot |
+| `crates/struktal-core` | Modelo canónico (esquema v19, migra los anteriores), unidades, validación, hash de snapshot |
 | `crates/struktal-math` | Tripletas/CSC, contrato de solver; backends `faer-sparse-ldlt` (por defecto: LDLT SPD y LU disperso indefinido/no simétrico) y `skyline-ldlt` (referencia: LDLT de perfil y LU denso para clases no SPD) |
 | `crates/struktal-elements` | Barra 3D con cortante, liberaciones, offsets, ejes locales, cargas equivalentes, acciones en estaciones y formulación corotacional consistente; materiales uniaxiales y sección de fibra; láminas, áreas planas/axisimétricas y sólido de 8 nudos |
 | `crates/struktal-analysis` | Estática lineal, restricciones por eliminación, combinaciones, resultados, manifiesto, estados por caso |

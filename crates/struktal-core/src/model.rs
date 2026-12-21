@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v18.
+//! Canonical physical model, schema v19.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -56,7 +56,11 @@ use crate::units::{Dim, UnitSystem};
 /// v18 (2026-12-20): co-rotational large-displacement frames (`geometric:
 /// Corotational` on `NonlinearStatic`, decision 0048). Older files migrate
 /// unchanged; carrying that value in an older version is rejected.
-pub const SCHEMA_VERSION: u32 = 18;
+/// v19 (2026-12-21): concrete and Mazars damage uniaxial laws
+/// (`materials[].nonlinear.kind: Concrete | Mazars`, decision 0049). Older
+/// files migrate unchanged; carrying those kinds in an older version is
+/// rejected.
+pub const SCHEMA_VERSION: u32 = 19;
 
 pub type Name = String;
 
@@ -148,11 +152,57 @@ pub enum UniaxialLaw {
         #[serde(default = "UniaxialLaw::default_smoothing")]
         smoothing: f64,
     },
+    /// Uniaxial concrete law (decision 0049): parabolic compression up to
+    /// `peak_strain`, linear softening to `residual_strength` at
+    /// `ultimate_strain`, linear tension softening, and hysteretic
+    /// unloading/reloading with the unloading slope degrading from `e` to
+    /// `unloading_slope_ratio * e` at `ultimate_strain`.
+    Concrete {
+        /// Peak compressive strength magnitude [stress], > 0.
+        compressive_strength: f64,
+        /// Compression strain magnitude at peak stress, > 0.
+        peak_strain: f64,
+        /// Crushing strength magnitude [stress], 0 <= residual_strength <= compressive_strength.
+        residual_strength: f64,
+        /// Ultimate compression strain magnitude, > peak_strain.
+        ultimate_strain: f64,
+        /// Ratio of the unloading slope at `ultimate_strain` to the initial
+        /// tangent `e` (in (0, 1]).
+        unloading_slope_ratio: f64,
+        /// Tensile strength [stress], >= 0; zero means no tension.
+        tensile_strength: f64,
+        /// Linear tension softening stiffness magnitude [stress], > 0.
+        tension_softening_modulus: f64,
+    },
+    /// One-dimensional Mazars scalar damage law (decision 0049), reduced from
+    /// OOFEM `MazarsMaterial` (`src/sm/Materials/ConcreteMaterials/mazarsmodel.C`,
+    /// LGPL-2.1-or-later): equivalent strain from the uniaxial strain and the
+    /// lateral Poisson contraction, tensile/compressive damage functions
+    /// `gt`, `gc`, and secant unloading at the maximum damage reached.
+    Mazars {
+        /// Damage threshold strain `e0`, > 0.
+        threshold_strain: f64,
+        /// Tensile damage parameter `At`, in [0, 1].
+        tensile_parameter: f64,
+        /// Tensile damage rate `Bt`, > 0.
+        tensile_rate: f64,
+        /// Compressive damage parameter `Ac`, in [0, 1].
+        compressive_parameter: f64,
+        /// Compressive damage rate `Bc`, > 0.
+        compressive_rate: f64,
+        /// Exponent `beta` combining the two damage functions; default 1.06.
+        #[serde(default = "UniaxialLaw::default_mazars_beta")]
+        beta: f64,
+    },
 }
 
 impl UniaxialLaw {
     fn default_smoothing() -> f64 {
         15.0
+    }
+
+    fn default_mazars_beta() -> f64 {
+        1.06
     }
 
     pub fn scale_stress(&mut self, factor: f64) {
@@ -161,6 +211,19 @@ impl UniaxialLaw {
                 *yield_stress *= factor
             }
             UniaxialLaw::AsymmetricElastic { tension_modulus, .. } => *tension_modulus *= factor,
+            UniaxialLaw::Concrete {
+                compressive_strength,
+                residual_strength,
+                tensile_strength,
+                tension_softening_modulus,
+                ..
+            } => {
+                *compressive_strength *= factor;
+                *residual_strength *= factor;
+                *tensile_strength *= factor;
+                *tension_softening_modulus *= factor;
+            }
+            UniaxialLaw::Mazars { .. } => {}
         }
     }
 }

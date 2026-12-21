@@ -3303,7 +3303,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             let fiber = sc.fibers.as_ref().map(|fibers| FiberFrame {
                 fibers: fibers.iter().map(|f| FiberPoint { area: f.area, y: f.y, z: f.z }).collect(),
                 material: match mt.nonlinear {
-                    Some(law) => FiberMaterial::new(mt.e, law),
+                    Some(law) => FiberMaterial::new(mt.e, mt.nu, law),
                     None => FiberMaterial::elastic(mt.e),
                 },
                 g: props.g,
@@ -5080,6 +5080,109 @@ mod tests {
         assert_eq!(c.status.completion(), Completion::Partial);
         assert_eq!(c.status.physical_status(), PhysicalStatus::PhysicalLimit);
         assert!(c.messages.iter().any(|m| m.contains("not positive definite")), "{:?}", c.messages);
+    }
+
+    fn law_bar_model(
+        e: f64,
+        nu: f64,
+        law: serde_json::Value,
+        target: f64,
+        reference: f64,
+        steps: u32,
+    ) -> serde_json::Value {
+        let mut m = control_bar_model(
+            law,
+            serde_json::json!({"type": "Displacement", "joint": "2", "component": "UX", "target": target}),
+            steps,
+        );
+        m["schema_version"] = serde_json::json!(19);
+        m["materials"][0]["e"] = serde_json::json!(e);
+        m["materials"][0]["nu"] = serde_json::json!(nu);
+        m["joint_loads"][0]["values"][0] = serde_json::json!(reference);
+        m
+    }
+
+    #[test]
+    fn concrete_bar_tension_and_compression_match_the_closed_form_on_both_backends() {
+        let law = serde_json::json!({
+            "kind": "Concrete", "compressive_strength": 30e6, "peak_strain": 0.002,
+            "residual_strength": 5e6, "ultimate_strain": 0.01, "unloading_slope_ratio": 0.1,
+            "tensile_strength": 3e6, "tension_softening_modulus": 30e9
+        });
+        let (e, a, l) = (30e9, 1e-3, 2.0);
+        // Compression at eps = -0.006: sigma = -17.5 MPa, N = -17.5 kN.
+        let compression_force = -17.5e6 * a;
+        // Tension at eps = +0.00015: sigma = 1.5 MPa, N = 1.5 kN.
+        let tension_force = 1.5e6 * a;
+        for backend in Backend::all() {
+            for (target_index, force, expected_reaction) in
+                [(-0.006 * l, compression_force, -compression_force), (0.00015 * l, tension_force, -tension_force)]
+            {
+                let model = law_bar_model(e, 0.2, law.clone(), target_index, force, 4);
+                let r = run_control(model, backend);
+                let c = r.cases.first().expect("one case");
+                assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+                let nr = c.nonlinear.as_ref().expect("nonlinear result");
+                assert_eq!(nr.control, "displacement");
+                assert!((nr.load_factor - 1.0).abs() < 1e-10, "{backend:?}: {}", nr.load_factor);
+                assert!((nr.controlled_displacement.expect("u") - target_index).abs() < 1e-14);
+                let tip = c.joints.iter().find(|j| j.joint == "2").expect("2");
+                let base = c.joints.iter().find(|j| j.joint == "1").expect("1");
+                assert!((tip.displacement[0] - target_index).abs() < 1e-14, "{backend:?}");
+                assert!(
+                    (base.reaction.expect("r")[0] - expected_reaction).abs() < 1e-6,
+                    "{backend:?}: {} vs {expected_reaction}",
+                    base.reaction.expect("r")[0]
+                );
+                let checks = c.checks.as_ref().expect("checks");
+                assert!(
+                    checks.residual_relative < 1e-10 && checks.equilibrium_force_error < 1e-9,
+                    "{backend:?}: {checks:?}"
+                );
+            }
+        }
+        // Subdividing the monotonic path does not change the committed result.
+        let one = run_control(law_bar_model(e, 0.2, law.clone(), -0.006 * l, compression_force, 1), Backend::Faer);
+        let many = run_control(law_bar_model(e, 0.2, law, -0.006 * l, compression_force, 12), Backend::Faer);
+        let r1 = one.cases[0].joints.iter().find(|j| j.joint == "1").expect("1").reaction.expect("r");
+        let r2 = many.cases[0].joints.iter().find(|j| j.joint == "1").expect("1").reaction.expect("r");
+        assert!((r1[0] - r2[0]).abs() < 1e-6, "{r1:?} vs {r2:?}");
+    }
+
+    #[test]
+    fn mazars_bar_tension_and_compression_match_the_damage_formula_on_both_backends() {
+        let law = serde_json::json!({
+            "kind": "Mazars", "threshold_strain": 1e-4,
+            "tensile_parameter": 0.8, "tensile_rate": 2000.0,
+            "compressive_parameter": 0.8, "compressive_rate": 1000.0, "beta": 1.06
+        });
+        let (e, nu, a, l) = (30e9, 0.2, 1e-3, 2.0);
+        let eps_t: f64 = 4e-4;
+        let damage_t = 1.0 - 0.2 * 1e-4 / eps_t - 0.8 * (-2000.0 * (eps_t - 1e-4)).exp();
+        let force_t = (1.0 - damage_t) * e * eps_t * a;
+        let eps_c: f64 = -0.001;
+        let kappa_c = std::f64::consts::SQRT_2 * nu * (-eps_c);
+        let damage_c = 1.0 - 0.2 * 1e-4 / kappa_c - 0.8 * (-1000.0 * (kappa_c - 1e-4)).exp();
+        let force_c = (1.0 - damage_c) * e * eps_c * a;
+        for backend in Backend::all() {
+            for (target, force) in [(eps_t * l, force_t), (eps_c * l, force_c)] {
+                let model = law_bar_model(e, nu, law.clone(), target, force, 4);
+                let r = run_control(model, backend);
+                let c = r.cases.first().expect("one case");
+                assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+                let nr = c.nonlinear.as_ref().expect("nonlinear result");
+                assert!((nr.load_factor - 1.0).abs() < 1e-9, "{backend:?}: {}", nr.load_factor);
+                let base = c.joints.iter().find(|j| j.joint == "1").expect("1");
+                assert!(
+                    (base.reaction.expect("r")[0] + force).abs() < 1e-4 * force.abs().max(1.0),
+                    "{backend:?}: {} vs {}",
+                    base.reaction.expect("r")[0],
+                    -force
+                );
+                let checks = c.checks.as_ref().expect("checks");
+                assert!(checks.residual_relative < 1e-9, "{backend:?}: {checks:?}");
+            }
+        }
     }
 
     #[test]

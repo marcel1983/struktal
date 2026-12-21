@@ -1,6 +1,6 @@
 # Cola de tareas del plan OpenSees
 
-Estado de la integración (2026-12-20): esquema v18; 89/89 casos de verificación con ambos backends y 288 pruebas. Tareas 5, 6, 7 y 8 completadas (decisiones 0045–0048); siguiente: tarea 9.
+Estado de la integración (2026-12-21): esquema v19; 91/91 casos de verificación con ambos backends y 294 pruebas. Tareas 5, 6, 7, 8 y 9 completadas (decisiones 0045–0049); siguiente: tarea 10.
 
 Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (modelo/validación, cálculo, prueba independiente, comparación externa si aplica, documentación y comprobaciones locales), pasarla a `hecho` en este archivo y en `docs/agent-state.md`, actualizar el PR y repetir con la siguiente. No se abre un PR nuevo apilado sobre otro: se sigue en la rama/PR activos hasta que se integren.
 
@@ -17,7 +17,7 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Hecho (decisión 0046) |
 | 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Hecho (decisión 0047) |
 | 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Hecho (decisión 0048) |
-| 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Pendiente |
+| 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Hecho (decisión 0049) |
 | 10 | Enlaces no lineales, cables y tendones (F04-007, F12-003, F05-001/002) | F3 | OpenSees `zeroLength`/`twoNodeLink`; OOFEM | Pendiente |
 | 11 | Historia temporal lineal y no lineal (F11-001..004) | F5 | OOFEM `nlineardynamic.C`, `diidynamic.C` | Pendiente |
 | 12 | Láminas por capas y sólidos no lineales (F03-004..007) | F6 | OOFEM `Shells/mitc4.C`, `shell7base.C` | Pendiente |
@@ -144,9 +144,9 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 
 ## F12 — No lineal
 
-- [ ] **T-054** F12-001 — Materiales uniaxiales (acero y hormigón) con commit/revert. *Criterio*: tracción, compresión y descarga contra el resorte equivalente. *Parcial*: Bilinear (con ablandamiento lineal para hardening negativo), ElasticPerfectlyPlastic y AsymmetricElastic (V-NL-001/002, V-MAT-001, V-CTRL-001/002, decisiones 0029, 0032 y 0046); faltan hormigón e histéresis. *Depende de*: —
+- [ ] **T-054** F12-001 — Materiales uniaxiales (acero y hormigón) con commit/revert. *Criterio*: tracción, compresión y descarga contra el resorte equivalente. *Parcial*: Bilinear (con ablandamiento lineal para hardening negativo), ElasticPerfectlyPlastic, AsymmetricElastic (V-NL-001/002, V-MAT-001, V-CTRL-001/002, decisiones 0029, 0032 y 0046), Concrete (envolvente de hormigón e histéresis de descarga/recarga, V-CONC-001) y Mazars (daño escalar reducido de OOFEM, V-MAZ-001, decisión 0049); faltan Steel02, Hysteretic genérico y ElasticPPGap. *Depende de*: —
 - [x] **T-055** F12-002 — Rótulas plásticas (momento y axial). *Criterio*: viga con rótula contra el mecanismo plástico. *Cumplido*: rótulas concentradas en extremos con `sections[].plastic` y `LoadCase::Pushover` adaptativo (PyNiteFEA, decisión 0045), V-PUSH-001 contra la superficie P-M; 5 pruebas de plasticidad, 2 de análisis y 4 de validación. *Depende de*: T-054
-- [ ] **T-056** F12-002 — Interacción P-M-M. *Criterio*: sección con su superficie de interacción. *Parcial*: plasticidad distribuida con fibra (V-NL-002) y superficie concentrada `SteelSection.Phi/G` P-M-M (V-PUSH-001, decisión 0045); faltan ciclos/histéresis y superficies personalizadas. *Depende de*: T-055
+- [ ] **T-056** F12-002 — Interacción P-M-M. *Criterio*: sección con su superficie de interacción. *Parcial*: plasticidad distribuida con fibra (V-NL-002) y superficie concentrada `SteelSection.Phi/G` P-M-M (V-PUSH-001, decisión 0045); las leyes de fibra admiten hormigón histéretico y daño Mazars desde la decisión 0049, pero faltan ciclos de rótulas concentradas y superficies personalizadas. *Depende de*: T-055
 - [ ] **T-057** F12-003 — Links no lineales: gap y hook. *Criterio*: ciclo de carga con apertura y cierre. *Depende de*: —
 - [ ] **T-058** F12-003 — Fricción, aisladores y amortiguadores no lineales. *Criterio*: ciclo con histeresis conocida. *Depende de*: T-057
 - [x] **T-059** F12-004 — Grandes desplazamientos (corotacional) y P-Delta con fibras. *Criterio*: columna con su pandeo aproximado. *Cumplido*: `geometric: Corotational` (esquema v18, resultados v7) con tríada media nodal, tangente consistente por números duales y pasos con recorte adaptativo; P-Delta con secciones de fibra; V-CORO-001 (gran giro contra arco circular), V-CORO-002 (P-Delta con fibras contra funciones de estabilidad) y V-CORO-003 (fibra elastoplástica corotacional contra suma de fibras), ambos backends y decisión 0048. *Depende de*: T-035
