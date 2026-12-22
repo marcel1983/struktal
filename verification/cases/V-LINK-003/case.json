@@ -1,0 +1,77 @@
+{
+  "case_id": "V-LINK-003",
+  "title": "Bilinear kinematic-hardening link parallel to an axial bar against the closed form",
+  "feature_ids": [
+    "F12-003",
+    "F04-007"
+  ],
+  "model": "model.json",
+  "model_sha256": "aaf54e654b663bf3ac2968ead9a47365523d7890eabc95c2d97632d2bc73a42d",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Bilinear kinematic-hardening link F = fy + b k (u - uy) after yield uy = fy/k, parallel to an axial bar kf",
+    "derivation": [
+      "yield displacement uy = 4000.0/2000000.0 = 0.002 m; total force at yield = kf uy + fy = 6000.0 N",
+      "post-yield tangent kf + b kb = 1200000.0 N/m; u = uy + (P - Fy_total)/tangent = 0.005333333333333334 m",
+      "link force = 4666.666666666667 N, frame axial force = 5333.333333333334 N, reaction = -P"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "NL",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.005333333333333334,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "NL",
+      "entity": "A",
+      "component": "FX",
+      "value": -10000.0,
+      "unit": "N"
+    },
+    {
+      "result": "link_relative",
+      "case": "NL",
+      "entity": "SLIP",
+      "component": "UX",
+      "value": 0.005333333333333334,
+      "unit": "m"
+    },
+    {
+      "result": "link_force",
+      "case": "NL",
+      "entity": "SLIP",
+      "component": "FX",
+      "value": 4666.666666666667,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "NL",
+      "entity": "BAR",
+      "component": "P",
+      "value": 5333.333333333334,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "nonlinear_load_factor",
+      "case": "NL",
+      "entity": "",
+      "component": "",
+      "value": 1.0,
+      "unit": "1"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

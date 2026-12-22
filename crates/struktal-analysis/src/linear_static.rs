@@ -4,11 +4,14 @@ use std::collections::{BTreeSet, HashMap};
 
 use std::time::Instant;
 use struktal_core::{
-    Combination, FrameLoadKind, GeometricNonlinearity, LoadCase, LoadDirection, NonlinearControl, Snapshot,
+    Cable, Combination, FrameLoadKind, GeometricNonlinearity, LinkLaw, LoadCase, LoadDirection, NonlinearControl,
+    Snapshot,
 };
+use struktal_elements::cable::{self, CableStiffness};
 use struktal_elements::corotational::{self, CorotGeometry};
 use struktal_elements::fibers::{self, FiberMaterial, FiberPoint, FiberState};
 use struktal_elements::frame3d::{self, LinearSegment, LocalSpanLoads, Mat12, SectionProps, Vec3};
+use struktal_elements::link::{self, LinkState};
 use struktal_elements::plasticity::{self, PLASTIC_TOL, SteelYield};
 use struktal_elements::release::Condensation;
 
@@ -42,6 +45,8 @@ pub(crate) struct Response {
     pub joints: Vec<JointResult>,
     pub frames: Vec<FrameResult>,
     pub areas: Vec<AreaResult>,
+    pub links: Vec<LinkResult>,
+    pub cables: Vec<CableResult>,
     reaction_res: [f64; 6],
     gross: [f64; 2],
     reaction_work: f64,
@@ -316,6 +321,39 @@ fn build_case_loads(
             resultant[3 + k] += sc * jl.values[3 + k];
         }
     }
+    for tendon in &m.tendons {
+        let sc = pscale(&tendon.pattern);
+        if sc == 0.0 {
+            continue;
+        }
+        let pts: Vec<[f64; 3]> = tendon.joints.iter().map(|name| s.joint_xyz(s.joint_index[name])).collect();
+        for (k, name) in tendon.joints.iter().enumerate() {
+            let mut force = [0.0; 3];
+            if k > 0 {
+                let a = pts[k];
+                let b = pts[k - 1];
+                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                for c in 0..3 {
+                    force[c] += tendon.force * d[c] / len;
+                }
+            }
+            if k + 1 < tendon.joints.len() {
+                let a = pts[k];
+                let b = pts[k + 1];
+                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                for c in 0..3 {
+                    force[c] += tendon.force * d[c] / len;
+                }
+            }
+            let j = s.joint_index[name];
+            for c in 0..3 {
+                joint_loads[6 * j + c] += sc * force[c];
+            }
+            add_resultant(&mut resultant, pts[k], [sc * force[0], sc * force[1], sc * force[2]]);
+        }
+    }
     for (p, forces) in auto {
         let sc = scale_of.get(p).copied().unwrap_or(0.0);
         if sc == 0.0 {
@@ -359,6 +397,25 @@ fn build_case_loads(
         for (f, &(_, _, sec, mat)) in s.frame_refs.iter().enumerate() {
             let w = m.materials[mat].unit_weight * m.sections[sec].area * sc;
             add_uniform(&mut span, &mut resultant, f, [0.0, 0.0, -w]);
+        }
+        for cable in &m.cables {
+            let mat = m.materials.iter().find(|x| x.name == cable.material).expect("validated cable material");
+            let i = s.joint_index[&cable.i];
+            let j = s.joint_index[&cable.j];
+            let xi = s.joint_xyz(i);
+            let xj = s.joint_xyz(j);
+            let len = ((xj[0] - xi[0]).powi(2) + (xj[1] - xi[1]).powi(2) + (xj[2] - xi[2]).powi(2)).sqrt();
+            let total = mat.unit_weight * cable.area * len * sc;
+            if total == 0.0 {
+                continue;
+            }
+            let half = [0.0, 0.0, -0.5 * total];
+            for (n, at) in [(i, xi), (j, xj)] {
+                for c in 0..3 {
+                    joint_loads[6 * n + c] += half[c];
+                }
+                add_resultant(&mut resultant, at, half);
+            }
         }
     }
     for fl in &m.frame_loads {
@@ -568,14 +625,138 @@ fn axial_forces(frames: &[FrameData], fst: &[FrameStiffness], cl: &CaseLoads, u:
         .collect()
 }
 
+/// Link component definitions with resolved joint indices and global DOF pairs.
+struct LinkRef {
+    components: Vec<LinkComponentRef>,
+}
+
+struct LinkComponentRef {
+    gi: usize,
+    gj: usize,
+    law: LinkLaw,
+}
+
+fn link_refs(s: &Snapshot) -> Vec<LinkRef> {
+    s.model
+        .links
+        .iter()
+        .map(|l| {
+            let i = s.joint_index[&l.i];
+            let j = s.joint_index[&l.j];
+            LinkRef {
+                components: l
+                    .components
+                    .iter()
+                    .map(|c| {
+                        let d = c.component.index();
+                        LinkComponentRef { gi: 6 * i + d, gj: 6 * j + d, law: c.law }
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn cable_initial_tension(s: &Snapshot, cable: &Cable) -> f64 {
+    if let Some(t) = cable.initial_tension {
+        return t;
+    }
+    if let Some(sag) = cable.sag {
+        let mat = s.model.materials.iter().find(|m| m.name == cable.material).expect("validated cable material");
+        let i = s.joint_index[&cable.i];
+        let j = s.joint_index[&cable.j];
+        let xi = s.joint_xyz(i);
+        let xj = s.joint_xyz(j);
+        let lh = ((xj[0] - xi[0]).powi(2) + (xj[1] - xi[1]).powi(2)).sqrt();
+        return cable::parabolic_tension(mat.unit_weight * cable.area, lh, sag);
+    }
+    0.0
+}
+
+fn cable_data(s: &Snapshot, cable: &Cable) -> CableStiffness {
+    let mat = s.model.materials.iter().find(|m| m.name == cable.material).expect("validated cable material");
+    let i = s.joint_index[&cable.i];
+    let j = s.joint_index[&cable.j];
+    cable::stiffness(s.joint_xyz(i), s.joint_xyz(j), mat.e, cable.area, cable_initial_tension(s, cable))
+}
+
+fn add_scalar_pair(tb: &mut TripletBuilder, map: &DofMap, ga: usize, gb: usize, v: f64) -> Result<(), String> {
+    if v == 0.0 {
+        return Ok(());
+    }
+    for &(ea, ca) in map.terms(ga) {
+        for &(eb, cb) in map.terms(gb) {
+            tb.add(ea, eb, ca * cb * v).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn add_matrix_block(
+    tb: &mut TripletBuilder,
+    map: &DofMap,
+    base_a: usize,
+    base_b: usize,
+    m: &[[f64; 3]; 3],
+    sign: f64,
+) -> Result<(), String> {
+    for (a, row) in m.iter().enumerate() {
+        for (b, &v) in row.iter().enumerate() {
+            add_scalar_pair(tb, map, base_a + a, base_b + b, sign * v)?;
+        }
+    }
+    Ok(())
+}
+
+/// Internal force vector of the initial cable tensions at zero displacement.
+fn cable_initial_internal(s: &Snapshot) -> Vec<f64> {
+    let mut f = vec![0.0; 6 * s.model.joints.len()];
+    for cable in &s.model.cables {
+        let data = cable_data(s, cable);
+        if data.tension0 == 0.0 {
+            continue;
+        }
+        let i = s.joint_index[&cable.i];
+        let j = s.joint_index[&cable.j];
+        for d in 0..3 {
+            let v = data.tension0 * data.e1[d];
+            f[6 * i + d] -= v;
+            f[6 * j + d] += v;
+        }
+    }
+    f
+}
+
+/// Reduces the external load vector and subtracts the cable initial-tension
+/// internal forces: the linear system is K u = f_ext - f0.
+fn reduced_external_rhs(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    fst: &[FrameStiffness],
+    area_data: &[AreaData],
+    cl: &CaseLoads,
+    held: &[[bool; 6]],
+) -> Vec<f64> {
+    let mut rhs = map.reduce(&effective_loads(s, frames, fst, area_data, cl, held));
+    let f0 = map.reduce(&cable_initial_internal(s));
+    for (a, b) in rhs.iter_mut().zip(f0) {
+        *a -= b;
+    }
+    rhs
+}
+
 /// Assembles the reduced stiffness Cᵀ K C from the frames in the given
-/// stiffness state, the areas and the joint springs.
+/// stiffness state, the areas, the joint springs, the links and the cables.
+/// `link_tangents`, when given, holds one tangent per component of each link
+/// in model order; otherwise the initial tangent of each component is used.
 fn assemble_stiffness(
     s: &Snapshot,
     map: &DofMap,
     frames: &[FrameData],
     fst: &[FrameStiffness],
     area_data: &[AreaData],
+    link_tangents: Option<&[Vec<f64>]>,
 ) -> Result<struktal_math::Csc, String> {
     let mut tb = TripletBuilder::new(map.n).map_err(|e| e.to_string())?;
     for (fd, fs) in frames.iter().zip(fst) {
@@ -634,6 +815,31 @@ fn assemble_stiffness(
                 }
             }
         }
+    }
+    for (li, link) in link_refs(s).iter().enumerate() {
+        for (ci, component) in link.components.iter().enumerate() {
+            let k = link_tangents
+                .and_then(|t| t.get(li))
+                .and_then(|v| v.get(ci))
+                .copied()
+                .unwrap_or_else(|| link::initial_tangent(component.law));
+            if k == 0.0 {
+                continue;
+            }
+            add_scalar_pair(&mut tb, map, component.gi, component.gj, -k)?;
+            add_scalar_pair(&mut tb, map, component.gi, component.gi, k)?;
+            add_scalar_pair(&mut tb, map, component.gj, component.gj, k)?;
+            add_scalar_pair(&mut tb, map, component.gj, component.gi, -k)?;
+        }
+    }
+    for cable in &s.model.cables {
+        let data = cable_data(s, cable);
+        let i = s.joint_index[&cable.i];
+        let j = s.joint_index[&cable.j];
+        add_matrix_block(&mut tb, map, 6 * i, 6 * i, &data.block, 1.0)?;
+        add_matrix_block(&mut tb, map, 6 * i, 6 * j, &data.block, -1.0)?;
+        add_matrix_block(&mut tb, map, 6 * j, 6 * i, &data.block, -1.0)?;
+        add_matrix_block(&mut tb, map, 6 * j, 6 * j, &data.block, 1.0)?;
     }
     Ok(tb.to_csc())
 }
@@ -733,7 +939,14 @@ fn run_buckling_case<F>(
     respond: &F,
 ) -> CaseResult
 where
-    F: Fn(&[FrameStiffness], Option<&[Option<[f64; 12]>]>, Option<&[CorotFrameEnds]>, &CaseLoads, &[f64]) -> Response,
+    F: Fn(
+        &[FrameStiffness],
+        Option<&[Option<[f64; 12]>]>,
+        Option<&[CorotFrameEnds]>,
+        &CaseLoads,
+        &[f64],
+        Option<&[[f64; 6]]>,
+    ) -> Response,
 {
     const KIND: &str = "buckling";
     if modes == 0 {
@@ -779,8 +992,8 @@ where
         );
     }
     let u_ref = map.expand(&x_ref);
-    let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work } =
-        respond(linear_fst, None, None, cl, &u_ref);
+    let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work, .. } =
+        respond(linear_fst, None, None, cl, &u_ref, None);
     let residual_relative = relative_residual(k, &x_ref, &rhs);
     let model_size = (0..3)
         .map(|axis| {
@@ -889,6 +1102,8 @@ where
         nonlinear: None,
         pushover: None,
         buckling: Some(BucklingResult { modes: out_modes, iterations: r.iterations, converged: r.converged }),
+        links: vec![],
+        cables: vec![],
     }
 }
 
@@ -1004,6 +1219,25 @@ fn rounding_only(
     for a in areas {
         for (r, &d) in a.dofs.iter().enumerate() {
             full[d] += a.k_global[r][r].abs();
+        }
+    }
+    for link in &s.model.links {
+        let i = s.joint_index[&link.i];
+        let j = s.joint_index[&link.j];
+        for component in &link.components {
+            let d = component.component.index();
+            let k = link::initial_tangent(component.law);
+            full[6 * i + d] += k;
+            full[6 * j + d] += k;
+        }
+    }
+    for cable in &s.model.cables {
+        let data = cable_data(s, cable);
+        let i = s.joint_index[&cable.i];
+        let j = s.joint_index[&cable.j];
+        for d in 0..3 {
+            full[6 * i + d] += data.block[d][d].abs();
+            full[6 * j + d] += data.block[d][d].abs();
         }
     }
     for (j, joint) in s.model.joints.iter().enumerate() {
@@ -1125,8 +1359,9 @@ fn failed_case(name: &str, kind: &str, c: Completion, p: PhysicalStatus, message
         envelope: None,
         nonlinear: None,
         pushover: None,
-
         buckling: None,
+        links: vec![],
+        cables: vec![],
     }
 }
 
@@ -1266,8 +1501,8 @@ fn run_tc_case(
             GeometricNonlinearity::None => {
                 let fst = active_stiffness(frames, linear_fst, &active);
                 cl.f_full = case_nodal_loads(frames, &fst, area_data, cl);
-                let rhs = map.reduce(&effective_loads(s, frames, &fst, area_data, cl, &held));
-                let k = assemble_stiffness(s, map, frames, &fst, area_data).map_err(|msg| {
+                let rhs = reduced_external_rhs(s, map, frames, &fst, area_data, cl, &held);
+                let k = assemble_stiffness(s, map, frames, &fst, area_data, None).map_err(|msg| {
                     failed_case(name, "nonlinear_static", Completion::Error, PhysicalStatus::Indeterminate, vec![msg])
                 })?;
                 let x = if map.n == 0 {
@@ -1308,10 +1543,10 @@ fn run_tc_case(
             GeometricNonlinearity::PDelta => {
                 let mut fst_cur = active_stiffness(frames, linear_fst, &active);
                 cl.f_full = case_nodal_loads(frames, &fst_cur, area_data, cl);
-                let mut k_cur = assemble_stiffness(s, map, frames, &fst_cur, area_data).map_err(|msg| {
+                let mut k_cur = assemble_stiffness(s, map, frames, &fst_cur, area_data, None).map_err(|msg| {
                     failed_case(name, "nonlinear_static", Completion::Error, PhysicalStatus::Indeterminate, vec![msg])
                 })?;
-                let mut rhs_cur = map.reduce(&effective_loads(s, frames, &fst_cur, area_data, cl, &held));
+                let mut rhs_cur = reduced_external_rhs(s, map, frames, &fst_cur, area_data, cl, &held);
                 let mut x_cur = if map.n == 0 {
                     Vec::new()
                 } else {
@@ -1364,8 +1599,8 @@ fn run_tc_case(
                         }
                     }
                     cl.f_full = case_nodal_loads(frames, &new_fst, area_data, cl);
-                    let new_rhs = map.reduce(&effective_loads(s, frames, &new_fst, area_data, cl, &held));
-                    let new_k = assemble_stiffness(s, map, frames, &new_fst, area_data).map_err(|msg| {
+                    let new_rhs = reduced_external_rhs(s, map, frames, &new_fst, area_data, cl, &held);
+                    let new_k = assemble_stiffness(s, map, frames, &new_fst, area_data, None).map_err(|msg| {
                         failed_case(
                             name,
                             "nonlinear_static",
@@ -1475,6 +1710,8 @@ struct MaterialEval {
     f_int_red: Vec<f64>,
     k_t: struktal_math::Csc,
     trial_states: Vec<Option<Vec<FiberState>>>,
+    trial_link_states: Vec<Vec<LinkState>>,
+    link_forces: Vec<[f64; 6]>,
     /// Local end forces of fiber frames (with the geometric contribution added
     /// when `geometric` is P-Delta).
     fiber_ends: Vec<Option<[f64; 12]>>,
@@ -1501,6 +1738,31 @@ fn commit_trial_states(committed: &mut [Option<Vec<FiberState>>], trial: &mut [O
     }
 }
 
+/// Committed state of the material-nonlinearity path: fiber states plus one
+/// link state per link component (decision 0050).
+struct MaterialState {
+    fibers: Vec<Option<Vec<FiberState>>>,
+    links: Vec<Vec<LinkState>>,
+}
+
+fn initial_material_state(frames: &[FrameData], links: &[struktal_core::Link]) -> MaterialState {
+    MaterialState {
+        fibers: initial_fiber_states(frames),
+        links: links.iter().map(|l| vec![LinkState::default(); l.components.len()]).collect(),
+    }
+}
+
+fn commit_material_state(
+    committed: &mut MaterialState,
+    fiber_trial: &mut [Option<Vec<FiberState>>],
+    link_trial: &mut [Vec<LinkState>],
+) {
+    commit_trial_states(&mut committed.fibers, fiber_trial);
+    for (slot, trial) in committed.links.iter_mut().zip(link_trial.iter_mut()) {
+        *slot = std::mem::take(trial);
+    }
+}
+
 /// Evaluates internal forces, tangent stiffness and trial fiber states at a
 /// free displacement vector for the material nonlinearity path (decision 0029).
 /// With `geometric: PDelta` (decision 0048) both fiber and elastic frames add
@@ -1515,7 +1777,7 @@ fn evaluate_material(
     area_data: &[AreaData],
     cl: &CaseLoads,
     geometric: GeometricNonlinearity,
-    committed: &[Option<Vec<FiberState>>],
+    committed: &MaterialState,
     x: &[f64],
     manifest: &mut Manifest,
 ) -> Result<MaterialEval, String> {
@@ -1525,6 +1787,9 @@ fn evaluate_material(
     let mut f_int_full = vec![0.0; ndof];
     let mut fst_iter = linear_fst.to_vec();
     let mut trial_states: Vec<Option<Vec<FiberState>>> = vec![None; frames.len()];
+    let mut trial_link_states: Vec<Vec<LinkState>> = vec![vec![]; m.links.len()];
+    let mut link_forces: Vec<[f64; 6]> = vec![[0.0; 6]; m.links.len()];
+    let mut link_tangents: Vec<Vec<f64>> = vec![vec![]; m.links.len()];
     let mut fiber_ends: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
     let mut fiber_geometric: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
     let pdelta = geometric == GeometricNonlinearity::PDelta;
@@ -1538,7 +1803,7 @@ fn evaluate_material(
                 ff.g,
                 ff.j,
                 &ff.fibers,
-                committed[f].as_ref().expect("fiber state"),
+                committed.fibers[f].as_ref().expect("fiber state"),
                 &ul,
             );
             let mut ends = resp.end_forces;
@@ -1602,6 +1867,36 @@ fn evaluate_material(
             f_int_full[d] += row.iter().zip(&ue).map(|(k, v)| k * v).sum::<f64>();
         }
     }
+    for (li, link) in m.links.iter().enumerate() {
+        let i = s.joint_index[&link.i];
+        let j = s.joint_index[&link.j];
+        let mut states = vec![LinkState::default(); link.components.len()];
+        let mut tangents = vec![0.0; link.components.len()];
+        for (ci, component) in link.components.iter().enumerate() {
+            let d = component.component.index();
+            let delta = u_full[6 * j + d] - u_full[6 * i + d];
+            let out = link::response(component.law, delta, committed.links[li][ci]);
+            f_int_full[6 * i + d] -= out.force;
+            f_int_full[6 * j + d] += out.force;
+            link_forces[li][d] = out.force;
+            states[ci] = out.state;
+            tangents[ci] = out.tangent;
+        }
+        trial_link_states[li] = states;
+        link_tangents[li] = tangents;
+    }
+    for cable in &m.cables {
+        let i = s.joint_index[&cable.i];
+        let j = s.joint_index[&cable.j];
+        let data = cable_data(s, cable);
+        let ui = [u_full[6 * i], u_full[6 * i + 1], u_full[6 * i + 2]];
+        let uj = [u_full[6 * j], u_full[6 * j + 1], u_full[6 * j + 2]];
+        let (fj, _) = data.response(ui, uj);
+        for d in 0..3 {
+            f_int_full[6 * i + d] -= fj[d];
+            f_int_full[6 * j + d] += fj[d];
+        }
+    }
     for (j, joint) in m.joints.iter().enumerate() {
         for (d, &kd) in joint.springs.iter().enumerate() {
             if kd != 0.0 {
@@ -1610,9 +1905,18 @@ fn evaluate_material(
         }
     }
     let t_asm = Instant::now();
-    let k_t = assemble_stiffness(s, map, frames, &fst_iter, area_data)?;
+    let k_t = assemble_stiffness(s, map, frames, &fst_iter, area_data, Some(&link_tangents))?;
     manifest.timings.assembly_s += t_asm.elapsed().as_secs_f64();
-    Ok(MaterialEval { f_int_red: map.reduce(&f_int_full), k_t, trial_states, fiber_ends, fiber_geometric, fst_iter })
+    Ok(MaterialEval {
+        f_int_red: map.reduce(&f_int_full),
+        k_t,
+        trial_states,
+        trial_link_states,
+        link_forces,
+        fiber_ends,
+        fiber_geometric,
+        fst_iter,
+    })
 }
 
 fn factor_timed(
@@ -1661,6 +1965,7 @@ fn build_bordered(k: &struktal_math::Csc, col: &[f64], row: &[f64], bottom: f64)
 struct ControlOutcome {
     u: Vec<f64>,
     fiber_ends: Vec<Option<[f64; 12]>>,
+    link_forces: Vec<[f64; 6]>,
     residual_relative: f64,
     iterations: u32,
     external_work: f64,
@@ -1693,18 +1998,15 @@ struct ArcTrial {
     x: Vec<f64>,
     lambda: f64,
     trial_states: Vec<Option<Vec<FiberState>>>,
+    trial_link_states: Vec<Vec<LinkState>>,
+    link_forces: Vec<[f64; 6]>,
     fiber_ends: Vec<Option<[f64; 12]>>,
     iterations: u32,
     residual_relative: f64,
 }
 
 impl MaterialContext<'_> {
-    fn evaluate(
-        &self,
-        committed: &[Option<Vec<FiberState>>],
-        x: &[f64],
-        manifest: &mut Manifest,
-    ) -> Result<MaterialEval, String> {
+    fn evaluate(&self, committed: &MaterialState, x: &[f64], manifest: &mut Manifest) -> Result<MaterialEval, String> {
         evaluate_material(
             self.s,
             self.map,
@@ -1742,7 +2044,7 @@ impl MaterialContext<'_> {
     #[allow(clippy::too_many_arguments)]
     fn arc_length_trial(
         &self,
-        committed: &[Option<Vec<FiberState>>],
+        committed: &MaterialState,
         x0: &[f64],
         lambda0: f64,
         prev_inc: &Option<(Vec<f64>, f64)>,
@@ -1848,6 +2150,8 @@ impl MaterialContext<'_> {
                     x,
                     lambda,
                     trial_states: eval.trial_states,
+                    trial_link_states: eval.trial_link_states,
+                    link_forces: eval.link_forces,
                     fiber_ends: eval.fiber_ends,
                     iterations: iters,
                     residual_relative: rel,
@@ -1975,7 +2279,7 @@ fn run_controlled_case(
                 ));
             }
             let f_ref_norm = f_ref_norm2.sqrt();
-            let mut committed = initial_fiber_states(frames);
+            let mut committed = initial_material_state(frames, &s.model.links);
             let mut x = vec![0.0; map.n];
             let mut lambda = 0.0_f64;
             let mut prev_u = vec![0.0; ndof];
@@ -1984,6 +2288,7 @@ fn run_controlled_case(
             let mut total_iters = 0u32;
             let mut final_res = 1.0_f64;
             let mut final_ends: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
+            let mut final_link_forces: Vec<[f64; 6]> = vec![[0.0; 6]; s.model.links.len()];
             let target_scale = target.abs().max(f64::MIN_POSITIVE);
             for step in 1..=steps {
                 let target_k = target * f64::from(step) / f64::from(steps);
@@ -2001,8 +2306,9 @@ fn run_controlled_case(
                     last_rel = rel;
                     if rel <= tolerance && g_rel <= tolerance {
                         let mut eval = eval;
-                        commit_trial_states(&mut committed, &mut eval.trial_states);
+                        commit_material_state(&mut committed, &mut eval.trial_states, &mut eval.trial_link_states);
                         final_ends = eval.fiber_ends;
+                        final_link_forces = eval.link_forces;
                         final_res = rel;
                         converged = true;
                         break;
@@ -2077,6 +2383,7 @@ fn run_controlled_case(
             Ok(ControlOutcome {
                 u,
                 fiber_ends: final_ends,
+                link_forces: final_link_forces,
                 residual_relative: final_res,
                 iterations: total_iters,
                 external_work,
@@ -2095,7 +2402,7 @@ fn run_controlled_case(
         } => {
             let psi2 = psi * psi;
             let f2 = f_ref_norm2;
-            let mut committed = initial_fiber_states(frames);
+            let mut committed = initial_material_state(frames, &s.model.links);
             let mut x = vec![0.0; map.n];
             let mut lambda = 0.0_f64;
             let mut prev_u = vec![0.0; ndof];
@@ -2105,6 +2412,7 @@ fn run_controlled_case(
             let mut total_iters = 0u32;
             let mut delta_l = initial_step_length.unwrap_or(*step_length);
             let mut final_ends: Vec<Option<[f64; 12]>> = vec![None; frames.len()];
+            let mut final_link_forces: Vec<[f64; 6]> = vec![[0.0; 6]; s.model.links.len()];
             let mut final_res = 1.0_f64;
             for step in 1..=steps {
                 let x0 = x.clone();
@@ -2119,14 +2427,17 @@ fn run_controlled_case(
                                 x: x_new,
                                 lambda: lambda_new,
                                 mut trial_states,
+                                mut trial_link_states,
+                                link_forces,
                                 fiber_ends,
                                 iterations,
                                 residual_relative,
                             } = t;
-                            commit_trial_states(&mut committed, &mut trial_states);
+                            commit_material_state(&mut committed, &mut trial_states, &mut trial_link_states);
                             x = x_new;
                             lambda = lambda_new;
                             final_ends = fiber_ends;
+                            final_link_forces = link_forces;
                             final_res = residual_relative;
                             total_iters += iterations;
                             let d_new: Vec<f64> = x.iter().zip(&x0).map(|(a, b)| a - b).collect();
@@ -2203,6 +2514,7 @@ fn run_controlled_case(
             Ok(ControlOutcome {
                 u,
                 fiber_ends: final_ends,
+                link_forces: final_link_forces,
                 residual_relative: final_res,
                 iterations: total_iters,
                 external_work,
@@ -2217,6 +2529,7 @@ fn run_controlled_case(
 struct MaterialOutcome {
     u: Vec<f64>,
     fiber_ends: Vec<Option<[f64; 12]>>,
+    link_forces: Vec<[f64; 6]>,
     fiber_geometric: Vec<Option<[f64; 12]>>,
     fst_case: Vec<FrameStiffness>,
     residual_relative: f64,
@@ -2250,7 +2563,7 @@ fn run_material_case(
     let ndof = 6 * m.joints.len();
     let ctx =
         MaterialContext { s, map, frames, linear_fst, area_data, cl, geometric, opts, name, max_iterations, tolerance };
-    let mut committed = initial_fiber_states(frames);
+    let mut committed = initial_material_state(frames, &s.model.links);
     let mut x = vec![0.0; map.n];
     let mut total_iters = 0u32;
     let mut prev_u = vec![0.0; ndof];
@@ -2274,7 +2587,7 @@ fn run_material_case(
             let rel = norm2(&r_red) / scale;
             last_rel = rel;
             if rel <= tolerance {
-                commit_trial_states(&mut committed, &mut eval.trial_states);
+                commit_material_state(&mut committed, &mut eval.trial_states, &mut eval.trial_link_states);
                 final_eval = Some(eval);
                 final_residual = rel;
                 converged = true;
@@ -2350,6 +2663,7 @@ fn run_material_case(
     Ok(MaterialOutcome {
         u: map.expand(&x),
         fiber_ends: last.fiber_ends,
+        link_forces: last.link_forces,
         fiber_geometric: last.fiber_geometric,
         fst_case: last.fst_iter,
         residual_relative: final_residual,
@@ -2879,8 +3193,8 @@ fn pushover_step(
         }
 
         let t_asm = Instant::now();
-        let k_tan =
-            assemble_stiffness(p.s, p.map, p.frames, &tangent_fst, p.area_data).map_err(PushoverFailure::Numerical)?;
+        let k_tan = assemble_stiffness(p.s, p.map, p.frames, &tangent_fst, p.area_data, None)
+            .map_err(PushoverFailure::Numerical)?;
         timings.assembly_s += t_asm.elapsed().as_secs_f64();
 
         let scale = step_ratio * attempt_scale;
@@ -3071,7 +3385,7 @@ fn run_pushover_case(
         }
     }
     let t_asm = Instant::now();
-    let k_pre = match assemble_stiffness(s, map, frames, linear_fst, area_data) {
+    let k_pre = match assemble_stiffness(s, map, frames, linear_fst, area_data, None) {
         Ok(k) => k,
         Err(msg) => {
             return Err(failed_case(name, "pushover", Completion::Error, PhysicalStatus::Indeterminate, vec![msg]));
@@ -3394,9 +3708,10 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         }
     };
     let area_data = areas::build(s);
+    let has_nl_links = m.links.iter().any(|l| l.components.iter().any(|c| !matches!(c.law, LinkLaw::Elastic { .. })));
 
     let t_asm = Instant::now();
-    let k = match assemble_stiffness(s, &map, &frames, &linear_fst, &area_data) {
+    let k = match assemble_stiffness(s, &map, &frames, &linear_fst, &area_data, None) {
         Ok(k) => k,
         Err(msg) => {
             manifest.messages.push(msg);
@@ -3405,7 +3720,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
     };
     manifest.timings.assembly_s = t_asm.elapsed().as_secs_f64();
 
-    let bare = rounding_only(s, &map, &frames, &area_data, &k);
+    let bare = if has_nl_links { Vec::new() } else { rounding_only(s, &map, &frames, &area_data, &k) };
     if !bare.is_empty() {
         let mut free_to_global = vec![0; n];
         for (g, &e) in eq.iter().enumerate() {
@@ -3441,7 +3756,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         return RunResult { manifest, cases };
     }
 
-    let factor = if n == 0 {
+    let factor = if n == 0 || has_nl_links {
         None
     } else {
         let t_fact = Instant::now();
@@ -3516,7 +3831,8 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                    fiber_ends: Option<&[Option<[f64; 12]>]>,
                    corot: Option<&[CorotFrameEnds]>,
                    cl: &CaseLoads,
-                   u: &[f64]|
+                   u: &[f64],
+                   link_forces: Option<&[[f64; 6]]>|
      -> Response {
         // Internal nodal forces from element end forces.
         let mut internal = vec![0.0; 6 * nj];
@@ -3568,6 +3884,43 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 internal[d] -= f;
             }
             area_results.push(a.result(&m.areas[k].name, &ue));
+        }
+        let mut link_results = Vec::with_capacity(m.links.len());
+        for (li, link) in m.links.iter().enumerate() {
+            let i = s.joint_index[&link.i];
+            let j = s.joint_index[&link.j];
+            let mut relative = [0.0; 6];
+            for d in 0..6 {
+                relative[d] = u[6 * j + d] - u[6 * i + d];
+            }
+            let mut force = [0.0; 6];
+            for (ci, component) in link.components.iter().enumerate() {
+                let d = component.component.index();
+                let f = if let Some(forces) = link_forces.and_then(|v| v.get(li)) {
+                    forces[d]
+                } else {
+                    let _ = ci;
+                    link::response(component.law, relative[d], LinkState::default()).force
+                };
+                force[d] = f;
+                internal[6 * i + d] -= f;
+                internal[6 * j + d] += f;
+            }
+            link_results.push(LinkResult { link: link.name.clone(), relative, force });
+        }
+        let mut cable_results = Vec::with_capacity(m.cables.len());
+        for cable in &m.cables {
+            let i = s.joint_index[&cable.i];
+            let j = s.joint_index[&cable.j];
+            let data = cable_data(s, cable);
+            let ui = [u[6 * i], u[6 * i + 1], u[6 * i + 2]];
+            let uj = [u[6 * j], u[6 * j + 1], u[6 * j + 2]];
+            let (fj, tension) = data.response(ui, uj);
+            for d in 0..3 {
+                internal[6 * i + d] -= fj[d];
+                internal[6 * j + d] += fj[d];
+            }
+            cable_results.push(CableResult { cable: cable.name.clone(), force: tension });
         }
 
         // Results per frame of the model: its end I and J pieces give the end
@@ -3642,7 +3995,16 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 }
             })
             .collect();
-        Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work }
+        Response {
+            joints,
+            frames: frame_results,
+            areas: area_results,
+            links: link_results,
+            cables: cable_results,
+            reaction_res,
+            gross,
+            reaction_work,
+        }
     };
 
     let dynamic = m.load_cases.iter().any(|c| {
@@ -3733,8 +4095,16 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                     Some(std::array::from_fn(|k| outcome.f_ends[f][k] + feq[k]))
                 })
                 .collect();
-            let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work: _ } =
-                respond(&linear_fst, Some(&ends_for_response), None, &cl_total, &outcome.u);
+            let Response {
+                joints,
+                frames: frame_results,
+                areas: area_results,
+                links: link_results,
+                cables: cable_results,
+                reaction_res,
+                gross,
+                reaction_work: _,
+            } = respond(&linear_fst, Some(&ends_for_response), None, &cl_total, &outcome.u, None);
 
             // Total equilibrium residual on the free/constrained independent DOFs:
             // the element end forces and joint springs balance the joint loads.
@@ -3804,6 +4174,8 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                     message: outcome.message.clone(),
                 }),
                 buckling: None,
+                links: link_results,
+                cables: cable_results,
             };
             by_name.insert(name.clone(), cr.clone());
             out.push(cr);
@@ -3876,7 +4248,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                             damping: *damping,
                         };
                         let (per_mode, used, cover) = dynamics::modal_responses(solved, &set, &map, |u| {
-                            respond(&linear_fst, None, None, &no_loads, u)
+                            respond(&linear_fst, None, None, &no_loads, u, None)
                         });
                         dynamics::combine_response(name, &per_mode, &used, cover, &set)
                     }
@@ -3903,6 +4275,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         let mut cl = build_case_loads(s, &frames, &linear_fst, &area_data, &pats, &auto_forces);
         let mut nonlinear_result: Option<NonlinearResult> = None;
         let mut fiber_ends_for_response: Option<Vec<Option<[f64; 12]>>> = None;
+        let mut link_forces_for_response: Option<Vec<[f64; 6]>> = None;
         let mut fiber_geometric_for_checks: Option<Vec<Option<[f64; 12]>>> = None;
         let mut corot_for_response: Option<Vec<CorotFrameEnds>> = None;
         let mut fst_case = linear_fst.clone();
@@ -3913,7 +4286,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
         let geometric_opt = nonlinear_opts.map(|(g, _, _, _, _)| g);
         let corotational_path = geometric_opt == Some(GeometricNonlinearity::Corotational);
         let material_path = match geometric_opt {
-            Some(GeometricNonlinearity::None) => has_fibers || controlled,
+            Some(GeometricNonlinearity::None) => has_fibers || controlled || has_nl_links,
             Some(GeometricNonlinearity::PDelta) => has_fibers,
             _ => false,
         };
@@ -4033,6 +4406,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 ));
                 work_override = Some(outcome.external_work);
                 fiber_ends_for_response = Some(outcome.fiber_ends);
+                link_forces_for_response = Some(outcome.link_forces);
                 fiber_geometric_for_checks = Some(outcome.fiber_geometric);
                 fst_case = outcome.fst_case;
             } else {
@@ -4086,6 +4460,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 ));
                 work_override = Some(outcome.external_work);
                 fiber_ends_for_response = Some(outcome.fiber_ends);
+                link_forces_for_response = Some(outcome.link_forces);
             }
         } else if corotational_path {
             let (_, max_iterations, tolerance, steps, control) = nonlinear_opts.expect("nonlinear options");
@@ -4138,7 +4513,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             work_override = Some(outcome.external_work);
             corot_for_response = Some(outcome.frame_ends);
         } else {
-            let rhs0 = map.reduce(&effective_loads(s, &frames, &linear_fst, &area_data, &cl, &held));
+            let rhs0 = reduced_external_rhs(s, &map, &frames, &linear_fst, &area_data, &cl, &held);
             let t_solve = Instant::now();
             let x0 = factor.as_ref().map(|f| f.solve(&rhs0)).unwrap_or_default();
             manifest.timings.solve_s += t_solve.elapsed().as_secs_f64();
@@ -4296,10 +4671,9 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                                     }
                                 };
                                 cl.f_full = case_nodal_loads(&frames, &new_fst, &area_data, &cl);
-                                let new_rhs =
-                                    map.reduce(&effective_loads(s, &frames, &new_fst, &area_data, &cl, &held));
+                                let new_rhs = reduced_external_rhs(s, &map, &frames, &new_fst, &area_data, &cl, &held);
                                 let t_asm = Instant::now();
-                                let new_k = match assemble_stiffness(s, &map, &frames, &new_fst, &area_data) {
+                                let new_k = match assemble_stiffness(s, &map, &frames, &new_fst, &area_data, None) {
                                     Ok(k) => k,
                                     Err(msg) => {
                                         failure = Some(failed_case(
@@ -4434,8 +4808,23 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             }
         }
 
-        let Response { joints, frames: frame_results, areas: area_results, reaction_res, gross, reaction_work } =
-            respond(&fst_case, fiber_ends_for_response.as_deref(), corot_for_response.as_deref(), &cl, &u);
+        let Response {
+            joints,
+            frames: frame_results,
+            areas: area_results,
+            links: link_results,
+            cables: cable_results,
+            reaction_res,
+            gross,
+            reaction_work,
+        } = respond(
+            &fst_case,
+            fiber_ends_for_response.as_deref(),
+            corot_for_response.as_deref(),
+            &cl,
+            &u,
+            link_forces_for_response.as_deref(),
+        );
 
         let applied_resultant = if nonlinear_opts.is_some_and(|(g, _, _, _, _)| g == GeometricNonlinearity::PDelta) {
             let geom =
@@ -4487,8 +4876,9 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             envelope: None,
             nonlinear: nonlinear_result,
             pushover: None,
-
             buckling: None,
+            links: link_results,
+            cables: cable_results,
         };
         by_name.insert(name.clone(), cr.clone());
         out.push(cr);
@@ -4549,6 +4939,8 @@ fn combine(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
     let mut joints = first.joints.clone();
     let mut frames = first.frames.clone();
     let mut areas = first.areas.clone();
+    let mut links = first.links.clone();
+    let mut cables = first.cables.clone();
     for a in &mut areas {
         a.center = [0.0; 8];
         a.corners.fill([0.0; 8]);
@@ -4592,6 +4984,15 @@ fn combine(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
                 }
             }
         }
+        for (a, b) in links.iter_mut().zip(&c.links) {
+            for d in 0..6 {
+                a.relative[d] += sc * b.relative[d];
+                a.force[d] += sc * b.force[d];
+            }
+        }
+        for (a, b) in cables.iter_mut().zip(&c.cables) {
+            a.force += sc * b.force;
+        }
     }
     CaseResult {
         name: name.to_string(),
@@ -4609,8 +5010,9 @@ fn combine(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         envelope: None,
         nonlinear: None,
         pushover: None,
-
         buckling: None,
+        links,
+        cables,
     }
 }
 
@@ -4694,6 +5096,10 @@ fn envelope(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
             terms.iter().map(|(c, s)| format!("{s} x {}", c.name)).collect::<Vec<_>>().join(", ")
         ))
         .chain((!first.areas.is_empty()).then(|| "area forces are not enveloped yet".to_string()))
+        .chain(
+            (!first.links.is_empty() || !first.cables.is_empty())
+                .then(|| "link and cable results are not enveloped yet".to_string()),
+        )
         .collect(),
         joints: vec![],
         frames: vec![],
@@ -4703,8 +5109,9 @@ fn envelope(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         envelope: Some(Envelope { joints, frames }),
         nonlinear: None,
         pushover: None,
-
         buckling: None,
+        links: vec![],
+        cables: vec![],
     }
 }
 
@@ -5523,6 +5930,274 @@ mod tests {
                 checks.residual_relative < 1e-9 && checks.equilibrium_force_error < 1e-9,
                 "{backend:?}: {checks:?}"
             );
+        }
+    }
+
+    #[test]
+    fn linear_link_axial_and_rotational_springs_match_on_both_backends() {
+        let model = serde_json::json!({
+            "schema_version": 20,
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": 200e9, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0, "restraint": [false, true, true, false, true, true]}
+            ],
+            "links": [{"name": "L1", "i": "A", "j": "B", "components": [
+                {"component": "UX", "law": {"kind": "Elastic", "stiffness": 2e5}},
+                {"component": "RX", "law": {"kind": "Elastic", "stiffness": 1e5}}
+            ]}],
+            "load_patterns": [{"name": "L"}],
+            "joint_loads": [{"pattern": "L", "joint": "B", "values": [1000.0, 0.0, 0.0, 400.0, 0.0, 0.0]}],
+            "load_cases": [{"type": "LinearStatic", "name": "LC", "loads": [{"pattern": "L", "scale": 1.0}]}]
+        });
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let b = c.joints.iter().find(|j| j.joint == "B").expect("B");
+            let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("r");
+            assert!((b.displacement[0] - 0.005).abs() < 1e-12, "{backend:?}: {:?}", b.displacement);
+            assert!((b.displacement[3] - 0.004).abs() < 1e-12, "{backend:?}: {:?}", b.displacement);
+            assert!((a[0] + 1000.0).abs() < 1e-6 && (a[3] + 400.0).abs() < 1e-6, "{backend:?}: {a:?}");
+            let link = c.links.iter().find(|l| l.link == "L1").expect("link result");
+            assert!((link.relative[0] - 0.005).abs() < 1e-12);
+            assert!((link.relative[3] - 0.004).abs() < 1e-12);
+            assert!((link.force[0] - 1000.0).abs() < 1e-6);
+            assert!((link.force[3] - 400.0).abs() < 1e-6);
+            let checks = c.checks.as_ref().expect("checks");
+            assert!(
+                checks.residual_relative < 1e-12 && checks.equilibrium_force_error < 1e-10,
+                "{backend:?}: {checks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gap_and_hook_links_open_and_close_against_parallel_axial_bar_on_both_backends() {
+        let kf: f64 = 1e6;
+        let model = serde_json::json!({
+            "schema_version": 20,
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": kf, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 1.0, "i33": 1.0, "i22": 1.0, "j": 1.0}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0, "restraint": [false, true, true, true, true, true]}
+            ],
+            "frames": [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+            "links": [
+                {"name": "GAP", "i": "A", "j": "B", "components": [
+                    {"component": "UX", "law": {"kind": "Gap", "stiffness": 2e6, "gap": 0.001}}
+                ]},
+                {"name": "HOOK", "i": "A", "j": "B", "components": [
+                    {"component": "UX", "law": {"kind": "Hook", "stiffness": 3e6, "gap": 0.002}}
+                ]}
+            ],
+            "load_patterns": [{"name": "TENS"}, {"name": "COMP"}],
+            "joint_loads": [
+                {"pattern": "TENS", "joint": "B", "values": [5000.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"pattern": "COMP", "joint": "B", "values": [-8000.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+            ],
+            "load_cases": [
+                {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}],
+                 "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11},
+                {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}],
+                 "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11}
+            ]
+        });
+        let u_t = (5000.0 + 3e6 * 0.002) / (1e6 + 3e6);
+        let face_t = 3e6 * (u_t - 0.002);
+        let u_c = (-8000.0 - 2e6 * 0.001) / (1e6 + 2e6);
+        let fgap_c = 2e6 * (u_c + 0.001);
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            for (case, u, gap, hook, reaction) in [("T", u_t, 0.0, face_t, -5000.0), ("C", u_c, fgap_c, 0.0, 8000.0)] {
+                let c = r.cases.iter().find(|c| c.name == case).expect("case");
+                assert_eq!(c.status.completion(), Completion::Complete, "{backend:?} {case}: {:?}", c.messages);
+                let b = c.joints.iter().find(|j| j.joint == "B").expect("B");
+                assert!((b.displacement[0] - u).abs() < 1e-11, "{backend:?} {case}: {} vs {u}", b.displacement[0]);
+                let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("r");
+                assert!((a[0] - reaction).abs() < 1e-6, "{backend:?} {case}: {a:?}");
+                let get = |name: &str| c.links.iter().find(|l| l.link == name).expect("link");
+                assert!((get("GAP").force[0] - gap).abs() < 1e-6, "{backend:?} {case}: {:?}", get("GAP"));
+                assert!((get("HOOK").force[0] - hook).abs() < 1e-6, "{backend:?} {case}: {:?}", get("HOOK"));
+                assert!((get("GAP").relative[0] - u).abs() < 1e-11);
+                let checks = c.checks.as_ref().expect("checks");
+                assert!(
+                    checks.residual_relative < 1e-10 && checks.equilibrium_force_error < 1e-9,
+                    "{backend:?} {case}: {checks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_link_and_parallel_bar_match_the_closed_form_on_both_backends() {
+        let model = serde_json::json!({
+            "schema_version": 20,
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": 1e6, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 1.0, "i33": 1.0, "i22": 1.0, "j": 1.0}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0, "restraint": [false, true, true, true, true, true]}
+            ],
+            "frames": [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+            "links": [{"name": "SLIP", "i": "A", "j": "B", "components": [
+                {"component": "UX", "law": {"kind": "Bilinear", "stiffness": 2e6, "yield_force": 4000.0, "hardening": 0.1}}
+            ]}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "B", "values": [10000.0, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "load_cases": [{"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+                            "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11}]
+        });
+        let u = 0.002 + (10000.0 - 6000.0) / 1.2e6;
+        let force = 4000.0 + 0.1 * 2e6 * (u - 0.002);
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let b = c.joints.iter().find(|j| j.joint == "B").expect("B");
+            assert!((b.displacement[0] - u).abs() < 1e-10, "{backend:?}: {} vs {u}", b.displacement[0]);
+            let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("r");
+            assert!((a[0] + 10000.0).abs() < 1e-5, "{backend:?}: {a:?}");
+            let link = c.links.iter().find(|l| l.link == "SLIP").expect("link");
+            assert!((link.force[0] - force).abs() < 1e-4, "{backend:?}: {:?}", link);
+            assert!((link.relative[0] - u).abs() < 1e-10);
+            let checks = c.checks.as_ref().expect("checks");
+            assert!(
+                checks.residual_relative < 1e-10 && checks.equilibrium_force_error < 1e-9,
+                "{backend:?}: {checks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cable_sag_reactions_and_tendon_anchor_loads_match_on_both_backends() {
+        let cable_model = serde_json::json!({
+            "schema_version": 20,
+            "units": {"force": "N", "length": "m"},
+            "materials": [
+                {"name": "S", "e": 200e9, "nu": 0.3, "unit_weight": 0.0},
+                {"name": "C", "e": 200e9, "nu": 0.3, "unit_weight": 1000.0}
+            ],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 10.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]}
+            ],
+            "frames": [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+            "cables": [{"name": "C1", "i": "A", "j": "B", "material": "C", "area": 0.001, "sag": 0.25}],
+            "load_patterns": [{"name": "SW", "self_weight_multiplier": 1.0}],
+            "load_cases": [{"type": "LinearStatic", "name": "SW", "loads": [{"pattern": "SW", "scale": 1.0}]}]
+        });
+        let tendon_model = serde_json::json!({
+            "schema_version": 20,
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": 200e9, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 4.0, "y": 3.0, "z": 0.0, "restraint": [true, true, true, true, true, true]}
+            ],
+            "frames": [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+            "tendons": [{"name": "T1", "pattern": "P", "joints": ["A", "B"], "force": 2500.0}],
+            "load_patterns": [{"name": "P"}],
+            "load_cases": [{"type": "LinearStatic", "name": "P", "loads": [{"pattern": "P", "scale": 1.0}]}]
+        });
+        let h = 1000.0 * 0.001 * 10.0 * 10.0 / (8.0 * 0.25); // w L²/(8 sag) = 50 N
+        for backend in Backend::all() {
+            let r = run_control(cable_model.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("r");
+            let b = c.joints.iter().find(|j| j.joint == "B").expect("B").reaction.expect("r");
+            assert!((a[0] + h).abs() < 1e-8 && (b[0] - h).abs() < 1e-8, "{backend:?}: {a:?} {b:?}");
+            assert!((a[2] - 5.0).abs() < 1e-8 && (b[2] - 5.0).abs() < 1e-8, "{backend:?}: {a:?} {b:?}");
+            let cable = c.cables.iter().find(|x| x.cable == "C1").expect("cable");
+            assert!((cable.force - h).abs() < 1e-9, "{backend:?}: {}", cable.force);
+            let checks = c.checks.as_ref().expect("checks");
+            assert!(
+                checks.residual_relative < 1e-10 && checks.equilibrium_force_error < 1e-9,
+                "{backend:?}: {checks:?}"
+            );
+
+            let r = run_control(tendon_model.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("r");
+            let b = c.joints.iter().find(|j| j.joint == "B").expect("B").reaction.expect("r");
+            // Unit vector A->B is (0.8, 0.6, 0); the tendon pulls A toward B and B toward A.
+            assert!((a[0] + 2000.0).abs() < 1e-8 && (a[1] + 1500.0).abs() < 1e-8, "{backend:?}: {a:?}");
+            assert!((b[0] - 2000.0).abs() < 1e-8 && (b[1] - 1500.0).abs() < 1e-8, "{backend:?}: {b:?}");
+            let checks = c.checks.as_ref().expect("checks");
+            assert!(
+                checks.equilibrium_force_error < 1e-9 && checks.equilibrium_moment_error < 1e-9,
+                "{backend:?}: {checks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cable_pretension_axial_rhs_and_transverse_stiffness_match_on_both_backends() {
+        // Axial: a pretensioned cable pulls at +X, so RHS is P - T0.
+        let axial = serde_json::json!({
+            "schema_version": 20,
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": 200e9, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 2.0, "y": 0.0, "z": 0.0, "restraint": [false, true, true, true, true, true]}
+            ],
+            "cables": [{"name": "C", "i": "A", "j": "B", "material": "S", "area": 1e-4, "initial_tension": 5000.0}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "B", "values": [8000.0, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "load_cases": [{"type": "LinearStatic", "name": "P", "loads": [{"pattern": "P", "scale": 1.0}]}]
+        });
+        // Transverse: a taut cable has stiffness T0/L in the transverse directions.
+        let transverse = serde_json::json!({
+            "schema_version": 20,
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": 200e9, "nu": 0.3}],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 2.0, "y": 0.0, "z": 0.0, "restraint": [true, false, true, true, true, true]}
+            ],
+            "cables": [{"name": "C", "i": "A", "j": "B", "material": "S", "area": 1e-4, "initial_tension": 50000.0}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "B", "values": [0.0, 1000.0, 0.0, 0.0, 0.0, 0.0]}],
+            "load_cases": [{"type": "LinearStatic", "name": "P", "loads": [{"pattern": "P", "scale": 1.0}]}]
+        });
+        let ka = 200e9 * 1e-4 / 2.0;
+        let u_ax = (8000.0 - 5000.0) / ka;
+        let u_tr = 1000.0 / (50000.0 / 2.0);
+        for backend in Backend::all() {
+            let r = run_control(axial.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let b = c.joints.iter().find(|j| j.joint == "B").expect("B");
+            let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("r");
+            assert!((b.displacement[0] - u_ax).abs() < 1e-14, "{backend:?}: {:?}", b.displacement);
+            assert!((a[0] + 8000.0).abs() < 1e-7, "{backend:?}: {a:?}");
+            assert!((c.cables[0].force - 8000.0).abs() < 1e-6, "{backend:?}: {:?}", c.cables[0]);
+            let checks = c.checks.as_ref().expect("checks");
+            assert!(
+                checks.residual_relative < 1e-11 && checks.equilibrium_force_error < 1e-9,
+                "{backend:?}: {checks:?}"
+            );
+
+            let r = run_control(transverse.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let b = c.joints.iter().find(|j| j.joint == "B").expect("B");
+            let a = c.joints.iter().find(|j| j.joint == "A").expect("A").reaction.expect("r");
+            assert!((b.displacement[1] - u_tr).abs() < 1e-12, "{backend:?}: {:?}", b.displacement);
+            assert!((a[0] + 50000.0).abs() < 1e-6 && (a[1] + 1000.0).abs() < 1e-6, "{backend:?}: {a:?}");
+            assert!((c.cables[0].force - 50000.0).abs() < 1e-6, "{backend:?}: {:?}", c.cables[0]);
         }
     }
 }

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use struktal_analysis::{
     CaseResult, Completion, PhysicalStatus, RunResult, results::AREA_AXISYM_COMPONENTS, results::AREA_COMPONENTS,
-    results::COMPONENTS, results::REACTION_COMPONENTS, results::STATION_COMPONENTS,
+    results::COMPONENTS, results::LINK_FORCE_COMPONENTS, results::LINK_RELATIVE_COMPONENTS,
+    results::REACTION_COMPONENTS, results::STATION_COMPONENTS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -160,6 +161,24 @@ fn lookup(r: &RunResult, e: &Expected) -> Result<f64, String> {
                 .ok_or_else(|| format!("no station at rel {rel}"))?;
             Ok(st.actions[comp(&STATION_COMPONENTS)?])
         }
+        "link_relative" | "link_force" => {
+            let l = c
+                .links
+                .iter()
+                .find(|l| l.link == e.entity)
+                .ok_or_else(|| format!("link '{}' not in results", e.entity))?;
+            if e.result == "link_relative" {
+                Ok(l.relative[comp(&LINK_RELATIVE_COMPONENTS)?])
+            } else {
+                Ok(l.force[comp(&LINK_FORCE_COMPONENTS)?])
+            }
+        }
+        "cable_force" => c
+            .cables
+            .iter()
+            .find(|cb| cb.cable == e.entity)
+            .map(|cb| cb.force)
+            .ok_or_else(|| format!("cable '{}' not in results", e.entity)),
         "external_work" => c.checks.as_ref().map(|k| k.external_work).ok_or_else(|| "no checks in case".into()),
         "pushover_load_factor" => {
             c.pushover.as_ref().map(|p| p.load_factor).ok_or_else(|| "case has no pushover result".into())

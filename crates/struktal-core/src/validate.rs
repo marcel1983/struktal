@@ -324,6 +324,13 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
             return Err(newer(field));
         }
     }
+    // v20: links, cables and tendons (decision 0050).
+    if ver < 20 {
+        let field = ["links", "cables", "tendons"].into_iter().find(|k| has_value(&raw, k));
+        if let Some(field) = field {
+            return Err(newer(field));
+        }
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -1288,6 +1295,200 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         }
     }
 
+    index_unique("link", m.links.iter().map(|l| l.name.as_str()), &mut issues);
+    index_unique("cable", m.cables.iter().map(|c| c.name.as_str()), &mut issues);
+    index_unique("tendon", m.tendons.iter().map(|t| t.name.as_str()), &mut issues);
+    let material_index: HashMap<&str, usize> =
+        m.materials.iter().enumerate().map(|(k, x)| (x.name.as_str(), k)).collect();
+    let all_nonlinear_static_none = !m.load_cases.is_empty()
+        && m.load_cases
+            .iter()
+            .all(|c| matches!(c, LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::None, .. }));
+    let all_linearish = !m.load_cases.is_empty()
+        && m.load_cases.iter().all(|c| {
+            matches!(
+                c,
+                LoadCase::LinearStatic { .. }
+                    | LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::None, .. }
+                    | LoadCase::Modal { .. }
+                    | LoadCase::ResponseSpectrum { .. }
+            )
+        });
+    let mut has_nonlinear_links = false;
+    for link in &m.links {
+        let e = format!("link {}", link.name);
+        for (field, name) in [("i", &link.i), ("j", &link.j)] {
+            if !joint_index.contains_key(name) {
+                issues.push(issue(&e, field, format!("unknown joint '{name}'")));
+            }
+        }
+        if link.i == link.j {
+            issues.push(issue(&e, "i/j", "a link needs two different joints"));
+        }
+        if link.components.is_empty() {
+            issues.push(issue(&e, "components", "a link needs at least one component"));
+        }
+        let mut seen = [false; 6];
+        for (ci, component) in link.components.iter().enumerate() {
+            let ce = format!("{e} component #{ci}");
+            let d = component.component.index();
+            if seen[d] {
+                issues.push(issue(&ce, "component", format!("component {} appears twice", component.component.name())));
+            }
+            seen[d] = true;
+            match component.law {
+                LinkLaw::Elastic { stiffness } => check_positive(stiffness, &ce, "stiffness", &mut issues),
+                LinkLaw::Gap { stiffness, gap } | LinkLaw::Hook { stiffness, gap } => {
+                    has_nonlinear_links = true;
+                    check_positive(stiffness, &ce, "stiffness", &mut issues);
+                    if !gap.is_finite() || gap < 0.0 {
+                        issues.push(issue(&ce, "gap", format!("must be finite and >= 0, got {gap}")));
+                    }
+                }
+                LinkLaw::Bilinear { stiffness, yield_force, hardening } => {
+                    has_nonlinear_links = true;
+                    check_positive(stiffness, &ce, "stiffness", &mut issues);
+                    check_positive(yield_force, &ce, "yield_force", &mut issues);
+                    if !hardening.is_finite() || !(0.0..1.0).contains(&hardening) {
+                        issues.push(issue(&ce, "hardening", format!("must be finite and in [0, 1), got {hardening}")));
+                    }
+                }
+            }
+        }
+    }
+    for cable in &m.cables {
+        let e = format!("cable {}", cable.name);
+        let (mut pi, mut pj) = (None, None);
+        if !joint_index.contains_key(&cable.i) {
+            issues.push(issue(&e, "i", format!("unknown joint '{}'", cable.i)));
+        } else {
+            pi = joint_index.get(&cable.i).copied();
+        }
+        if !joint_index.contains_key(&cable.j) {
+            issues.push(issue(&e, "j", format!("unknown joint '{}'", cable.j)));
+        } else {
+            pj = joint_index.get(&cable.j).copied();
+        }
+        if cable.i == cable.j {
+            issues.push(issue(&e, "i/j", "a cable needs two different joints"));
+        }
+        check_positive(cable.area, &e, "area", &mut issues);
+        let mat = match material_index.get(cable.material.as_str()) {
+            Some(&k) => Some(&m.materials[k]),
+            None => {
+                issues.push(issue(&e, "material", format!("unknown material '{}'", cable.material)));
+                None
+            }
+        };
+        match (cable.initial_tension, cable.sag) {
+            (Some(_t), Some(_)) => {
+                issues.push(issue(&e, "initial_tension/sag", "give at most one of initial_tension and sag"));
+            }
+            (Some(t), None) => check_positive(t, &e, "initial_tension", &mut issues),
+            (None, Some(sag)) => {
+                check_positive(sag, &e, "sag", &mut issues);
+                if let (Some(i), Some(j), Some(mat)) = (pi, pj, mat) {
+                    let xi = &m.joints[i];
+                    let xj = &m.joints[j];
+                    let dz = (xj.z - xi.z).abs();
+                    let chord = ((xj.x - xi.x).powi(2) + (xj.y - xi.y).powi(2) + (xj.z - xi.z).powi(2)).sqrt();
+                    if dz > 1e-9 * chord.max(1.0) {
+                        issues.push(issue(
+                            &e,
+                            "sag",
+                            "a sag-derived tension needs a horizontal chord (same z at both joints)",
+                        ));
+                    }
+                    let lh = ((xj.x - xi.x).powi(2) + (xj.y - xi.y).powi(2)).sqrt();
+                    if lh <= 1e-12 {
+                        issues.push(issue(&e, "sag", "a sag-derived tension needs a horizontal chord span > 0"));
+                    }
+                    if mat.unit_weight <= 0.0 {
+                        issues.push(issue(&e, "sag", "a sag-derived tension needs a material with unit_weight > 0"));
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+        if let (Some(i), Some(j)) = (pi, pj) {
+            let xi = &m.joints[i];
+            let xj = &m.joints[j];
+            let len = ((xj.x - xi.x).powi(2) + (xj.y - xi.y).powi(2) + (xj.z - xi.z).powi(2)).sqrt();
+            if len <= 1e-12 {
+                issues.push(issue(&e, "i/j", "cable joints are coincident"));
+            }
+        }
+    }
+    for tendon in &m.tendons {
+        let e = format!("tendon {}", tendon.name);
+        if !pattern_index.contains_key(&tendon.pattern) {
+            issues.push(issue(&e, "pattern", format!("unknown load pattern '{}'", tendon.pattern)));
+        }
+        if tendon.joints.len() < 2 {
+            issues.push(issue(&e, "joints", "a tendon needs at least two joints (anchorage to anchorage)"));
+        }
+        check_positive(tendon.force, &e, "force", &mut issues);
+        let mut prev: Option<usize> = None;
+        for (k, name) in tendon.joints.iter().enumerate() {
+            match joint_index.get(name) {
+                None => issues.push(issue(&e, "joints", format!("unknown joint '{name}'"))),
+                Some(&j) => {
+                    if let Some(p) = prev {
+                        let a = &m.joints[p];
+                        let b = &m.joints[j];
+                        let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2) + (b.z - a.z).powi(2)).sqrt();
+                        if len <= 1e-12 {
+                            issues.push(issue(
+                                &e,
+                                "joints",
+                                format!("consecutive tendon joints #{k} and #{} are coincident", k + 1),
+                            ));
+                        }
+                    }
+                    prev = Some(j);
+                }
+            }
+        }
+    }
+    if (!m.links.is_empty() || !m.cables.is_empty())
+        && !all_linearish
+        && m.load_cases.iter().any(|c| {
+            matches!(
+                c,
+                LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::PDelta, .. }
+                    | LoadCase::Buckling { .. }
+                    | LoadCase::Pushover { .. }
+            )
+        })
+    {
+        issues.push(issue(
+            "model",
+            "links/cables",
+            "links and cables are supported only with LinearStatic, NonlinearStatic geometric None, Modal and ResponseSpectrum cases",
+        ));
+    }
+    if has_nonlinear_links && !all_nonlinear_static_none {
+        issues.push(issue(
+            "model",
+            "links",
+            "nonlinear link components require only NonlinearStatic cases with geometric None",
+        ));
+    }
+    if !m.links.is_empty()
+        && m.load_cases
+            .iter()
+            .any(|c| matches!(c, LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::Corotational, .. }))
+    {
+        issues.push(issue("model", "links", "corotational analysis with links is not supported yet"));
+    }
+    if !m.cables.is_empty()
+        && m.load_cases
+            .iter()
+            .any(|c| matches!(c, LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::Corotational, .. }))
+    {
+        issues.push(issue("model", "cables", "corotational analysis with cables is not supported yet"));
+    }
+
     let mut section_material = Vec::with_capacity(m.sections.len());
     for s in &m.sections {
         let e = format!("section {}", s.name);
@@ -1499,6 +1700,20 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         }
     }
 
+    for link in &m.links {
+        for name in [&link.i, &link.j] {
+            if let Some(&k) = joint_index.get(name) {
+                connected.insert(k);
+            }
+        }
+    }
+    for cable in &m.cables {
+        for name in [&cable.i, &cable.j] {
+            if let Some(&k) = joint_index.get(name) {
+                connected.insert(k);
+            }
+        }
+    }
     // A frame split at joints can connect any joint on its axis. That is known
     // only once the analysis mesh exists, and its validation applies this rule.
     let joints_may_connect_later = m.frames.iter().any(|f| f.auto_mesh.is_some_and(|a| a.at_joints));
@@ -1746,11 +1961,18 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                         "load steps with P-Delta need fiber sections; use 1 step without them",
                     ));
                 }
-                if load_control && *steps != 1 && *geometric == GeometricNonlinearity::None && !has_any_fibers {
+                let has_nl_links =
+                    m.links.iter().any(|l| l.components.iter().any(|c| !matches!(c.law, LinkLaw::Elastic { .. })));
+                if load_control
+                    && *steps != 1
+                    && *geometric == GeometricNonlinearity::None
+                    && !has_any_fibers
+                    && !has_nl_links
+                {
                     issues.push(issue(
                         &e,
                         "steps",
-                        "load steps only apply to material nonlinearity with fiber sections",
+                        "load steps only apply to material nonlinearity with fiber sections or nonlinear links",
                     ));
                 }
                 let has_tc = m.frames.iter().any(|f| f.tension_only || f.compression_only);
@@ -2059,6 +2281,9 @@ mod tests {
                 compression_only: false,
                 load_only: false,
             }],
+            links: vec![],
+            cables: vec![],
+            tendons: vec![],
             area_sections: vec![],
             areas: vec![],
             area_loads: vec![],
@@ -3732,6 +3957,143 @@ mod tests {
         let mut plain_json: serde_json::Value = serde_json::from_str(&model_to_json(&old_bilinear)).expect("json");
         plain_json["schema_version"] = 18.into();
         let migrated = model_from_json(&plain_json.to_string()).expect("v18 migrates");
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn links_cables_and_tendons_validation_units_and_schema_20() {
+        let mut m = cantilever();
+        m.links = vec![
+            Link {
+                name: "L1".into(),
+                i: "1".into(),
+                j: "2".into(),
+                components: vec![
+                    LinkComponent { component: DofComponent::Ux, law: LinkLaw::Elastic { stiffness: 2e5 } },
+                    LinkComponent {
+                        component: DofComponent::Rx,
+                        law: LinkLaw::Bilinear { stiffness: 1e5, yield_force: 400.0, hardening: 0.1 },
+                    },
+                ],
+            },
+            Link {
+                name: "L2".into(),
+                i: "1".into(),
+                j: "2".into(),
+                components: vec![
+                    LinkComponent { component: DofComponent::Uy, law: LinkLaw::Gap { stiffness: 1e6, gap: 0.002 } },
+                    LinkComponent { component: DofComponent::Uz, law: LinkLaw::Hook { stiffness: 1e6, gap: 0.001 } },
+                ],
+            },
+        ];
+        m.cables = vec![Cable {
+            name: "C1".into(),
+            i: "1".into(),
+            j: "2".into(),
+            material: "S".into(),
+            area: 1e-4,
+            initial_tension: Some(500.0),
+            sag: None,
+        }];
+        m.tendons = vec![Tendon {
+            name: "T1".into(),
+            pattern: "P".into(),
+            joints: vec!["1".into(), "2".into()],
+            force: 1000.0,
+        }];
+        // Nonlinear links need only NonlinearStatic with geometric None.
+        assert!(
+            validate(&m)
+                .expect_err("linear case with nonlinear links")
+                .iter()
+                .any(|i| i.cause.contains("nonlinear link"))
+        );
+        m.load_cases = vec![LoadCase::NonlinearStatic {
+            name: "NL".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            geometric: GeometricNonlinearity::None,
+            max_iterations: 50,
+            tolerance: 1e-10,
+            steps: 1,
+            control: NonlinearControl::Load,
+        }];
+        let ok = validate(&m).expect("valid links cables tendons");
+        assert_eq!(ok.model.links.len(), 2);
+        assert_eq!(ok.model.cables.len(), 1);
+        assert_eq!(ok.model.tendons.len(), 1);
+
+        // Units: kN/mm scale link, cable and tendon values to SI.
+        let mut mm = m.clone();
+        mm.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        mm.materials[0].e = 200.0;
+        mm.materials[0].unit_weight = 0.0000785; // kN/mm³
+        mm.sections[0].area = 1e4;
+        mm.sections[0].i33 = 1e8;
+        mm.sections[0].i22 = 1e8;
+        mm.sections[0].j = 2e8;
+        for j in &mut mm.joints {
+            j.x *= 1000.0;
+        }
+        mm.links[0].components[0].law = LinkLaw::Elastic { stiffness: 0.2 }; // 0.2 kN/mm = 2e5 N/m
+        mm.links[0].components[1].law = LinkLaw::Bilinear { stiffness: 0.1, yield_force: 0.4, hardening: 0.1 };
+        mm.links[1].components[0].law = LinkLaw::Gap { stiffness: 1.0, gap: 2.0 };
+        mm.cables[0].area = 100.0;
+        mm.cables[0].initial_tension = Some(0.5);
+        mm.tendons[0].force = 1.0;
+        let scaled = validate(&mm).expect("scaled links");
+        assert!((scaled.model.links[0].components[0].law.stiffness() - 2e5).abs() < 1e-6);
+        assert!((scaled.model.links[0].components[1].law.stiffness() - 0.1).abs() < 1e-12); // 0.1 kN*mm = 0.1 N*m
+        assert!((scaled.model.cables[0].area - 1e-4).abs() < 1e-12);
+        assert!((scaled.model.cables[0].initial_tension.expect("initial tension") - 500.0).abs() < 1e-9);
+        assert!((scaled.model.tendons[0].force - 1000.0).abs() < 1e-9);
+
+        // Bad links.
+        let mut bad = m.clone();
+        bad.links[0].components[1].law = LinkLaw::Bilinear { stiffness: 1e5, yield_force: 400.0, hardening: 1.0 };
+        assert!(validate(&bad).expect_err("hardening").iter().any(|i| i.field == "hardening"));
+        let mut bad = m.clone();
+        bad.links[0].components.clear();
+        assert!(validate(&bad).expect_err("components").iter().any(|i| i.field == "components"));
+        let mut bad = m.clone();
+        bad.links[0].i = "nope".into();
+        assert!(validate(&bad).expect_err("joint").iter().any(|i| i.field == "i"));
+        let mut bad = m.clone();
+        bad.links[0].components[0].component = DofComponent::Rx;
+        assert!(validate(&bad).is_err());
+
+        // Bad cables and tendons.
+        let mut bad = m.clone();
+        bad.cables[0].sag = Some(0.01);
+        assert!(validate(&bad).expect_err("both").iter().any(|i| i.field == "initial_tension/sag"));
+        let mut sag = m.clone();
+        sag.cables[0].initial_tension = None;
+        sag.cables[0].sag = Some(0.01);
+        sag.materials[0].unit_weight = 78.5e3;
+        assert!(validate(&sag).is_ok());
+        sag.joints[1].z = 1.0;
+        assert!(validate(&sag).expect_err("inclined").iter().any(|i| i.field == "sag"));
+        let mut bad = m.clone();
+        bad.cables[0].material = "nope".into();
+        assert!(validate(&bad).expect_err("material").iter().any(|i| i.field == "material"));
+        let mut bad = m.clone();
+        bad.tendons[0].force = 0.0;
+        assert!(validate(&bad).expect_err("force").iter().any(|i| i.field == "force"));
+        let mut bad = m.clone();
+        bad.tendons[0].joints = vec!["1".into()];
+        assert!(validate(&bad).expect_err("joints").iter().any(|i| i.field == "joints"));
+
+        // Older schema rejects these collections; plain v19 migrates.
+        for field in ["links", "cables", "tendons"] {
+            let mut old: serde_json::Value = serde_json::from_str(&model_to_json(&m)).expect("json");
+            old["schema_version"] = 19.into();
+            old[field] = serde_json::json!([{"dummy": 1}]);
+            assert!(matches!(model_from_json(&old.to_string()), Err(LoadError::NewerField { found: 19, .. })));
+        }
+        let mut plain = cantilever();
+        plain.schema_version = 19;
+        let mut old: serde_json::Value = serde_json::from_str(&model_to_json(&plain)).expect("json");
+        old["schema_version"] = 19.into();
+        let migrated = model_from_json(&old.to_string()).expect("v19 migrates");
         assert_eq!(migrated.schema_version, SCHEMA_VERSION);
     }
 

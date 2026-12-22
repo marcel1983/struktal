@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 7;
+pub const RESULTS_SCHEMA_VERSION: u32 = 8;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
+pub const LINK_RELATIVE_COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
+pub const LINK_FORCE_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunResult {
@@ -142,6 +144,29 @@ pub struct CaseResult {
     /// Present in linear buckling cases (decision 0047).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buckling: Option<BucklingResult>,
+    /// Two-joint links in model order (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkResult>,
+    /// Taut cables in model order (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cables: Vec<CableResult>,
+}
+
+/// Result of one two-joint link: relative displacement of joints J minus I in
+/// global components, and internal force at J in global components (force at I
+/// is the opposite). Moment/rotation units apply on RX..RZ and MX..MZ.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkResult {
+    pub link: String,
+    pub relative: [f64; 6],
+    pub force: [f64; 6],
+}
+
+/// Result of one taut cable: axial tension positive in tension.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CableResult {
+    pub cable: String,
+    pub force: f64,
 }
 
 /// Outcome of a linearized buckling case (decision 0047).

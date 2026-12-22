@@ -1,0 +1,99 @@
+{
+  "case_id": "V-LINK-001",
+  "title": "Two-joint linear link: axial and rotational springs against the equivalent spring",
+  "feature_ids": [
+    "F04-007"
+  ],
+  "model": "model.json",
+  "model_sha256": "1b56ddaa3a92d2ef993159020a34f3a7b45dd1dfa8f000e1de228c9410547439",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Two independent linear springs on global UX and RX between joints A and B: F = k delta",
+    "derivation": [
+      "UX: u = P/k = 1000.0/200000.0 = 0.005 m; RX: theta = M/k = 400.0/100000.0 = 0.004 rad",
+      "link relative displacement is u_B - u_A and link force at J is k delta; reaction at A is -force",
+      "external work = 0.5 (P u + M theta) = 3.3 J"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "LC1",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.005,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "LC1",
+      "entity": "B",
+      "component": "RX",
+      "value": 0.004,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LC1",
+      "entity": "A",
+      "component": "FX",
+      "value": -1000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "LC1",
+      "entity": "A",
+      "component": "MX",
+      "value": -400.0,
+      "unit": "N*m"
+    },
+    {
+      "result": "link_relative",
+      "case": "LC1",
+      "entity": "L1",
+      "component": "UX",
+      "value": 0.005,
+      "unit": "m"
+    },
+    {
+      "result": "link_relative",
+      "case": "LC1",
+      "entity": "L1",
+      "component": "RX",
+      "value": 0.004,
+      "unit": "rad"
+    },
+    {
+      "result": "link_force",
+      "case": "LC1",
+      "entity": "L1",
+      "component": "FX",
+      "value": 1000.0,
+      "unit": "N"
+    },
+    {
+      "result": "link_force",
+      "case": "LC1",
+      "entity": "L1",
+      "component": "MX",
+      "value": 400.0,
+      "unit": "N*m"
+    },
+    {
+      "result": "external_work",
+      "case": "LC1",
+      "entity": "",
+      "component": "",
+      "value": 3.3,
+      "unit": "J"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

@@ -77,6 +77,13 @@ def check_supported(m):
             raise Unsupported(f"material {mat['name']}: OOFEM isoasymm1d asymmetric elastic is not translated to OpenSees")
         if kind == "Mazars":
             raise Unsupported(f"material {mat['name']}: OOFEM Mazars damage is not translated to OpenSees")
+    if m.get("cables"):
+        raise Unsupported("taut cable elements with transverse pretension stiffness are not translated to OpenSees")
+    for link in m.get("links", []):
+        for comp in link["components"]:
+            kind = comp["law"]["kind"]
+            if kind in ("Gap", "Hook"):
+                raise Unsupported(f"link {link['name']}: {kind} contact law is not translated to OpenSees")
     for fr in m["frames"]:
         if fr.get("tension_only") or fr.get("compression_only"):
             raise Unsupported(f"frame {fr['orig']}: tension/compression-only is compared with Pynite, not translated to OpenSees")
@@ -198,6 +205,21 @@ def solve_case(m, loads):
         next_ele += 1
 
     ele_of = {}
+    for link in m.get("links", []):
+        mats, dirs = [], []
+        for comp in link["components"]:
+            law = comp["law"]
+            if law["kind"] == "Elastic":
+                ops.uniaxialMaterial("Elastic", next_mat, law["stiffness"])
+            elif law["kind"] == "Bilinear":
+                ops.uniaxialMaterial("Steel01", next_mat, law["yield_force"], law["stiffness"], law["hardening"])
+            else:
+                raise Unsupported(f"link {link['name']}: {law['kind']} component law is not translated to OpenSees")
+            mats.append(next_mat)
+            next_mat += 1
+            dirs.append(["UX", "UY", "UZ", "RX", "RY", "RZ"].index(comp["component"]) + 1)
+        ops.element("zeroLength", next_ele, tags[link["i"]], tags[link["j"]], "-mat", *mats, "-dir", *dirs)
+        next_ele += 1
     transform = "Corotational" if m.get("_corotational") else ("PDelta" if m.get("_pdelta") else "Linear")
     fiber_mat_tags = {}
     fiber_sec_info = {}

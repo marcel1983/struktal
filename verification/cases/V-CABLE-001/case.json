@@ -1,0 +1,67 @@
+{
+  "case_id": "V-CABLE-001",
+  "title": "Taut cable with parabolic sag under self-weight: anchor reactions and tension",
+  "feature_ids": [
+    "F05-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "68eafdbe05828e4926947154f74c6a418be0a803fe8de76d797affb52aa3dca6",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Parabolic cable approximation: H = w L^2/(8 f), vertical anchor reactions w L/2 at the two supports",
+    "derivation": [
+      "weight per length w = unit_weight A = 1.0 N/m; sag f = 0.25 m gives H = w L^2/(8 f) = 50.0 N",
+      "self-weight w L = 10.0 N goes half (5.0 N) to each anchor joint",
+      "reactions at fixed anchors are horizontal \u00b1H (outward) and vertical +wL/2 (upward); cable tension is H"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_reaction",
+      "case": "SW",
+      "entity": "A",
+      "component": "FX",
+      "value": -50.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "SW",
+      "entity": "A",
+      "component": "FZ",
+      "value": 5.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "SW",
+      "entity": "B",
+      "component": "FX",
+      "value": 50.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "SW",
+      "entity": "B",
+      "component": "FZ",
+      "value": 5.0,
+      "unit": "N"
+    },
+    {
+      "result": "cable_force",
+      "case": "SW",
+      "entity": "C1",
+      "component": "",
+      "value": 50.0,
+      "unit": "N"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

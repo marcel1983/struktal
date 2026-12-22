@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v19.
+//! Canonical physical model, schema v20.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -60,7 +60,13 @@ use crate::units::{Dim, UnitSystem};
 /// (`materials[].nonlinear.kind: Concrete | Mazars`, decision 0049). Older
 /// files migrate unchanged; carrying those kinds in an older version is
 /// rejected.
-pub const SCHEMA_VERSION: u32 = 19;
+/// v20 (2026-12-21): two-joint links (`links[].components` with elastic,
+/// gap, hook and bilinear component laws), taut cables (`cables[]` with
+/// initial tension or parabolic sag) and prestressing tendons (`tendons[]`
+/// with equivalent anchor/deviator loads), decision 0050. Older files migrate
+/// unchanged; carrying any of these collections in an older version is
+/// rejected.
+pub const SCHEMA_VERSION: u32 = 20;
 
 pub type Name = String;
 
@@ -77,6 +83,16 @@ pub struct Model {
     pub joints: Vec<Joint>,
     #[serde(default)]
     pub frames: Vec<Frame>,
+    /// Two-joint links with independent global component laws (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// Taut two-joint cables with initial tension or parabolic sag (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cables: Vec<Cable>,
+    /// Prestressing tendons applying equivalent anchor and deviator loads
+    /// (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tendons: Vec<Tendon>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub area_sections: Vec<AreaSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,6 +398,90 @@ pub struct Frame {
     /// section (decision 0042). Used to apply line loads along other elements.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub load_only: bool,
+}
+
+/// A two-joint link with independent global components (decision 0050).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub name: Name,
+    pub i: Name,
+    pub j: Name,
+    /// Independent component laws; at most one per component.
+    pub components: Vec<LinkComponent>,
+}
+
+/// One component of a link in global axes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkComponent {
+    pub component: DofComponent,
+    pub law: LinkLaw,
+}
+
+/// Uniaxial force-displacement law of a link component. Stiffness units are
+/// force/length for translations and force·length/rad for rotations; gap units
+/// are length for translations and radians for rotations; yield_force units
+/// are force or force·length accordingly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum LinkLaw {
+    /// Linear spring F = k Δ with Δ = u_J − u_I on this component.
+    Elastic { stiffness: f64 },
+    /// Contact gap: open for Δ > −gap, linear compression F = k(Δ + gap)
+    /// for Δ <= −gap.
+    Gap { stiffness: f64, gap: f64 },
+    /// Hook: slack for Δ < gap, linear tension F = k(Δ − gap) for Δ >= gap.
+    Hook { stiffness: f64, gap: f64 },
+    /// Kinematic-hardening bilinear link: initial slope stiffness, yield force
+    /// yield_force and post-yield tangent ratio hardening in [0, 1) (0 is
+    /// perfectly plastic friction-like sliding).
+    Bilinear { stiffness: f64, yield_force: f64, hardening: f64 },
+}
+
+impl LinkLaw {
+    /// Elastic stiffness of the component (initial tangent for bilinear).
+    pub fn stiffness(self) -> f64 {
+        match self {
+            LinkLaw::Elastic { stiffness }
+            | LinkLaw::Gap { stiffness, .. }
+            | LinkLaw::Hook { stiffness, .. }
+            | LinkLaw::Bilinear { stiffness, .. } => stiffness,
+        }
+    }
+}
+
+/// Taut cable element between two joints (decision 0050). It has axial
+/// stiffness EA/L and transverse geometric stiffness T0/L from its initial
+/// tension T0 (zero if omitted). If `sag` is given instead of
+/// `initial_tension`, the parabolic approximation gives T0 = w Lh²/(8 sag)
+/// with w the material weight per length and Lh the horizontal chord span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cable {
+    pub name: Name,
+    pub i: Name,
+    pub j: Name,
+    pub material: Name,
+    pub area: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_tension: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sag: Option<f64>,
+}
+
+/// Prestressing tendon polyline (decision 0050): tension `force` applied along
+/// the consecutive joints produces equal opposite anchor forces and the
+/// resultant deviator force at each interior joint, all in `pattern`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tendon {
+    pub name: Name,
+    pub pattern: Name,
+    /// Joint names from one anchorage to the other.
+    pub joints: Vec<Name>,
+    /// Prestressing force magnitude [force], > 0.
+    pub force: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1097,6 +1197,38 @@ impl Model {
                 plastic.z22 *= u.factor(Dim::SECTION_MODULUS);
                 plastic.z33 *= u.factor(Dim::SECTION_MODULUS);
             }
+        }
+        for link in &mut m.links {
+            for component in &mut link.components {
+                let rotational = component.component.index() >= 3;
+                let stiff_dim = if rotational { Dim::MOMENT } else { Dim::FORCE_PER_LENGTH };
+                let yield_dim = if rotational { Dim::MOMENT } else { Dim::FORCE };
+                match &mut component.law {
+                    LinkLaw::Elastic { stiffness } => *stiffness *= u.factor(stiff_dim),
+                    LinkLaw::Gap { stiffness, gap } | LinkLaw::Hook { stiffness, gap } => {
+                        *stiffness *= u.factor(stiff_dim);
+                        if !rotational {
+                            *gap *= l;
+                        }
+                    }
+                    LinkLaw::Bilinear { stiffness, yield_force, .. } => {
+                        *stiffness *= u.factor(stiff_dim);
+                        *yield_force *= u.factor(yield_dim);
+                    }
+                }
+            }
+        }
+        for cable in &mut m.cables {
+            cable.area *= u.factor(Dim::AREA);
+            if let Some(t) = &mut cable.initial_tension {
+                *t *= u.factor(Dim::FORCE);
+            }
+            if let Some(sag) = &mut cable.sag {
+                *sag *= l;
+            }
+        }
+        for tendon in &mut m.tendons {
+            tendon.force *= u.factor(Dim::FORCE);
         }
         for s in &mut m.area_sections {
             s.thickness *= l;

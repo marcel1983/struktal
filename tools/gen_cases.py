@@ -22,12 +22,19 @@ E, NU = 200e9, 0.3
 
 def model(title, joints, frames, sections, patterns, joint_loads=(), frame_loads=(), cases=None,
           combos=(), units=None, materials=None, schema=1, constraints=(), imposed=(),
-          area_sections=(), areas=(), area_loads=(), spectra=(), mass_source=None):
+          area_sections=(), areas=(), area_loads=(), spectra=(), mass_source=None,
+          links=(), cables=(), tendons=()):
     # Cases created before schema v2 stay at v1 on purpose: they exercise the
     # v1 -> v2 migration end to end (decision 0007).
     extra = {"constraints": list(constraints)} if constraints else {}
     if imposed:
         extra["joint_displacements"] = list(imposed)
+    if links:
+        extra["links"] = list(links)
+    if cables:
+        extra["cables"] = list(cables)
+    if tendons:
+        extra["tendons"] = list(tendons)
     if areas:
         extra.update(area_sections=list(area_sections), areas=list(areas), area_loads=list(area_loads))
     if spectra:
@@ -3420,5 +3427,212 @@ write("V-CORO-003", "Co-rotational fiber cantilever with yielding fibers under p
     exp("joint_displacement", "CORO", f"J{nseg_cf}", "RY", -theta_cf, "rad"),
     exp("joint_reaction", "CORO", "J0", "MY", M_cf, "N*m"),
 ], tol=MESH_TOL)
+
+
+# ---------------------------------------------------------------- links, cables and tendons (decision 0050)
+# V-LINK-001: linear springs in global components UX and RX.
+kl_u, kl_r, Pl_u, Pl_r = 2e5, 1e5, 1000.0, 400.0
+ul_u, ul_r = Pl_u / kl_u, Pl_r / kl_r
+write("V-LINK-001", "Two-joint linear link: axial and rotational springs against the equivalent spring",
+      ["F04-007"], model(
+    "V-LINK-001 linear link",
+    [J("A", 0, 0, 0, FIX), J("B", 1, 0, 0, [False, True, True, False, True, True])],
+    [], [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "B", "values": [Pl_u, 0.0, 0.0, Pl_r, 0.0, 0.0]}],
+    links=[{"name": "L1", "i": "A", "j": "B", "components": [
+        {"component": "UX", "law": {"kind": "Elastic", "stiffness": kl_u}},
+        {"component": "RX", "law": {"kind": "Elastic", "stiffness": kl_r}},
+    ]}],
+    schema=20,
+), {"kind": "analytical", "source": "Two independent linear springs on global UX and RX between joints A and B: F = k delta",
+    "derivation": [
+        f"UX: u = P/k = {Pl_u}/{kl_u} = {ul_u} m; RX: theta = M/k = {Pl_r}/{kl_r} = {ul_r} rad",
+        "link relative displacement is u_B - u_A and link force at J is k delta; reaction at A is -force",
+        f"external work = 0.5 (P u + M theta) = {0.5 * (Pl_u * ul_u + Pl_r * ul_r)} J",
+    ]}, [
+    exp("joint_displacement", "LC1", "B", "UX", ul_u, "m"),
+    exp("joint_displacement", "LC1", "B", "RX", ul_r, "rad"),
+    exp("joint_reaction", "LC1", "A", "FX", -Pl_u, "N"),
+    exp("joint_reaction", "LC1", "A", "MX", -Pl_r, "N*m"),
+    exp("link_relative", "LC1", "L1", "UX", ul_u, "m"),
+    exp("link_relative", "LC1", "L1", "RX", ul_r, "rad"),
+    exp("link_force", "LC1", "L1", "FX", Pl_u, "N"),
+    exp("link_force", "LC1", "L1", "MX", Pl_r, "N*m"),
+    exp("external_work", "LC1", "", "", 0.5 * (Pl_u * ul_u + Pl_r * ul_r), "J"),
+])
+
+# V-LINK-002: gap and hook links in parallel with an axial bar.
+kf_l, kg_l, kh_l, gg_l, gh_l = 1e6, 2e6, 3e6, 0.001, 0.002
+Pt_l, Pc_l = 5000.0, -8000.0
+u_gap_t = (Pt_l + kh_l * gh_l) / (kf_l + kh_l)
+fgap_t, fhook_t = 0.0, kh_l * (u_gap_t - gh_l)
+u_gap_c = (Pc_l - kg_l * gg_l) / (kf_l + kg_l)
+fgap_c, fhook_c = kg_l * (u_gap_c + gg_l), 0.0
+write("V-LINK-002", "Gap and hook links parallel to an axial bar: opening and closing against the closed form",
+      ["F12-003", "F04-007"], model(
+    "V-LINK-002 gap and hook",
+    [J("A", 0, 0, 0, FIX), J("B", 1, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [{"name": "B", "material": "LIN", "area": 1.0, "i33": 1.0, "i22": 1.0, "j": 1.0}],
+    [{"name": "TENS"}, {"name": "COMP"}],
+    materials=[{"name": "LIN", "e": kf_l, "nu": 0.3, "unit_weight": 0.0}],
+    joint_loads=[{"pattern": "TENS", "joint": "B", "values": [Pt_l, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "B", "values": [Pc_l, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    links=[
+        {"name": "GAP", "i": "A", "j": "B", "components": [
+            {"component": "UX", "law": {"kind": "Gap", "stiffness": kg_l, "gap": gg_l}}
+        ]},
+        {"name": "HOOK", "i": "A", "j": "B", "components": [
+            {"component": "UX", "law": {"kind": "Hook", "stiffness": kh_l, "gap": gh_l}}
+        ]},
+    ],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=20,
+), {"kind": "analytical", "source": "Gap (open for delta > -gap, F = k(delta+gap) below) and hook (slack below gap, F = k(delta-gap) above) parallel to an axial bar",
+    "derivation": [
+        f"tension P = {Pt_l}: gap open, hook active; {kf_l} u + {kh_l}(u - {gh_l}) = {Pt_l} gives u = {u_gap_t} m, hook force {fhook_t} N",
+        f"compression P = {Pc_l}: hook slack, gap active; {kf_l} u + {kg_l}(u + {gg_l}) = {Pc_l} gives u = {u_gap_c} m, gap force {fgap_c} N",
+        f"frame axial force kf u = {kf_l * u_gap_t} N in tension and {kf_l * u_gap_c} N in compression; reactions are -P",
+    ]}, [
+    exp("joint_displacement", "T", "B", "UX", u_gap_t, "m"),
+    exp("joint_reaction", "T", "A", "FX", -Pt_l, "N"),
+    exp("link_relative", "T", "GAP", "UX", u_gap_t, "m"),
+    exp("link_force", "T", "GAP", "FX", fgap_t, "N"),
+    exp("link_force", "T", "HOOK", "FX", fhook_t, "N"),
+    exp("frame_station", "T", "BAR", "P", kf_l * u_gap_t, "N", 0.5),
+    exp("joint_displacement", "C", "B", "UX", u_gap_c, "m"),
+    exp("joint_reaction", "C", "A", "FX", -Pc_l, "N"),
+    exp("link_relative", "C", "GAP", "UX", u_gap_c, "m"),
+    exp("link_force", "C", "GAP", "FX", fgap_c, "N"),
+    exp("link_force", "C", "HOOK", "FX", fhook_c, "N"),
+    exp("frame_station", "C", "BAR", "P", kf_l * u_gap_c, "N", 0.5),
+])
+
+# V-LINK-003: bilinear kinematic-hardening link parallel to an axial bar.
+kb_l, fy_l, hb_l, Pb_l = 2e6, 4000.0, 0.1, 10000.0
+uy_b = fy_l / kb_l
+u_bil = uy_b + (Pb_l - (kf_l * uy_b + fy_l)) / (kf_l + hb_l * kb_l)
+f_bil = fy_l + hb_l * kb_l * (u_bil - uy_b)
+write("V-LINK-003", "Bilinear kinematic-hardening link parallel to an axial bar against the closed form",
+      ["F12-003", "F04-007"], model(
+    "V-LINK-003 bilinear link",
+    [J("A", 0, 0, 0, FIX), J("B", 1, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [{"name": "B", "material": "LIN", "area": 1.0, "i33": 1.0, "i22": 1.0, "j": 1.0}],
+    [{"name": "P"}],
+    materials=[{"name": "LIN", "e": kf_l, "nu": 0.3, "unit_weight": 0.0}],
+    joint_loads=[{"pattern": "P", "joint": "B", "values": [Pb_l, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    links=[{"name": "SLIP", "i": "A", "j": "B", "components": [
+        {"component": "UX", "law": {"kind": "Bilinear", "stiffness": kb_l, "yield_force": fy_l, "hardening": hb_l}}
+    ]}],
+    cases=[{"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+            "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11}],
+    schema=20,
+), {"kind": "analytical", "source": "Bilinear kinematic-hardening link F = fy + b k (u - uy) after yield uy = fy/k, parallel to an axial bar kf",
+    "derivation": [
+        f"yield displacement uy = {fy_l}/{kb_l} = {uy_b} m; total force at yield = kf uy + fy = {kf_l * uy_b + fy_l} N",
+        f"post-yield tangent kf + b kb = {kf_l + hb_l * kb_l} N/m; u = uy + (P - Fy_total)/tangent = {u_bil} m",
+        f"link force = {f_bil} N, frame axial force = {kf_l * u_bil} N, reaction = -P",
+    ]}, [
+    exp("joint_displacement", "NL", "B", "UX", u_bil, "m"),
+    exp("joint_reaction", "NL", "A", "FX", -Pb_l, "N"),
+    exp("link_relative", "NL", "SLIP", "UX", u_bil, "m"),
+    exp("link_force", "NL", "SLIP", "FX", f_bil, "N"),
+    exp("frame_station", "NL", "BAR", "P", kf_l * u_bil, "N", 0.5),
+    exp("nonlinear_load_factor", "NL", "", "", 1.0, "1"),
+])
+
+# V-CABLE-001: parabolic sag cable, self-weight reactions and tension.
+wc_l, Ac_l, Lc_l, fc_l = 1000.0, 0.001, 10.0, 0.25
+w_cable = wc_l * Ac_l
+H_cable = w_cable * Lc_l**2 / (8.0 * fc_l)
+write("V-CABLE-001", "Taut cable with parabolic sag under self-weight: anchor reactions and tension",
+      ["F05-001"], model(
+    "V-CABLE-001 sag cable",
+    [J("A", 0, 0, 0, FIX), J("B", Lc_l, 0, 0, FIX)],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [{"name": "B", "material": "ZERO", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+    [{"name": "SW", "self_weight_multiplier": 1.0}],
+    materials=[{"name": "ZERO", "e": E, "nu": NU, "unit_weight": 0.0},
+               {"name": "CABLE", "e": E, "nu": NU, "unit_weight": wc_l}],
+    cables=[{"name": "C1", "i": "A", "j": "B", "material": "CABLE", "area": Ac_l, "sag": fc_l}],
+    cases=[{"type": "LinearStatic", "name": "SW", "loads": [{"pattern": "SW", "scale": 1.0}]}],
+    schema=20,
+), {"kind": "analytical", "source": "Parabolic cable approximation: H = w L^2/(8 f), vertical anchor reactions w L/2 at the two supports",
+    "derivation": [
+        f"weight per length w = unit_weight A = {w_cable} N/m; sag f = {fc_l} m gives H = w L^2/(8 f) = {H_cable} N",
+        f"self-weight w L = {w_cable * Lc_l} N goes half ({w_cable * Lc_l / 2} N) to each anchor joint",
+        "reactions at fixed anchors are horizontal ±H (outward) and vertical +wL/2 (upward); cable tension is H",
+    ]}, [
+    exp("joint_reaction", "SW", "A", "FX", -H_cable, "N"),
+    exp("joint_reaction", "SW", "A", "FZ", w_cable * Lc_l / 2.0, "N"),
+    exp("joint_reaction", "SW", "B", "FX", H_cable, "N"),
+    exp("joint_reaction", "SW", "B", "FZ", w_cable * Lc_l / 2.0, "N"),
+    exp("cable_force", "SW", "C1", "", H_cable, "N"),
+])
+
+# V-TENDON-001: straight prestressing tendon anchor pair.
+Tt_l = 2500.0
+tx, ty = 4.0, 3.0
+tl = math.hypot(tx, ty)
+e_t = (tx / tl, ty / tl, 0.0)
+write("V-TENDON-001", "Straight prestressing tendon: equivalent equal and opposite anchor forces",
+      ["F05-002"], model(
+    "V-TENDON-001 straight tendon",
+    [J("A", 0, 0, 0, FIX), J("B", tx, ty, 0, FIX)],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [SEC], [{"name": "P"}],
+    tendons=[{"name": "T1", "pattern": "P", "joints": ["A", "B"], "force": Tt_l}],
+    cases=[{"type": "LinearStatic", "name": "P", "loads": [{"pattern": "P", "scale": 1.0}]}],
+    schema=20,
+), {"kind": "analytical", "source": "Straight tendon tension T along the unit chord e = (0.8, 0.6, 0) applies +T e at one anchor and -T e at the other",
+    "derivation": [
+        f"unit vector A->B = ({e_t[0]}, {e_t[1]}, 0); T = {Tt_l} N",
+        f"joint loads on the structure: A ({Tt_l * e_t[0]}, {Tt_l * e_t[1]}, 0), B ({-Tt_l * e_t[0]}, {-Tt_l * e_t[1]}, 0)",
+        "fixed anchor reactions are the opposite pair; net force and moment are zero",
+    ]}, [
+    exp("joint_reaction", "P", "A", "FX", -Tt_l * e_t[0], "N"),
+    exp("joint_reaction", "P", "A", "FY", -Tt_l * e_t[1], "N"),
+    exp("joint_reaction", "P", "B", "FX", Tt_l * e_t[0], "N"),
+    exp("joint_reaction", "P", "B", "FY", Tt_l * e_t[1], "N"),
+    exp("external_work", "P", "", "", 0.0, "J"),
+])
+
+# V-TENDON-002: bent tendon with an intermediate deviator joint.
+Tb_l = 1000.0
+pta, ptb, ptc = (0.0, 0.0, 0.0), (3.0, 0.0, 0.0), (6.0, 3.0, 0.0)
+e1_tb = tuple((b - a) / math.dist(pta, ptb) for a, b in zip(pta, ptb))
+e2_tb = tuple((c - b) / math.dist(ptb, ptc) for b, c in zip(ptb, ptc))
+fa_tb = tuple(Tb_l * v for v in e1_tb)
+fb_tb = tuple(Tb_l * (a + c) for a, c in zip(tuple(-v for v in e1_tb), e2_tb))
+fc_tb = tuple(-Tb_l * v for v in e2_tb)
+write("V-TENDON-002", "Bent prestressing tendon: anchor forces and deviator force at the interior joint",
+      ["F05-002"], model(
+    "V-TENDON-002 bent tendon",
+    [J("A", *pta, FIX), J("B", *ptb, FIX), J("C", *ptc, FIX)],
+    [{"name": "AB", "i": "A", "j": "B", "section": "B"},
+     {"name": "BC", "i": "B", "j": "C", "section": "B"}],
+    [SEC], [{"name": "P"}],
+    tendons=[{"name": "T1", "pattern": "P", "joints": ["A", "B", "C"], "force": Tb_l}],
+    cases=[{"type": "LinearStatic", "name": "P", "loads": [{"pattern": "P", "scale": 1.0}]}],
+    schema=20,
+), {"kind": "analytical", "source": "Polyline tendon tension T: anchor forces +T along each end segment, interior deviator force T(e_prev + e_next), all opposed by support reactions",
+    "derivation": [
+        f"A(0,0,0), B(3,0,0), C(6,3,0); e_AB = ({e1_tb[0]:.12g}, {e1_tb[1]:.12g}, 0), e_BC = ({e2_tb[0]:.12g}, {e2_tb[1]:.12g}, 0)",
+        f"loads on structure: A {fa_tb}, B {fb_tb}, C {fc_tb} (N); reactions are minus those loads",
+        "the three forces sum to zero and their moment about A is zero",
+    ]}, [
+    exp("joint_reaction", "P", "A", "FX", -fa_tb[0], "N"),
+    exp("joint_reaction", "P", "A", "FY", -fa_tb[1], "N"),
+    exp("joint_reaction", "P", "B", "FX", -fb_tb[0], "N"),
+    exp("joint_reaction", "P", "B", "FY", -fb_tb[1], "N"),
+    exp("joint_reaction", "P", "C", "FX", -fc_tb[0], "N"),
+    exp("joint_reaction", "P", "C", "FY", -fc_tb[1], "N"),
+])
 
 print("cases written to", ROOT)

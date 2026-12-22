@@ -250,7 +250,7 @@ fn main() -> ExitCode {
                 "constraints": ["diaphragm", "body", "equal"],
                 "supports": ["restraints", "joint_springs_global", "imposed_displacements"],
                 "loads": ["joint_force_moment", "frame_uniform_full_length", "frame_point_force", "frame_trapezoidal", "frame_point_moment", "frame_trapezoidal_moment", "area_uniform", "self_weight"],
-                "not_supported": ["insertion_points", "joint_local_axes", "local_constraints", "triangular_areas", "area_meshing", "solids", "time_history", "nonlinear_generic_hysteretic_materials", "nonlinear_links", "nonlinear_shells", "staged_construction", "moving_loads", "design", "s2k_export", "oapi"],
+                "not_supported": ["insertion_points", "joint_local_axes", "local_constraints", "triangular_areas", "area_meshing", "solids", "time_history", "nonlinear_generic_hysteretic_materials", "nonlinear_viscous_dampers", "link_local_axes", "cable_slack_and_large_displacement", "nonlinear_shells", "staged_construction", "moving_loads", "design", "s2k_export", "oapi"],
                 "import": ["s2k (strict, frames only; decision 0018)"],
                 "solver_backends": Backend::all().into_iter().map(Backend::capabilities).collect::<Vec<_>>(),
                 "compatibility": "specified_not_verified (see spec/sap_profile.yaml)"
