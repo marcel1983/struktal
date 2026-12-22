@@ -1,0 +1,151 @@
+{
+  "time_functions": [
+    {
+      "name": "STEP",
+      "points": [
+        [
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  ],
+  "schema_version": 21,
+  "title": "V-TH-006 nonlinear fiber bar",
+  "units": {
+    "force": "N",
+    "length": "m"
+  },
+  "materials": [
+    {
+      "name": "S",
+      "e": 200000000000.0,
+      "nu": 0.3,
+      "unit_weight": 0.0,
+      "nonlinear": {
+        "kind": "Bilinear",
+        "yield_stress": 250000000.0,
+        "hardening": 0.0
+      }
+    }
+  ],
+  "sections": [
+    {
+      "name": "B",
+      "material": "S",
+      "j": 1e-06,
+      "fibers": [
+        {
+          "area": 0.00025,
+          "y": -0.02,
+          "z": -0.02
+        },
+        {
+          "area": 0.00025,
+          "y": -0.02,
+          "z": 0.02
+        },
+        {
+          "area": 0.00025,
+          "y": 0.02,
+          "z": -0.02
+        },
+        {
+          "area": 0.00025,
+          "y": 0.02,
+          "z": 0.02
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "name": "1",
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0,
+      "restraint": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "2",
+      "x": 2.0,
+      "y": 0.0,
+      "z": 0.0,
+      "restraint": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "added_mass": [
+        1000.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "name": "BAR",
+      "i": "1",
+      "j": "2",
+      "section": "B"
+    }
+  ],
+  "load_patterns": [
+    {
+      "name": "P"
+    }
+  ],
+  "joint_loads": [
+    {
+      "pattern": "P",
+      "joint": "2",
+      "values": [
+        375000.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frame_loads": [],
+  "load_cases": [
+    {
+      "type": "TimeHistory",
+      "name": "NL",
+      "dt": 0.0001,
+      "steps": 60,
+      "method": "direct",
+      "integrator": {
+        "kind": "Newmark",
+        "gamma": 0.5,
+        "beta": 0.25
+      },
+      "loads": [
+        {
+          "pattern": "P",
+          "scale": 1.0
+        }
+      ],
+      "load_function": "STEP",
+      "max_iterations": 50,
+      "tolerance": 1e-10
+    }
+  ],
+  "combinations": []
+}

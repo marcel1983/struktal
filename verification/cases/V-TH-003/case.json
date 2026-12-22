@@ -1,0 +1,244 @@
+{
+  "case_id": "V-TH-003",
+  "title": "Two coupled oscillators: modal and direct time histories against modal superposition",
+  "feature_ids": [
+    "F11-001",
+    "F11-002"
+  ],
+  "model": "model.json",
+  "model_sha256": "c4e3bf177b3da0338bdb7da383305687bb73d5bcfdd4b410f214199590dd820a",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "time-history-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Two equal masses with grounded springs and a coupler: modes (1,1) and (1,-1), w1 = 2 pi and w2 = 4 pi rad/s",
+    "derivation": [
+      "kg = m w1^2 = 39478.4176044 N/m, kl = m (w2^2 - w1^2)/2 = 59217.6264065 N/m; modal force p_i = F/sqrt(2m) for i = 1, 2",
+      "u_A = F/(2m)[(1-cos w1 t)/w1^2 + (1-cos w2 t)/w2^2], u_B = F/(2m)[(1-cos w1 t)/w1^2 - (1-cos w2 t)/w2^2], and their time derivatives",
+      "modal history (two modes) and direct Newmark average acceleration at dt = 0.005 s; the time-history tolerance bounds the integrator error"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "history_displacement",
+      "case": "MODAL2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.006875822940197209,
+      "unit": "m",
+      "step": 25
+    },
+    {
+      "result": "history_velocity",
+      "case": "MODAL2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.09605850553279296,
+      "unit": "m/s",
+      "step": 25
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MODAL2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.35355339059327384,
+      "unit": "m/s^2",
+      "step": 25
+    },
+    {
+      "result": "history_displacement",
+      "case": "MODAL2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.0005432489625510992,
+      "unit": "m",
+      "step": 25
+    },
+    {
+      "result": "history_velocity",
+      "case": "MODAL2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.016481033986845292,
+      "unit": "m/s",
+      "step": 25
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MODAL2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.35355339059327373,
+      "unit": "m/s^2",
+      "step": 25
+    },
+    {
+      "result": "history_displacement",
+      "case": "MODAL2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.024787046948033343,
+      "unit": "m",
+      "step": 75
+    },
+    {
+      "result": "history_velocity",
+      "case": "MODAL2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.0164810339868453,
+      "unit": "m/s",
+      "step": 75
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MODAL2",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.35355339059327384,
+      "unit": "m/s^2",
+      "step": 75
+    },
+    {
+      "result": "history_displacement",
+      "case": "MODAL2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.018454472970387232,
+      "unit": "m",
+      "step": 75
+    },
+    {
+      "result": "history_velocity",
+      "case": "MODAL2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.09605850553279296,
+      "unit": "m/s",
+      "step": 75
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MODAL2",
+      "entity": "B",
+      "component": "UX",
+      "value": -0.3535533905932736,
+      "unit": "m/s^2",
+      "step": 75
+    },
+    {
+      "result": "history_displacement",
+      "case": "DIRECT2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.006875822940197209,
+      "unit": "m",
+      "step": 25
+    },
+    {
+      "result": "history_velocity",
+      "case": "DIRECT2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.09605850553279296,
+      "unit": "m/s",
+      "step": 25
+    },
+    {
+      "result": "history_acceleration",
+      "case": "DIRECT2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.35355339059327384,
+      "unit": "m/s^2",
+      "step": 25
+    },
+    {
+      "result": "history_displacement",
+      "case": "DIRECT2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.0005432489625510992,
+      "unit": "m",
+      "step": 25
+    },
+    {
+      "result": "history_velocity",
+      "case": "DIRECT2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.016481033986845292,
+      "unit": "m/s",
+      "step": 25
+    },
+    {
+      "result": "history_acceleration",
+      "case": "DIRECT2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.35355339059327373,
+      "unit": "m/s^2",
+      "step": 25
+    },
+    {
+      "result": "history_displacement",
+      "case": "DIRECT2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.024787046948033343,
+      "unit": "m",
+      "step": 75
+    },
+    {
+      "result": "history_velocity",
+      "case": "DIRECT2",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.0164810339868453,
+      "unit": "m/s",
+      "step": 75
+    },
+    {
+      "result": "history_acceleration",
+      "case": "DIRECT2",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.35355339059327384,
+      "unit": "m/s^2",
+      "step": 75
+    },
+    {
+      "result": "history_displacement",
+      "case": "DIRECT2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.018454472970387232,
+      "unit": "m",
+      "step": 75
+    },
+    {
+      "result": "history_velocity",
+      "case": "DIRECT2",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.09605850553279296,
+      "unit": "m/s",
+      "step": 75
+    },
+    {
+      "result": "history_acceleration",
+      "case": "DIRECT2",
+      "entity": "B",
+      "component": "UX",
+      "value": -0.3535533905932736,
+      "unit": "m/s^2",
+      "step": 75
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

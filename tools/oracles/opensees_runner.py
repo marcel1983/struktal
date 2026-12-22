@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import openseespy.opensees as ops  # noqa: E402
 
-from common import Unsupported, combine_modes, dot, empty_loads, lumped_mass, main, spectrum_acceleration  # noqa: E402
+from common import Unsupported, case_loads, combine_modes, dot, empty_loads, lumped_mass, main, spectrum_acceleration  # noqa: E402
 
 # Shell element per family, as (quadrilateral, triangle). MITC4 is what Struktal
 # uses, so it is the default only for continuity with earlier comparisons; the
@@ -148,7 +148,146 @@ def solve_spectrum(m, case):
     return combine_modes(per_mode, omegas, case)
 
 
-def solve_case(m, loads):
+def _time_function_constant(m, name, what):
+    tf = next((f for f in m.get("time_functions", []) if f["name"] == name), None)
+    if tf is None:
+        raise Unsupported(f"{what}: unknown time function {name}")
+    pts = tf["points"]
+    if not pts:
+        raise Unsupported(f"{what}: empty time function {name}")
+    val = float(pts[0][1])
+    if any(abs(float(p[1]) - val) > 1e-14 * max(1.0, abs(val)) for p in pts):
+        raise Unsupported(f"{what}: time function {name} is not constant; this oracle only translates constant steps")
+    return val
+
+
+def solve_history(m, case):
+    """Linear/nonlinear time history through OpenSees Transient analysis.
+
+    Only cases this runner can map faithfully are translated: constant step
+    excitations, lumped masses with diagonal initial acceleration, no
+    prescribed support motions, no non-constant time functions, and modal
+    histories without modal damping and with enough modes to span the mass
+    DOFs (which equals a full direct integration of the same linear system).
+    """
+    if case.get("support_motions"):
+        raise Unsupported("time history with prescribed support motions is not translated to OpenSees")
+    if case.get("method", "direct") == "modal":
+        if abs(float(case.get("modal_damping", 0.05))) > 0.0:
+            raise Unsupported("time history modal damping is not translated to OpenSees")
+        mass = lumped_mass(m)
+        mass_dofs = sum(
+            1 for j in m["joints"] for d in range(6)
+            if not j["restraint"][d] and mass[j["name"]][d] > 0.0
+        )
+        if int(case.get("modes", 1)) < mass_dofs:
+            raise Unsupported("time history modal truncation is not translated to OpenSees")
+    if case.get("load_function") is not None:
+        _time_function_constant(m, case["load_function"], "time history load function")
+    ga = case.get("ground_acceleration")
+    if ga is not None:
+        _time_function_constant(m, ga["function"], "time history ground acceleration")
+    m["_material"] = bool(
+        any(s.get("fibers") is not None for s in m["sections"])
+        or any(comp["law"]["kind"] != "Elastic" for l in m.get("links", []) for comp in l["components"])
+    )
+    loads = case_loads(m, case)
+    return solve_case(m, loads, history=case)
+
+
+def solve_history_after_build(m, case, loads, tags, ground_of, ele_of, joint_loads):
+    for fr in m["frames"]:
+        span = loads["frames"][fr["name"]]
+        if any(abs(v) > 0.0 for v in span["uniform"]) or span["points"] or span["segments"] or span["moments"] or span["moment_segments"]:
+            raise Unsupported(f"time history with frame span loads on {fr['orig']} is not translated to OpenSees")
+    series_tag = 1
+    pattern_tag = 1
+    factor = 1.0
+    if case.get("load_function") is not None:
+        factor = _time_function_constant(m, case["load_function"], "time history load function")
+    has_loads = any(any(abs(x) > 0.0 for x in vals) for vals in joint_loads.values())
+    if has_loads:
+        ops.timeSeries("Constant", series_tag)
+        ops.pattern("Plain", pattern_tag, series_tag)
+        for name, vals in joint_loads.items():
+            scaled = [factor * v for v in vals]
+            if any(abs(x) > 0.0 for x in scaled):
+                ops.load(tags[name], *scaled)
+        series_tag += 1
+        pattern_tag += 1
+    ag = None
+    axis = None
+    if case.get("ground_acceleration") is not None:
+        ga = case["ground_acceleration"]
+        ag = _time_function_constant(m, ga["function"], "time history ground acceleration")
+        axis = "XYZ".index(ga["axis"])
+        ops.timeSeries("Constant", series_tag, "-factor", ag)
+        ops.pattern("UniformExcitation", pattern_tag, axis + 1, "-accel", series_tag)
+        series_tag += 1
+        pattern_tag += 1
+
+    # Lumped masses on free DOFs (added masses and element masses).
+    mass = lumped_mass(m)
+    for name, vals in mass.items():
+        if any(v != 0.0 for v in vals):
+            ops.mass(tags[name], *vals)
+
+    damp = case.get("damping") or {}
+    am = float(damp.get("mass", 0.0))
+    ak = float(damp.get("stiffness", 0.0))
+    if am != 0.0 or ak != 0.0:
+        ops.rayleigh(am, ak, 0.0, 0.0)
+
+    integ = case.get("integrator") or {"kind": "Newmark"}
+    if integ.get("kind") == "Hht":
+        # OpenSees HHT's alpha parameter is 1 + the HHT alpha used by Struktal.
+        ops.integrator("HHT", 1.0 + float(integ["alpha"]))
+    else:
+        ops.integrator("Newmark", float(integ.get("gamma", 0.5)), float(integ.get("beta", 0.25)))
+    nonlinear = bool(m.get("_material"))
+    if nonlinear:
+        ops.algorithm("Newton")
+        ops.test("NormDispIncr", 1e-10, 100)
+    else:
+        ops.algorithm("Linear")
+    ops.analysis("Transient")
+
+    # Initial acceleration of free massed DOFs from f(0): external load minus
+    # the uniform base inertial term. Massless DOFs start at zero acceleration.
+    for j in m["joints"]:
+        vals = mass[j["name"]]
+        ext = joint_loads.get(j["name"], [0.0] * 6)
+        for d in range(6):
+            if j["restraint"][d] or vals[d] <= 0.0:
+                continue
+            f0 = factor * ext[d]
+            if ag is not None and d == axis:
+                f0 -= vals[d] * ag
+            a0 = f0 / vals[d]
+            if a0 != 0.0:
+                ops.setNodeAccel(tags[j["name"]], d + 1, a0, "-commit")
+
+    steps = int(case.get("steps", 0))
+    dt = float(case.get("dt", 0.0))
+    if steps <= 0 or dt <= 0.0:
+        raise RuntimeError("time history needs positive dt and steps")
+    if ops.analyze(steps, dt) != 0:
+        raise RuntimeError("transient analysis failed to converge")
+    ops.reactions()
+    out = {}
+    for j in m["joints"]:
+        tag = tags[j["name"]]
+        disp = list(ops.nodeDisp(tag))
+        reaction = list(ops.nodeReaction(tag))
+        imposed = loads["imposed"].get(j["name"], [0.0] * 6)
+        for d in range(6):
+            if j["springs"][d] > 0.0:
+                reaction[d] = j["springs"][d] * (imposed[d] - disp[d])
+        out[j["name"]] = {"disp": disp, "reaction": reaction}
+    return out
+
+
+def solve_case(m, loads, history=None):
     check_supported(m)
     joint_loads = {name: list(v) for name, v in loads["joints"].items()}
     for fr in m["frames"]:
@@ -201,7 +340,7 @@ def solve_case(m, loads):
             ops.uniaxialMaterial("Elastic", next_mat, j["springs"][d])
             mats.append(next_mat)
             next_mat += 1
-        ops.element("zeroLength", next_ele, ground, tags[j["name"]], "-mat", *mats, "-dir", *[d + 1 for d in dirs])
+        ops.element("zeroLength", next_ele, ground, tags[j["name"]], "-mat", *mats, "-dir", *[d + 1 for d in dirs], *(["-doRayleigh", 1] if history is not None else []))
         next_ele += 1
 
     ele_of = {}
@@ -218,7 +357,7 @@ def solve_case(m, loads):
             mats.append(next_mat)
             next_mat += 1
             dirs.append(["UX", "UY", "UZ", "RX", "RY", "RZ"].index(comp["component"]) + 1)
-        ops.element("zeroLength", next_ele, tags[link["i"]], tags[link["j"]], "-mat", *mats, "-dir", *dirs)
+        ops.element("zeroLength", next_ele, tags[link["i"]], tags[link["j"]], "-mat", *mats, "-dir", *dirs, *(["-doRayleigh", 1] if history is not None else []))
         next_ele += 1
     transform = "Corotational" if m.get("_corotational") else ("PDelta" if m.get("_pdelta") else "Linear")
     fiber_mat_tags = {}
@@ -312,6 +451,9 @@ def solve_case(m, loads):
             dofs = [d + 1 for d in range(6) if c["components"][d]]
             for s_ in slaves:
                 ops.equalDOF(master, s_, *dofs)
+
+    if history is not None:
+        return solve_history_after_build(m, history, loads, tags, ground_of, ele_of, joint_loads)
 
     ops.timeSeries("Linear", 1)
     ops.pattern("Plain", 1, 1)
@@ -407,4 +549,5 @@ def solve_case(m, loads):
 
 
 if __name__ == "__main__":
-    main("OpenSeesPy", importlib.metadata.version("openseespy"), solve_case, solve_modes, solve_spectrum)
+    main("OpenSeesPy", importlib.metadata.version("openseespy"), solve_case, solve_modes, solve_spectrum,
+         solve_history=solve_history)

@@ -47,5 +47,12 @@
     "atol": { "s": 1e-10, "1": 1e-9 },
     "residual_max": 1e-9,
     "equilibrium_max": 1e-9
+  },
+  "time-history-v1": {
+    "description": "Time-history stepping against closed-form or piecewise analytical solutions at a stated dt. The 0.5% tolerance bounds Newmark/HHT/Newton discretization at that step, not a commercial-compatibility claim.",
+    "rtol": 0.005,
+    "atol": { "m": 1e-9, "rad": 1e-9, "N": 1e-5, "N*m": 1e-5, "J": 1e-8, "s": 1e-10, "1": 1e-9, "m/s": 1e-6, "m/s^2": 1e-5 },
+    "residual_max": 1e-9,
+    "equilibrium_max": 1e-9
   }
 }

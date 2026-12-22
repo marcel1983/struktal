@@ -1,6 +1,6 @@
 # Cola de tareas del plan OpenSees
 
-Estado de la integración (2026-12-21): esquema v20; 97/97 casos de verificación con ambos backends y 306 pruebas. Tareas 5, 6, 7, 8, 9 y 10 completadas (decisiones 0045–0050); siguiente: tarea 11.
+Estado de la integración (2026-12-21): esquema v21; 103/103 casos de verificación con ambos backends y 315 pruebas. Tareas 5, 6, 7, 8, 9, 10 y 11 completadas (decisiones 0045–0051); siguiente: tarea 12.
 
 Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (modelo/validación, cálculo, prueba independiente, comparación externa si aplica, documentación y comprobaciones locales), pasarla a `hecho` en este archivo y en `docs/agent-state.md`, actualizar el PR y repetir con la siguiente. No se abre un PR nuevo apilado sobre otro: se sigue en la rama/PR activos hasta que se integren.
 
@@ -19,7 +19,7 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Hecho (decisión 0048) |
 | 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Hecho (decisión 0049) |
 | 10 | Enlaces no lineales, cables y tendones (F04-007, F12-003, F05-001/002) | F3 | OpenSees `zeroLength`/`twoNodeLink`; OOFEM | Hecho (decisión 0050; parcial en amortiguadores viscosos) |
-| 11 | Historia temporal lineal y no lineal (F11-001..004) | F5 | OOFEM `nlineardynamic.C`, `diidynamic.C` | Pendiente |
+| 11 | Historia temporal lineal y no lineal (F11-001..004) | F5 | OOFEM `nlineardynamic.C`, `diidynamic.C`; OpenSees `Transient`/`Newmark`/`HHT` como oráculo | Hecho (decisión 0051; V-TH-001..006; multi-apoyo `n/a` en OpenSees) |
 | 12 | Láminas por capas y sólidos no lineales (F03-004..007) | F6 | OOFEM `Shells/mitc4.C`, `shell7base.C` | Pendiente |
 | 13 | Construcción por etapas, fluencia, retracción y pretensado (F13-001..003) | F7 | OOFEM | Pendiente |
 | 14 | Brechas lineales: cargas proyectadas, temperatura, ejes locales de nudo, I23, links lineales (I22/J nulas ya hechas, decisión 0033) | F0 | Propia | Pendiente |
@@ -49,7 +49,7 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 | F08 análisis lineal | 3 | T-035 … T-038 |
 | F09 Ritz | 1 | T-039 … T-040 |
 | F10 sismo | 3 | T-041 … T-045 |
-| F11 historia | 4 | T-046 … T-053 |
+| F11 historia | 0 | T-046 … T-053 (T-051 pendiente) |
 | F12 no lineal | 5 | T-054 … T-062 |
 | F13 etapas | 3 | T-063 … T-066 |
 | F14 estado estacionario | 5 | T-067 … T-072 |
@@ -133,14 +133,14 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 
 ## F11 — Historia en el tiempo
 
-- [ ] **T-046** F11-001 — Historia modal lineal. *Criterio*: oscilador de 1 GDL contra la solución cerrada. *Depende de*: —
-- [ ] **T-047** F11-002 — Integración directa lineal (Newmark y HHT). *Criterio*: oscilador sin amortiguar y amortiguado. *Depende de*: T-046
-- [ ] **T-048** F11 — Casos de historia lineal (1 y 2 GDL). *Criterio*: `verification/cases/` con dos backends. *Depende de*: T-047
-- [ ] **T-049** F11-004 — Aceleración de base y excitación multi-apoyo. *Criterio*: caso con dos apoyos y su diferencia. *Depende de*: T-047
-- [ ] **T-050** F11-003 — Integración directa no lineal. *Criterio*: caso con material no lineal. *Depende de*: T-054
-- [ ] **T-051** F11 — Persistencia de resultados de historia. *Criterio*: leer un caso largo por bloques. *Depende de*: T-092
-- [ ] **T-052** F11 — Casos de aceleración de base y multi-apoyo. *Criterio*: `verification/cases/`. *Depende de*: T-049
-- [ ] **T-053** F11 — Casos de historia no lineal. *Criterio*: `verification/cases/`. *Depende de*: T-050
+- [x] **T-046** F11-001 — Historia modal lineal. *Criterio*: oscilador de 1 GDL contra la solución cerrada. *Cumplido*: `TimeHistory` modal con modos normalizados en masa y ζ uniforme, Newmark/HHT, `time_functions` lineales a trozos; `V-TH-001` (1 GDL) y `V-TH-003` (2 GDL acoplado) contra solución cerrada, ambos backends; OpenSees `match` en V-TH-001/003 (decisión 0051). *Depende de*: —
+- [x] **T-047** F11-002 — Integración directa lineal (Newmark y HHT). *Criterio*: oscilador sin amortiguar y amortiguado. *Cumplido*: `TimeHistory` directo con Newmark/HHT y Rayleigh por masa o rigidez; `V-TH-002` (sin amortiguar, Newmark amortiguado ζ=0.05 y HHT α=-0.02) contra formas cerradas, ambos backends; OpenSees `match` en los tres casos (decisión 0051). *Depende de*: T-046
+- [x] **T-048** F11 — Casos de historia lineal (1 y 2 GDL). *Criterio*: `verification/cases/` con dos backends. *Cumplido*: `V-TH-001`..`V-TH-005` cubren 1 y 2 GDL, modal/directo, base y multi-apoyo; todos pasan con `faer` y `skyline` (decisión 0051). *Depende de*: T-047
+- [x] **T-049** F11-004 — Aceleración de base y excitación multi-apoyo. *Criterio*: caso con dos apoyos y su diferencia. *Cumplido*: `ground_acceleration` relativo `-M r a_g` y `support_motions` absolutos con acoplamiento `K_fp` y amortiguamiento de rigidez; `V-TH-004` (base directa/modal) y `V-TH-005` (dos apoyos opuestos con dos enlaces) contra soluciones cerradas, ambos backends (decisión 0051). *Depende de*: T-047
+- [x] **T-050** F11-003 — Integración directa no lineal. *Criterio*: caso con material no lineal. *Cumplido*: Newton directo con materiales de fibra y enlaces `Gap`/`Hook`/`Bilinear` y estado confirmado solo al aceptar el paso; `V-TH-006` (barra de fibra `Bilinear` perfectamente plástica bajo escalón) contra la solución por tramos, ambos backends; OpenSees `match`; prueba unitaria con enlace bilineal (decisión 0051). *Depende de*: T-054
+- [ ] **T-051** F11 — Persistencia de resultados de historia. *Criterio*: leer un caso largo por bloques. *Depende de*: T-092. *Pendiente*: `CaseResult.history` emite las muestras completas en el JSON; no hay lectura/escritura por bloques (seguirá con F18-010/T-092).
+- [x] **T-052** F11 — Casos de aceleración de base y multi-apoyo. *Criterio*: `verification/cases/`. *Cumplido*: `V-TH-004` y `V-TH-005` (decisión 0051); OpenSees `match` en V-TH-004 y `n/a` en multi-apoyo. *Depende de*: T-049
+- [x] **T-053** F11 — Casos de historia no lineal. *Criterio*: `verification/cases/`. *Cumplido*: `V-TH-006` (decisión 0051); OpenSees `match`. *Depende de*: T-050
 
 ## F12 — No lineal
 

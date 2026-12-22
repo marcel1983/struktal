@@ -1,7 +1,7 @@
 # Cobertura de los oráculos externos
 
-Fecha: 2026-11-17 (actualizado el 2026-12-21 con V-CTRL-001/002, V-BUCK-001/002, V-CORO-001/002/003, V-CONC-001, V-MAZ-001, V-LINK-001/002/003, V-CABLE-001 y V-TENDON-001/002). `struktal 0.1.0`, `openseespy 3.8.0.0`, CalculiX 2.23,
-Frame3DD 20140514+. Casos: tabla histórica de 70 casos de `verification/cases/`; los casos posteriores (V-PD, V-NL, V-MAT, V-TC, V-PUSH, V-CTRL, V-BUCK, V-CORO, V-CONC, V-MAZ, V-LINK, V-CABLE, V-TENDON) se detallan en `docs/comparativa-no-lineal.md`. Salida de
+Fecha: 2026-11-17 (actualizado el 2026-12-21 con V-CTRL-001/002, V-BUCK-001/002, V-CORO-001/002/003, V-CONC-001, V-MAZ-001, V-LINK-001/002/003, V-CABLE-001, V-TENDON-001/002 y V-TH-001..006). `struktal 0.1.0`, `openseespy 3.8.0.0`, CalculiX 2.23,
+Frame3DD 20140514+. Casos: tabla histórica de 70 casos de `verification/cases/`; los casos posteriores (V-PD, V-NL, V-MAT, V-TC, V-PUSH, V-CTRL, V-BUCK, V-CORO, V-CONC, V-MAZ, V-LINK, V-CABLE, V-TENDON, V-TH) se detallan en `docs/comparativa-no-lineal.md`. Salida de
 `tools/compare_engines.py` sobre cada motor, con la tolerancia del caso. Una
 fila es el peor estado entre los casos de carga de ese modelo.
 
@@ -24,6 +24,12 @@ devuelve números para un modelo que Struktal juzga indeterminado.
 | `V-CABLE-001` | n/a | n/a | n/a | n/a |
 | `V-TENDON-001` | match | match | n/a | n/a |
 | `V-TENDON-002` | match | match | n/a | n/a |
+| `V-TH-001` | match | match | n/a | n/a |
+| `V-TH-002` | match | match | n/a | n/a |
+| `V-TH-003` | match | match | n/a | n/a |
+| `V-TH-004` | match | match | n/a | n/a |
+| `V-TH-005` | n/a | n/a | n/a | n/a |
+| `V-TH-006` | match | match | n/a | n/a |
 | `V-BUCK-002` | n/a | n/a | n/a | n/a |
 | `V-CORO-001` | match | match | n/a | n/a |
 | `V-CORO-002` | FORM-DIFF | FORM-DIFF | n/a | n/a |
@@ -103,7 +109,7 @@ devuelve números para un modelo que Struktal juzga indeterminado.
 
 ## Recuento
 
-Recuento de la tabla histórica de 70 casos (sin las filas `V-CTRL-001/002`, `V-BUCK-001/002` y `V-CORO-001/002/003` añadidas el 2026-12-20, ni `V-CONC-001`, `V-MAZ-001`, `V-LINK-001/002/003`, `V-CABLE-001` y `V-TENDON-001/002` añadidas el 2026-12-21).
+Recuento de la tabla histórica de 70 casos (sin las filas `V-CTRL-001/002`, `V-BUCK-001/002` y `V-CORO-001/002/003` añadidas el 2026-12-20, ni `V-CONC-001`, `V-MAZ-001`, `V-LINK-001/002/003`, `V-CABLE-001`, `V-TENDON-001/002` y `V-TH-001..006` añadidas el 2026-12-21). Las filas V-TH añaden 5 `match` a opensees-mitc4 y opensees-dkgq y 1 `n/a` (V-TH-005, multi-apoyo) a cada motor; el resto de motores no traduce historia temporal.
 
 | Estado | opensees-mitc4 | opensees-dkgq | calculix | frame3dd |
 |---|---|---|---|---|

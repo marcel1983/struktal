@@ -64,6 +64,9 @@ pub struct Expected {
     /// In envelope results: "max" or "min".
     #[serde(default)]
     pub bound: Option<String>,
+    /// Time-history sample index (0 is t = 0, steps is the final time).
+    #[serde(default)]
+    pub step: Option<u32>,
     /// In envelope results: the term that must govern.
     #[serde(default)]
     pub governing: Option<String>,
@@ -179,6 +182,24 @@ fn lookup(r: &RunResult, e: &Expected) -> Result<f64, String> {
             .find(|cb| cb.cable == e.entity)
             .map(|cb| cb.force)
             .ok_or_else(|| format!("cable '{}' not in results", e.entity)),
+        "history_displacement" | "history_velocity" | "history_acceleration" => {
+            let h = c.history.as_ref().ok_or_else(|| "case has no time-history result".to_string())?;
+            let joint = h
+                .joints
+                .iter()
+                .find(|j| j.joint == e.entity)
+                .ok_or_else(|| format!("joint '{}' not in history", e.entity))?;
+            let step = e.step.ok_or_else(|| format!("{} needs 'step'", e.result))? as usize;
+            let series = match e.result.as_str() {
+                "history_displacement" => &joint.displacement,
+                "history_velocity" => &joint.velocity,
+                _ => &joint.acceleration,
+            };
+            let row = series
+                .get(step)
+                .ok_or_else(|| format!("step {step} out of range 0..={}", series.len().saturating_sub(1)))?;
+            Ok(row[comp(&COMPONENTS)?])
+        }
         "external_work" => c.checks.as_ref().map(|k| k.external_work).ok_or_else(|| "no checks in case".into()),
         "pushover_load_factor" => {
             c.pushover.as_ref().map(|p| p.load_factor).ok_or_else(|| "case has no pushover result".into())
@@ -360,12 +381,13 @@ pub fn compare(cf: &CaseFile, tol: &ToleranceSet, r: &RunResult, actual_hash: &s
 
     for e in &cf.expected {
         let what = format!(
-            "{} {} {} {}{}",
+            "{} {} {} {}{}{}",
             e.case,
             e.result,
             e.entity,
             e.component,
-            e.rel.map(|r| format!(" @rel {r}")).unwrap_or_default()
+            e.rel.map(|r| format!(" @rel {r}")).unwrap_or_default(),
+            e.step.map(|s| format!(" @step {s}")).unwrap_or_default()
         );
         let row = match (lookup(r, e), tol.atol.get(&e.unit)) {
             (Err(msg), _) => CheckRow {

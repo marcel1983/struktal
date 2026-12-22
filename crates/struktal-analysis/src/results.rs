@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 8;
+pub const RESULTS_SCHEMA_VERSION: u32 = 9;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
@@ -150,6 +150,33 @@ pub struct CaseResult {
     /// Taut cables in model order (decision 0050).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cables: Vec<CableResult>,
+    /// Present in time-history cases (decision 0051).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<TimeHistoryResult>,
+}
+
+/// Time-history response sampled at `t = 0, dt, ..., steps * dt` (decision
+/// 0051). Kinematics are in global axes. With `ground_acceleration` they are
+/// relative to the ground (held supports stay at zero); with `support_motions`
+/// they are absolute and the prescribed support components follow their time
+/// functions (velocity from the segment slope, acceleration zero between
+/// knots); with only applied loads they are absolute.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeHistoryResult {
+    pub dt: f64,
+    pub steps: u32,
+    pub method: String,
+    pub integrator: String,
+    pub joints: Vec<HistoryJoint>,
+}
+
+/// Sampled joint kinematics of one time-history case.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryJoint {
+    pub joint: String,
+    pub displacement: Vec<[f64; 6]>,
+    pub velocity: Vec<[f64; 6]>,
+    pub acceleration: Vec<[f64; 6]>,
 }
 
 /// Result of one two-joint link: relative displacement of joints J minus I in

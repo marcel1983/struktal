@@ -539,7 +539,7 @@ def combine(results, m):
             results[c["name"]] = {"status": "ok", "joints": joints}
 
 
-def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, solve_pushover=None):
+def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, solve_pushover=None, solve_history=None):
     """Usage: runner.py model.json output.json. Engines also print to stdout."""
     m = load_model(sys.argv[1])
     results = {}
@@ -559,6 +559,17 @@ def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, sol
                 continue
             try:
                 results[case["name"]] = {"status": "ok", **solve_pushover(m, case)}
+            except Unsupported as e:
+                results[case["name"]] = {"status": "unsupported", "reason": str(e)}
+            except Exception as e:  # noqa: BLE001
+                results[case["name"]] = {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
+            continue
+        if case["type"] == "TimeHistory":
+            if solve_history is None:
+                results[case["name"]] = {"status": "skipped", "reason": "TimeHistory is not translated for this engine"}
+                continue
+            try:
+                results[case["name"]] = {"status": "ok", "joints": solve_history(m, case)}
             except Unsupported as e:
                 results[case["name"]] = {"status": "unsupported", "reason": str(e)}
             except Exception as e:  # noqa: BLE001

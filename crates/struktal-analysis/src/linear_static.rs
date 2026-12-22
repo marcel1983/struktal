@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 use struktal_core::{
     Cable, Combination, FrameLoadKind, GeometricNonlinearity, LinkLaw, LoadCase, LoadDirection, NonlinearControl,
-    Snapshot,
+    Snapshot, TimeHistoryMethod,
 };
 use struktal_elements::cable::{self, CableStiffness};
 use struktal_elements::corotational::{self, CorotGeometry};
@@ -191,6 +191,7 @@ fn dof_name(s: &Snapshot, global_dof: usize) -> String {
 
 /// Per-case loading: global nodal vector (joint loads + consistent element
 /// loads), span loads per frame in local axes, and the applied resultant.
+#[derive(Clone)]
 struct CaseLoads {
     f_full: Vec<f64>,
     joint_loads: Vec<f64>,
@@ -1104,6 +1105,7 @@ where
         buckling: Some(BucklingResult { modes: out_modes, iterations: r.iterations, converged: r.converged }),
         links: vec![],
         cables: vec![],
+        history: None,
     }
 }
 
@@ -1362,6 +1364,7 @@ fn failed_case(name: &str, kind: &str, c: Completion, p: PhysicalStatus, message
         buckling: None,
         links: vec![],
         cables: vec![],
+        history: None,
     }
 }
 
@@ -3545,6 +3548,661 @@ fn run_pushover_case(
     })
 }
 
+/// Linear combination of reduced sparse matrices: sum(scale * matrix).
+fn combine_csc(n: usize, terms: &[(f64, &struktal_math::Csc)]) -> Result<struktal_math::Csc, String> {
+    let mut tb = TripletBuilder::new(n).map_err(|e| e.to_string())?;
+    for &(scale, matrix) in terms {
+        if scale == 0.0 {
+            continue;
+        }
+        for c in 0..matrix.n {
+            for (r, v) in matrix.column(c) {
+                if v != 0.0 {
+                    tb.add(r, c, scale * v).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(tb.to_csc())
+}
+
+fn dot_reduced(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn find_time_function<'a>(s: &'a Snapshot, name: &str) -> &'a struktal_core::TimeFunction {
+    s.model.time_functions.iter().find(|f| f.name == name).expect("validated time function")
+}
+
+/// Factor a symmetric matrix for Newton iterations, falling back to the
+/// indefinite backend when the tangent is no longer positive definite.
+fn factor_time_step(
+    opts: &Options,
+    matrix: &struktal_math::Csc,
+    manifest: &mut Manifest,
+) -> Result<struktal_math::Factor, SolverError> {
+    match factor_timed(opts, matrix, MatrixClass::Spd, manifest) {
+        Ok(f) => Ok(f),
+        Err(SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. }) => {
+            factor_timed(opts, matrix, MatrixClass::SymmetricIndefinite, manifest)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Initial acceleration from `M a = f`: diagonal lumped masses are divided per
+/// massed DOF (massless DOFs start at zero acceleration); a coupled mass
+/// matrix is factorized when possible.
+fn initial_acceleration(
+    mass: &struktal_math::Csc,
+    rhs: &[f64],
+    opts: &Options,
+    manifest: &mut Manifest,
+) -> Result<Vec<f64>, String> {
+    let n = rhs.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let diag = mass.diagonal();
+    let mut max_diag = 0.0_f64;
+    let mut max_off = 0.0_f64;
+    for (c, &dc) in diag.iter().enumerate() {
+        max_diag = max_diag.max(dc.abs());
+        for (r, v) in mass.column(c) {
+            if r != c {
+                max_off = max_off.max(v.abs());
+            }
+        }
+    }
+    if max_off <= 1e-14 * max_diag.max(f64::MIN_POSITIVE) {
+        return Ok((0..n).map(|i| if diag[i] > 0.0 { rhs[i] / diag[i] } else { 0.0 }).collect());
+    }
+    let factor = factor_time_step(opts, mass, manifest)
+        .map_err(|e| format!("time history: initial acceleration mass matrix factorization failed: {e}"))?;
+    Ok(solve_timed(&factor, rhs, manifest))
+}
+
+struct TimeHistoryOutcome {
+    u: Vec<f64>,
+    fst_case: Vec<FrameStiffness>,
+    fiber_ends: Option<Vec<Option<[f64; 12]>>>,
+    link_forces: Option<Vec<[f64; 6]>>,
+    cl_final: CaseLoads,
+    history: TimeHistoryResult,
+    messages: Vec<String>,
+}
+
+/// Time-history analysis (decision 0051): linear direct Newmark/HHT, modal
+/// linear history with uniform modal damping, nonlinear direct Newton history
+/// on the material path, uniform base acceleration, prescribed support motions
+/// and piecewise-linear time functions.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn run_time_history_case(
+    s: &Snapshot,
+    map: &DofMap,
+    frames: &[FrameData],
+    linear_fst: &[FrameStiffness],
+    area_data: &[AreaData],
+    opts: &Options,
+    manifest: &mut Manifest,
+    name: &str,
+    case: &LoadCase,
+    k0: &struktal_math::Csc,
+    factor: Option<&struktal_math::Factor>,
+    mass_matrix: Option<&dynamics::MassMatrix>,
+    lumped_values: &[f64],
+    held: &[[bool; 6]],
+    auto_forces: &HashMap<usize, Vec<f64>>,
+) -> Result<TimeHistoryOutcome, CaseResult> {
+    const KIND: &str = "time_history";
+    let LoadCase::TimeHistory {
+        dt,
+        steps,
+        method,
+        integrator,
+        damping,
+        modal_damping,
+        modes,
+        loads,
+        load_function,
+        ground_acceleration,
+        support_motions,
+        max_iterations,
+        tolerance,
+        ..
+    } = case
+    else {
+        unreachable!("time history branch");
+    };
+    let m = &s.model;
+    let nj = m.joints.len();
+    let ndof = 6 * nj;
+    let n = map.n;
+    let fail = |c: Completion, p: PhysicalStatus, msg: String| failed_case(name, KIND, c, p, vec![msg]);
+    let Some(mass_matrix) = mass_matrix else {
+        return Err(fail(Completion::Error, PhysicalStatus::Indeterminate, "time history: no mass matrix".into()));
+    };
+    if let Some(why) = &mass_matrix.problem {
+        return Err(fail(Completion::Error, PhysicalStatus::Indeterminate, format!("time history: {why}")));
+    }
+    if n == 0 {
+        return Err(fail(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            "time history: no free degrees of freedom".into(),
+        ));
+    }
+    if lumped_values.iter().all(|&v| v == 0.0) {
+        return Err(fail(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            "time history: the model has no mass".into(),
+        ));
+    }
+    let has_material_nl = m.materials.iter().any(|x| x.nonlinear.is_some());
+    let has_link_nl = m.links.iter().any(|l| l.components.iter().any(|c| !matches!(c.law, LinkLaw::Elastic { .. })));
+    let nonlinear = has_material_nl || has_link_nl;
+    if nonlinear && *method == TimeHistoryMethod::Modal {
+        return Err(fail(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            "modal time history requires a linear model".into(),
+        ));
+    }
+    if nonlinear && !support_motions.is_empty() {
+        return Err(fail(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            "prescribed support motions are not supported with nonlinear materials or links yet".into(),
+        ));
+    }
+    if nonlinear && frames.iter().any(|fd| fd.fiber.is_some() && fd.release.is_some()) {
+        return Err(fail(
+            Completion::Error,
+            PhysicalStatus::Indeterminate,
+            "time history (material): fiber sections with end releases are not supported yet".into(),
+        ));
+    }
+    let (gamma, beta, alpha) = integrator.coefficients();
+    let c0 = 1.0 / (beta * dt * dt);
+    let c1 = 1.0 / (beta * dt);
+    let c2 = 0.5 / beta - 1.0;
+    let gamma_over_beta_dt = gamma / (beta * dt);
+    let pats: Vec<(usize, f64)> = loads.iter().map(|sp| (s.pattern_index[&sp.pattern], sp.scale)).collect();
+    let cl_base = build_case_loads(s, frames, linear_fst, area_data, &pats, auto_forces);
+    let f_ref_red = map.reduce(&cl_base.f_full);
+    let f0_red = map.reduce(&cable_initial_internal(s));
+    let load_tf = load_function.as_ref().map(|name| find_time_function(s, name));
+    let support_defs: Vec<(&struktal_core::TimeFunction, usize, usize)> = support_motions
+        .iter()
+        .map(|sm| (find_time_function(s, &sm.function), s.joint_index[&sm.joint], sm.component.index()))
+        .collect();
+    let ground = ground_acceleration.as_ref().map(|g| {
+        let axis = g.axis.index();
+        let rigid = mass_matrix.m.mul_vec(&mass_matrix.rigid[axis]);
+        (find_time_function(s, &g.function), rigid)
+    });
+    let imposed_at = |t: f64| -> Vec<f64> {
+        let mut v = vec![0.0; ndof];
+        for &(tf, j, d) in &support_defs {
+            v[6 * j + d] = tf.value(t);
+        }
+        v
+    };
+    let imposed_vel_at = |t: f64| -> Vec<f64> {
+        let mut v = vec![0.0; ndof];
+        for &(tf, j, d) in &support_defs {
+            v[6 * j + d] = tf.slope(t);
+        }
+        v
+    };
+    let support_coupling = |imposed: &[f64]| -> Vec<f64> {
+        let mut cl0 = cl_base.clone();
+        cl0.f_full = vec![0.0; ndof];
+        cl0.imposed = imposed.to_vec();
+        let mut f = effective_loads(s, frames, linear_fst, area_data, &cl0, held);
+        let add_coupling = |row: usize, col: usize, value: f64, f: &mut Vec<f64>| {
+            if value != 0.0 && imposed[col] != 0.0 && map.terms(col).is_empty() {
+                // The reduced right-hand side carries -K_fp p, not K_fp p.
+                f[row] -= value * imposed[col];
+            }
+        };
+        for l in link_refs(s) {
+            for comp in l.components {
+                let k = link::initial_tangent(comp.law);
+                add_coupling(comp.gi, comp.gi, k, &mut f);
+                add_coupling(comp.gj, comp.gj, k, &mut f);
+                add_coupling(comp.gi, comp.gj, -k, &mut f);
+                add_coupling(comp.gj, comp.gi, -k, &mut f);
+            }
+        }
+        for cable in &m.cables {
+            let data = cable_data(s, cable);
+            let i = s.joint_index[&cable.i];
+            let j = s.joint_index[&cable.j];
+            for a in 0..3 {
+                for b in 0..3 {
+                    let v = data.block[a][b];
+                    if v == 0.0 {
+                        continue;
+                    }
+                    let ri = 6 * i + a;
+                    let rj = 6 * j + a;
+                    let ci = 6 * i + b;
+                    let cj = 6 * j + b;
+                    add_coupling(ri, ci, v, &mut f);
+                    add_coupling(ri, cj, -v, &mut f);
+                    add_coupling(rj, cj, v, &mut f);
+                    add_coupling(rj, ci, -v, &mut f);
+                }
+            }
+        }
+        map.reduce(&f)
+    };
+    let external_at = |t: f64| -> Vec<f64> {
+        let scale = load_tf.map_or(1.0, |tf| tf.value(t));
+        let mut f: Vec<f64> = f_ref_red.iter().map(|x| scale * x).collect();
+        if !nonlinear {
+            for (a, b) in f.iter_mut().zip(&f0_red) {
+                *a -= *b;
+            }
+        }
+        if let Some((tf, rigid)) = &ground {
+            let ag = tf.value(t);
+            for (a, b) in f.iter_mut().zip(rigid) {
+                *a -= b * ag;
+            }
+        }
+        if !support_defs.is_empty() {
+            let p = imposed_at(t);
+            let sp = support_coupling(&p);
+            for (a, b) in f.iter_mut().zip(&sp) {
+                *a += *b;
+            }
+            if !nonlinear && damping.stiffness != 0.0 {
+                let pv = imposed_vel_at(t);
+                let sv = support_coupling(&pv);
+                for (a, b) in f.iter_mut().zip(&sv) {
+                    *a += damping.stiffness * *b;
+                }
+            }
+        }
+        f
+    };
+    let expand_full = |red: &[f64], t: f64| -> Vec<f64> {
+        let mut full = map.expand(red);
+        for &(tf, j, d) in &support_defs {
+            full[6 * j + d] = tf.value(t);
+        }
+        full
+    };
+    let mut u_hist: Vec<Vec<f64>> = Vec::with_capacity(*steps as usize + 1);
+    let mut v_hist: Vec<Vec<f64>> = Vec::with_capacity(*steps as usize + 1);
+    let mut a_hist: Vec<Vec<f64>> = Vec::with_capacity(*steps as usize + 1);
+    let record = |t: f64,
+                  red_x: &[f64],
+                  red_v: &[f64],
+                  red_a: &[f64],
+                  uh: &mut Vec<Vec<f64>>,
+                  vh: &mut Vec<Vec<f64>>,
+                  ah: &mut Vec<Vec<f64>>| {
+        let uf = expand_full(red_x, t);
+        let mut vf = map.expand(red_v);
+        let mut af = map.expand(red_a);
+        for &(tf, j, d) in &support_defs {
+            let g = 6 * j + d;
+            vf[g] = tf.slope(t);
+            af[g] = 0.0;
+        }
+        uh.push(uf);
+        vh.push(vf);
+        ah.push(af);
+    };
+    let mut messages = Vec::new();
+    if let Some(note) = &mass_matrix.note {
+        messages.push(note.clone());
+    }
+    let mut total_iterations = 0u32;
+    let mut final_residual = 0.0_f64;
+    let mut modal_count = 0usize;
+    let x_red_final: Vec<f64>;
+    let mut fiber_ends: Option<Vec<Option<[f64; 12]>>> = None;
+    let mut link_forces: Option<Vec<[f64; 6]>> = None;
+    let mut fst_case = linear_fst.to_vec();
+    if *method == TimeHistoryMethod::Modal {
+        let Some(factor) = factor else {
+            return Err(fail(
+                Completion::Error,
+                PhysicalStatus::Indeterminate,
+                "modal time history: no stiffness factor".into(),
+            ));
+        };
+        let r = match eigen::subspace_iteration(factor, k0, &mass_matrix.m, *modes as usize, 1e-11, 400) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(fail(Completion::Error, PhysicalStatus::Indeterminate, format!("modal time history: {e}")));
+            }
+        };
+        let mut problems = Vec::new();
+        if !r.converged {
+            problems.push(format!("no convergence in {} iterations", r.iterations));
+        }
+        if let Some(worst) = r.residuals.iter().cloned().reduce(f64::max)
+            && worst > 1e-6
+        {
+            problems.push(format!("residual {worst:e} above 1e-6"));
+        }
+        if let (Some(probe), Some(&top)) = (r.missed_mode_probe, r.values.last())
+            && probe < top * (1.0 - 1e-6)
+        {
+            problems.push(format!("a mode was missed: found lambda = {probe:e} below the highest, {top:e}"));
+        }
+        if !problems.is_empty() {
+            return Err(fail(
+                Completion::Error,
+                PhysicalStatus::Indeterminate,
+                format!("modal time history: {}", problems.join("; ")),
+            ));
+        }
+        modal_count = r.values.len();
+        if modal_count == 0 {
+            return Err(fail(Completion::Error, PhysicalStatus::Indeterminate, "modal time history: no modes".into()));
+        }
+        if modal_count < *modes as usize {
+            messages.push(format!("{modal_count} of {modes} modes: that many degrees of freedom have mass"));
+        }
+        let omegas: Vec<f64> = r.values.iter().map(|&v| v.max(0.0).sqrt()).collect();
+        let project = |f: &[f64]| -> Vec<f64> { r.vectors.iter().map(|phi| dot_reduced(phi, f)).collect() };
+        let f0 = external_at(0.0);
+        let mut q = vec![0.0; modal_count];
+        let mut qv = vec![0.0; modal_count];
+        let mut qa = project(&f0);
+        let mut p_prev = qa.clone();
+        let reconstruct = |q: &[f64], qv: &[f64], qa: &[f64]| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+            let mut x = vec![0.0; n];
+            let mut v = vec![0.0; n];
+            let mut a = vec![0.0; n];
+            for i in 0..modal_count {
+                for d in 0..n {
+                    x[d] += r.vectors[i][d] * q[i];
+                    v[d] += r.vectors[i][d] * qv[i];
+                    a[d] += r.vectors[i][d] * qa[i];
+                }
+            }
+            (x, v, a)
+        };
+        let (x0, v0, a0) = reconstruct(&q, &qv, &qa);
+        record(0.0, &x0, &v0, &a0, &mut u_hist, &mut v_hist, &mut a_hist);
+        let mut last_x = x0;
+        for step in 1..=*steps {
+            let t = f64::from(step) * dt;
+            let f_new = external_at(t);
+            let p_new = project(&f_new);
+            for i in 0..modal_count {
+                let k = omegas[i] * omegas[i];
+                let c = 2.0 * modal_damping * omegas[i];
+                let a_const = -c0 * q[i] - c1 * qv[i] - c2 * qa[i];
+                let v_base = qv[i] + dt * (1.0 - gamma) * qa[i] + gamma * dt * a_const;
+                let rhs = (1.0 + alpha) * p_new[i] - alpha * p_prev[i] - a_const - (1.0 + alpha) * c * v_base
+                    + alpha * c * qv[i]
+                    + alpha * k * q[i];
+                let denom = c0 + (1.0 + alpha) * c * gamma_over_beta_dt + (1.0 + alpha) * k;
+                let q_new = rhs / denom;
+                let a_new = c0 * q_new + a_const;
+                let v_new = v_base + gamma_over_beta_dt * q_new;
+                q[i] = q_new;
+                qv[i] = v_new;
+                qa[i] = a_new;
+            }
+            p_prev = p_new;
+            let (x, v, a) = reconstruct(&q, &qv, &qa);
+            last_x = x.clone();
+            record(t, &x, &v, &a, &mut u_hist, &mut v_hist, &mut a_hist);
+        }
+        x_red_final = last_x;
+    } else if nonlinear {
+        let mut committed = initial_material_state(frames, &m.links);
+        let mut eval0 = evaluate_material(
+            s,
+            map,
+            frames,
+            linear_fst,
+            area_data,
+            &cl_base,
+            GeometricNonlinearity::None,
+            &committed,
+            &vec![0.0; n],
+            manifest,
+        )
+        .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+        let mut f_prev = external_at(0.0);
+        let mut f_int_prev = eval0.f_int_red.clone();
+        let mut x = vec![0.0; n];
+        let mut v = vec![0.0; n];
+        let net = (0..n).map(|i| f_prev[i] - f_int_prev[i]).collect::<Vec<_>>();
+        let a0 = initial_acceleration(&mass_matrix.m, &net, opts, manifest)
+            .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+        let mut a = a0;
+        commit_material_state(&mut committed, &mut eval0.trial_states, &mut eval0.trial_link_states);
+        f_int_prev = eval0.f_int_red;
+        fiber_ends = Some(eval0.fiber_ends);
+        link_forces = Some(eval0.link_forces);
+        fst_case = eval0.fst_iter;
+        record(0.0, &x, &v, &a, &mut u_hist, &mut v_hist, &mut a_hist);
+        let damping_matrix = combine_csc(n, &[(damping.mass, &mass_matrix.m), (damping.stiffness, k0)])
+            .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+        for step in 1..=*steps {
+            let t = f64::from(step) * dt;
+            let f_new = external_at(t);
+            let a_const: Vec<f64> = (0..n).map(|i| -c0 * x[i] - c1 * v[i] - c2 * a[i]).collect();
+            let v_base: Vec<f64> = (0..n).map(|i| v[i] + dt * (1.0 - gamma) * a[i] + gamma * dt * a_const[i]).collect();
+            let mut x_trial: Vec<f64> = (0..n).map(|i| x[i] + dt * v[i] + 0.5 * dt * dt * a[i]).collect();
+            let mut converged = false;
+            let mut last_rel = f64::INFINITY;
+            for _ in 0..*max_iterations {
+                total_iterations += 1;
+                let mut eval = evaluate_material(
+                    s,
+                    map,
+                    frames,
+                    linear_fst,
+                    area_data,
+                    &cl_base,
+                    GeometricNonlinearity::None,
+                    &committed,
+                    &x_trial,
+                    manifest,
+                )
+                .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+                let a_new: Vec<f64> = (0..n).map(|i| c0 * x_trial[i] + a_const[i]).collect();
+                let v_new: Vec<f64> = (0..n).map(|i| v_base[i] + gamma_over_beta_dt * x_trial[i]).collect();
+                let m_a = mass_matrix.m.mul_vec(&a_new);
+                let c_v = damping_matrix.mul_vec(&v_new);
+                let c_v_n = damping_matrix.mul_vec(&v);
+                let mut residual = vec![0.0; n];
+                for i in 0..n {
+                    residual[i] = m_a[i] + (1.0 + alpha) * c_v[i] - alpha * c_v_n[i]
+                        + (1.0 + alpha) * eval.f_int_red[i]
+                        - alpha * f_int_prev[i]
+                        - ((1.0 + alpha) * f_new[i] - alpha * f_prev[i]);
+                }
+                let scale = norm2(&f_new)
+                    .max(norm2(&f_int_prev))
+                    .max(norm2(&eval.f_int_red))
+                    .max(norm2(&m_a))
+                    .max(norm2(&c_v))
+                    .max(f64::MIN_POSITIVE);
+                let rel = norm2(&residual) / scale;
+                last_rel = rel;
+                if rel <= *tolerance {
+                    commit_material_state(&mut committed, &mut eval.trial_states, &mut eval.trial_link_states);
+                    x = x_trial;
+                    v = v_new;
+                    a = a_new;
+                    f_int_prev = eval.f_int_red;
+                    fiber_ends = Some(eval.fiber_ends);
+                    link_forces = Some(eval.link_forces);
+                    fst_case = eval.fst_iter;
+                    final_residual = rel;
+                    converged = true;
+                    break;
+                }
+                let jac = combine_csc(
+                    n,
+                    &[
+                        (c0, &mass_matrix.m),
+                        ((1.0 + alpha) * gamma_over_beta_dt, &damping_matrix),
+                        (1.0 + alpha, &eval.k_t),
+                    ],
+                )
+                .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+                let factor_t = match factor_time_step(opts, &jac, manifest) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return Err(fail(
+                            Completion::Error,
+                            PhysicalStatus::NumericalNonConvergence,
+                            format!(
+                                "time history (nonlinear): tangent factorization failed at step {step}/{steps}: {err}"
+                            ),
+                        ));
+                    }
+                };
+                let dx = solve_timed(&factor_t, &residual, manifest);
+                if dx.iter().any(|v| !v.is_finite()) {
+                    return Err(fail(
+                        Completion::Error,
+                        PhysicalStatus::NumericalNonConvergence,
+                        format!("time history (nonlinear): non-finite Newton increment at step {step}/{steps}"),
+                    ));
+                }
+                for (xi, d) in x_trial.iter_mut().zip(&dx) {
+                    *xi -= d;
+                }
+            }
+            if !converged {
+                return Err(fail(
+                    Completion::Error,
+                    PhysicalStatus::NumericalNonConvergence,
+                    format!(
+                        "time history (nonlinear): step {step}/{steps} did not converge in {max_iterations} \
+                         iteration(s): relative residual {last_rel:e}, tolerance {tolerance:e}"
+                    ),
+                ));
+            }
+            f_prev = f_new;
+            record(t, &x, &v, &a, &mut u_hist, &mut v_hist, &mut a_hist);
+        }
+        x_red_final = x;
+    } else {
+        let damping_matrix = combine_csc(n, &[(damping.mass, &mass_matrix.m), (damping.stiffness, k0)])
+            .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+        let a_mat = combine_csc(
+            n,
+            &[(c0, &mass_matrix.m), ((1.0 + alpha) * gamma_over_beta_dt, &damping_matrix), (1.0 + alpha, k0)],
+        )
+        .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+        let step_factor = match factor_timed(opts, &a_mat, MatrixClass::Spd, manifest) {
+            Ok(f) => f,
+            Err(err) => {
+                return Err(fail(
+                    Completion::Error,
+                    if matches!(err, SolverError::Singular { .. } | SolverError::NotPositiveDefinite { .. }) {
+                        PhysicalStatus::Mechanism
+                    } else {
+                        PhysicalStatus::Indeterminate
+                    },
+                    format!("time history: effective matrix factorization failed: {err}"),
+                ));
+            }
+        };
+        let mut f_prev = external_at(0.0);
+        let mut x = vec![0.0; n];
+        let mut v = vec![0.0; n];
+        let mut a = initial_acceleration(&mass_matrix.m, &f_prev, opts, manifest)
+            .map_err(|msg| fail(Completion::Error, PhysicalStatus::Indeterminate, msg))?;
+        record(0.0, &x, &v, &a, &mut u_hist, &mut v_hist, &mut a_hist);
+        for step in 1..=*steps {
+            let t = f64::from(step) * dt;
+            let f_new = external_at(t);
+            let a_const: Vec<f64> = (0..n).map(|i| -c0 * x[i] - c1 * v[i] - c2 * a[i]).collect();
+            let v_base: Vec<f64> = (0..n).map(|i| v[i] + dt * (1.0 - gamma) * a[i] + gamma * dt * a_const[i]).collect();
+            let m_ac = mass_matrix.m.mul_vec(&a_const);
+            let c_vb = damping_matrix.mul_vec(&v_base);
+            let c_vn = damping_matrix.mul_vec(&v);
+            let k_xn = k0.mul_vec(&x);
+            let mut rhs = vec![0.0; n];
+            for i in 0..n {
+                rhs[i] = (1.0 + alpha) * f_new[i] - alpha * f_prev[i] - m_ac[i] - (1.0 + alpha) * c_vb[i]
+                    + alpha * c_vn[i]
+                    + alpha * k_xn[i];
+            }
+            let x_new = solve_timed(&step_factor, &rhs, manifest);
+            if x_new.iter().any(|v| !v.is_finite()) {
+                return Err(fail(
+                    Completion::Error,
+                    PhysicalStatus::NumericalNonConvergence,
+                    format!("time history: non-finite response at step {step}/{steps}"),
+                ));
+            }
+            let a_new: Vec<f64> = (0..n).map(|i| c0 * x_new[i] + a_const[i]).collect();
+            let v_new: Vec<f64> = (0..n).map(|i| v_base[i] + gamma_over_beta_dt * x_new[i]).collect();
+            x = x_new;
+            v = v_new;
+            a = a_new;
+            f_prev = f_new;
+            record(t, &x, &v, &a, &mut u_hist, &mut v_hist, &mut a_hist);
+        }
+        x_red_final = x;
+    }
+    let t_final = f64::from(*steps) * dt;
+    let u_final = expand_full(&x_red_final, t_final);
+    let scale_final = load_tf.map_or(1.0, |tf| tf.value(t_final));
+    let scaled_pats: Vec<(usize, f64)> = pats.iter().map(|&(p, sc)| (p, sc * scale_final)).collect();
+    let mut cl_final = build_case_loads(s, frames, linear_fst, area_data, &scaled_pats, auto_forces);
+    cl_final.imposed = imposed_at(t_final);
+    let method_name = match method {
+        TimeHistoryMethod::Direct => "direct",
+        TimeHistoryMethod::Modal => "modal",
+    };
+    let mut detail = format!("time history ({method_name}, {}): {steps} step(s) of {dt} s", integrator.kind_name());
+    if *method == TimeHistoryMethod::Modal {
+        detail.push_str(&format!(", {modal_count} mode(s), modal damping {modal_damping}"));
+    } else if nonlinear {
+        detail.push_str(&format!(
+            ", {} Newton iteration(s), final relative residual {final_residual:e}",
+            total_iterations
+        ));
+    } else {
+        detail
+            .push_str(&format!(", Rayleigh damping (mass {:.6e}, stiffness {:.6e})", damping.mass, damping.stiffness));
+    }
+    messages.push(detail);
+    let history_joints = (0..nj)
+        .map(|j| HistoryJoint {
+            joint: m.joints[j].name.clone(),
+            displacement: u_hist.iter().map(|u| std::array::from_fn(|d| u[6 * j + d])).collect(),
+            velocity: v_hist.iter().map(|u| std::array::from_fn(|d| u[6 * j + d])).collect(),
+            acceleration: a_hist.iter().map(|u| std::array::from_fn(|d| u[6 * j + d])).collect(),
+        })
+        .collect();
+    Ok(TimeHistoryOutcome {
+        u: u_final,
+        fst_case,
+        fiber_ends,
+        link_forces,
+        cl_final,
+        history: TimeHistoryResult {
+            dt: *dt,
+            steps: *steps,
+            method: method_name.into(),
+            integrator: integrator.kind_name().into(),
+            joints: history_joints,
+        },
+        messages,
+    })
+}
+
 /// The analysis mesh could not be built: every case fails with the reason.
 fn mesh_failure(s: &Snapshot, opts: &Options, msg: String) -> RunResult {
     let mut manifest = base_manifest(s, opts);
@@ -4176,9 +4834,88 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 buckling: None,
                 links: link_results,
                 cables: cable_results,
+                history: None,
             };
             by_name.insert(name.clone(), cr.clone());
             out.push(cr);
+            continue;
+        }
+        if let LoadCase::TimeHistory { name, loads, .. } = case {
+            let pats: Vec<(usize, f64)> = loads.iter().map(|sp| (s.pattern_index[&sp.pattern], sp.scale)).collect();
+            let mut messages = Vec::new();
+            let mut refused = Vec::new();
+            for (p, _) in pats.iter().filter(|(_, sc)| *sc != 0.0) {
+                match auto.get(p) {
+                    Some(Ok((_, note))) => messages.push(format!("{}: {note}", m.load_patterns[*p].name)),
+                    Some(Err(why)) => refused.push(format!("{}: {why}", m.load_patterns[*p].name)),
+                    None => {}
+                }
+            }
+            if !refused.is_empty() {
+                out.push(failed_case(name, "time_history", Completion::Error, PhysicalStatus::Indeterminate, refused));
+                continue;
+            }
+            let lumped_values: &[f64] = lumped.as_ref().map_or(&[], |l| l.values.as_slice());
+            match run_time_history_case(
+                s,
+                &map,
+                &frames,
+                &linear_fst,
+                &area_data,
+                opts,
+                &mut manifest,
+                name,
+                case,
+                &k,
+                factor.as_ref(),
+                mass.as_ref(),
+                lumped_values,
+                &held,
+                &auto_forces,
+            ) {
+                Ok(outcome) => {
+                    let TimeHistoryOutcome {
+                        u,
+                        fst_case,
+                        fiber_ends,
+                        link_forces,
+                        cl_final,
+                        history,
+                        messages: out_messages,
+                        ..
+                    } = outcome;
+                    messages.extend(out_messages);
+                    let Response {
+                        joints,
+                        frames: frame_results,
+                        areas: area_results,
+                        links: link_results,
+                        cables: cable_results,
+                        ..
+                    } = respond(&fst_case, fiber_ends.as_deref(), None, &cl_final, &u, link_forces.as_deref());
+                    let cr = CaseResult {
+                        name: name.clone(),
+                        kind: "time_history".into(),
+                        status: CaseStatus::engine(Completion::Complete, PhysicalStatus::ResponseComputed),
+                        messages,
+                        joints,
+                        frames: frame_results,
+                        checks: None,
+                        areas: area_results,
+                        modal: None,
+                        envelope: None,
+                        nonlinear: None,
+                        pushover: None,
+                        buckling: None,
+                        links: link_results,
+                        cables: cable_results,
+                        history: Some(history),
+                    };
+                    by_name.insert(name.clone(), cr.clone());
+                    out.push(cr);
+                }
+                Err(cr) => out.push(cr),
+            }
             continue;
         }
         let (name, loads, nonlinear_opts) = match case {
@@ -4228,7 +4965,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
                 out.push(cr.0);
                 continue;
             }
-            LoadCase::Pushover { .. } => unreachable!("handled above"),
+            LoadCase::Pushover { .. } | LoadCase::TimeHistory { .. } => unreachable!("handled above"),
             LoadCase::ResponseSpectrum { name, modal_case, function, direction, scale, combination, damping } => {
                 let f = m.response_spectra.iter().find(|f| f.name == *function).expect("validated function");
                 let cr = match modal_cache.get(modal_case.as_str()) {
@@ -4879,6 +5616,7 @@ pub fn run(s: &Snapshot, opts: &Options) -> RunResult {
             buckling: None,
             links: link_results,
             cables: cable_results,
+            history: None,
         };
         by_name.insert(name.clone(), cr.clone());
         out.push(cr);
@@ -5013,6 +5751,7 @@ fn combine(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         buckling: None,
         links,
         cables,
+        history: None,
     }
 }
 
@@ -5112,6 +5851,7 @@ fn envelope(name: &str, terms: Vec<(&CaseResult, f64)>) -> CaseResult {
         buckling: None,
         links: vec![],
         cables: vec![],
+        history: None,
     }
 }
 
@@ -6200,8 +6940,564 @@ mod tests {
             assert!((c.cables[0].force - 50000.0).abs() < 1e-6, "{backend:?}: {:?}", c.cables[0]);
         }
     }
-}
+    fn th_case_json(
+        name: &str,
+        method: &str,
+        loads: bool,
+        dt: f64,
+        steps: u32,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut case = serde_json::json!({
+            "type": "TimeHistory",
+            "name": name,
+            "dt": dt,
+            "steps": steps,
+            "method": method,
+            "loads": if loads { serde_json::json!([{"pattern": "P", "scale": 1.0}]) } else { serde_json::json!([]) },
+            "load_function": if loads { serde_json::json!("STEP") } else { serde_json::json!(null) }
+        });
+        if let (Some(obj), Some(extra)) = (case.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        case
+    }
 
+    #[test]
+    fn time_history_modal_and_direct_sdof_match_the_closed_form_on_both_backends() {
+        let (m, w, f, k) = (1000.0, 2.0 * std::f64::consts::PI, 1000.0, 1000.0 * (2.0 * std::f64::consts::PI).powi(2));
+        let zeta = 0.05;
+        let a1 = 2.0 * zeta / w;
+        let wd = w * (1.0 - zeta * zeta).sqrt();
+        let cases = serde_json::json!([
+            th_case_json("MODAL", "modal", true, 0.01, 50, serde_json::json!({"modes": 1, "modal_damping": 0.0})),
+            th_case_json("DIRECT", "direct", true, 0.01, 50, serde_json::json!({})),
+            th_case_json(
+                "NEWMARK",
+                "direct",
+                true,
+                0.01,
+                50,
+                serde_json::json!({
+                    "damping": {"mass": 0.0, "stiffness": a1}
+                })
+            ),
+            th_case_json(
+                "HHT",
+                "direct",
+                true,
+                0.01,
+                50,
+                serde_json::json!({
+                    "integrator": {"kind": "Hht", "alpha": -0.02},
+                    "damping": {"mass": 0.0, "stiffness": a1}
+                })
+            ),
+        ]);
+        let model = serde_json::json!({
+            "schema_version": 21,
+            "title": "SDOF time history unit test",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [],
+            "joints": [{
+                "name": "A", "x": 0.0, "y": 0.0, "z": 0.0,
+                "restraint": [false, true, true, true, true, true],
+                "springs": [k, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }],
+            "frames": [],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "A", "values": [f, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "time_functions": [{"name": "STEP", "points": [[0.0, 1.0]]}],
+            "load_cases": cases
+        });
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            assert_eq!(r.cases.len(), 4, "{backend:?}");
+            for case in &r.cases {
+                assert_eq!(
+                    case.status.completion(),
+                    Completion::Complete,
+                    "{backend:?} {}: {:?}",
+                    case.name,
+                    case.messages
+                );
+                assert_eq!(case.kind, "time_history");
+                let h = case.history.as_ref().expect("history");
+                assert_eq!(h.joints.len(), 1);
+                assert_eq!(h.joints[0].joint, "A");
+                let a = &h.joints[0].acceleration;
+                let u = &h.joints[0].displacement;
+                let v = &h.joints[0].velocity;
+                for step in [0usize, 12, 25, 37, 50] {
+                    let t = step as f64 * 0.01;
+                    let (ue, ve, ae) = if case.name == "MODAL" || case.name == "DIRECT" {
+                        (f / k * (1.0 - (w * t).cos()), f / k * w * (w * t).sin(), f / m * (w * t).cos())
+                    } else {
+                        let e = (-zeta * w * t).exp();
+                        let root = (1.0 - zeta * zeta).sqrt();
+                        let ue = f / k * (1.0 - e * ((wd * t).cos() + zeta / root * (wd * t).sin()));
+                        let ve = f / k * e * (w / root) * (wd * t).sin();
+                        let ae = (f - k * ue - a1 * k * ve) / m;
+                        (ue, ve, ae)
+                    };
+                    let scale = [f / k, f / k * w, f / m];
+                    for (got, want, denom, label) in [
+                        (u[step][0], ue, scale[0], "u"),
+                        (v[step][0], ve, scale[1], "v"),
+                        (a[step][0], ae, scale[2], "a"),
+                    ] {
+                        assert!(
+                            (got - want).abs() <= 5e-3 * denom,
+                            "{backend:?} {} step {step} {label}: got {got} want {want}",
+                            case.name
+                        );
+                    }
+                }
+                assert_eq!(case.joints[0].displacement[0], u[50][0]);
+                assert!(
+                    case.history.as_ref().expect("h").method == if case.name == "MODAL" { "modal" } else { "direct" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn time_history_two_dof_modal_and_direct_match_modal_superposition_on_both_backends() {
+        let m = 1000.0;
+        let w1 = 2.0 * std::f64::consts::PI;
+        let w2 = 4.0 * std::f64::consts::PI;
+        let kg = m * w1 * w1;
+        let kl = 0.5 * m * (w2 * w2 - w1 * w1);
+        let f = 1000.0;
+        let model = serde_json::json!({
+            "schema_version": 21,
+            "title": "two DOF time history",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0,
+                 "restraint": [false, true, true, true, true, true],
+                 "springs": [kg, 0.0, 0.0, 0.0, 0.0, 0.0],
+                 "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0,
+                 "restraint": [false, true, true, true, true, true],
+                 "springs": [kg, 0.0, 0.0, 0.0, 0.0, 0.0],
+                 "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]}
+            ],
+            "frames": [],
+            "links": [{"name": "L", "i": "A", "j": "B", "components": [
+                {"component": "UX", "law": {"kind": "Elastic", "stiffness": kl}}
+            ]}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "A", "values": [f, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "time_functions": [{"name": "STEP", "points": [[0.0, 1.0]]}],
+            "load_cases": [
+                th_case_json("MODAL2", "modal", true, 0.005, 100, serde_json::json!({"modes": 2, "modal_damping": 0.0})),
+                th_case_json("DIRECT2", "direct", true, 0.005, 100, serde_json::json!({}))
+            ]
+        });
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            for c in &r.cases {
+                assert_eq!(c.status.completion(), Completion::Complete, "{backend:?} {}: {:?}", c.name, c.messages);
+                let h = c.history.as_ref().expect("history");
+                let ja = h.joints.iter().find(|j| j.joint == "A").expect("A");
+                let jb = h.joints.iter().find(|j| j.joint == "B").expect("B");
+                for step in [25usize, 75] {
+                    let t = step as f64 * 0.005;
+                    let (c1, s1) = ((w1 * t).cos(), (w1 * t).sin());
+                    let (c2, s2) = ((w2 * t).cos(), (w2 * t).sin());
+                    let scale = f / (2.0 * m);
+                    let ua = scale * ((1.0 - c1) / (w1 * w1) + (1.0 - c2) / (w2 * w2));
+                    let ub = scale * ((1.0 - c1) / (w1 * w1) - (1.0 - c2) / (w2 * w2));
+                    let va = scale * (s1 / w1 + s2 / w2);
+                    let vb = scale * (s1 / w1 - s2 / w2);
+                    let aa = scale * (c1 + c2);
+                    let ab = scale * (c1 - c2);
+                    assert!(
+                        (ja.displacement[step][0] - ua).abs() <= 5e-3 * scale / (w1 * w1),
+                        "{backend:?} {} uA",
+                        c.name
+                    );
+                    assert!(
+                        (jb.displacement[step][0] - ub).abs() <= 5e-3 * scale / (w1 * w1),
+                        "{backend:?} {} uB",
+                        c.name
+                    );
+                    assert!((ja.velocity[step][0] - va).abs() <= 5e-3 * scale / w1, "{backend:?} {} vA", c.name);
+                    assert!((jb.velocity[step][0] - vb).abs() <= 5e-3 * scale / w1, "{backend:?} {} vB", c.name);
+                    assert!((ja.acceleration[step][0] - aa).abs() <= 5e-3 * scale, "{backend:?} {} aA", c.name);
+                    assert!((jb.acceleration[step][0] - ab).abs() <= 5e-3 * scale, "{backend:?} {} aB", c.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn time_history_base_acceleration_and_multi_support_match_the_closed_form_on_both_backends() {
+        let (m, w, k): (f64, f64, f64) =
+            (1000.0, 2.0 * std::f64::consts::PI, 1000.0 * (2.0 * std::f64::consts::PI).powi(2));
+        let ag = 3.0;
+        let base = serde_json::json!({
+            "schema_version": 21,
+            "title": "base acceleration",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [],
+            "joints": [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0,
+                        "restraint": [false, true, true, true, true, true],
+                        "springs": [k, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "frames": [],
+            "load_patterns": [],
+            "time_functions": [{"name": "AG", "points": [[0.0, ag]]}],
+            "load_cases": [
+                {"type": "TimeHistory", "name": "BASE_DIRECT", "dt": 0.01, "steps": 50, "method": "direct",
+                 "loads": [], "ground_acceleration": {"axis": "X", "function": "AG"}},
+                {"type": "TimeHistory", "name": "BASE_MODAL", "dt": 0.01, "steps": 50, "method": "modal",
+                 "modes": 1, "modal_damping": 0.0, "loads": [],
+                 "ground_acceleration": {"axis": "X", "function": "AG"}}
+            ]
+        });
+        for backend in Backend::all() {
+            let r = run_control(base.clone(), backend);
+            for c in &r.cases {
+                assert_eq!(c.status.completion(), Completion::Complete, "{backend:?} {}: {:?}", c.name, c.messages);
+                let h = c.history.as_ref().expect("history").joints[0].clone();
+                for step in [10usize, 30, 50] {
+                    let t = step as f64 * 0.01;
+                    let ue = -ag / (w * w) * (1.0 - (w * t).cos());
+                    let ve = -ag / w * (w * t).sin();
+                    let ae = -ag * (w * t).cos();
+                    assert!((h.displacement[step][0] - ue).abs() <= 5e-3 * ag / (w * w), "{backend:?} {} u", c.name);
+                    assert!((h.velocity[step][0] - ve).abs() <= 5e-3 * ag / w, "{backend:?} {} v", c.name);
+                    assert!((h.acceleration[step][0] - ae).abs() <= 5e-3 * ag, "{backend:?} {} a", c.name);
+                }
+            }
+        }
+        let (k1, k2, p0, mms): (f64, f64, f64, f64) = (2e5, 1e5, 0.01, 1000.0);
+        let wms: f64 = ((k1 + k2) / mms).sqrt();
+        let multi = serde_json::json!({
+            "schema_version": 21,
+            "title": "multi support",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0,
+                 "restraint": [false, true, true, true, true, true],
+                 "added_mass": [mms, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                {"name": "C", "x": 2.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]}
+            ],
+            "frames": [],
+            "links": [
+                {"name": "L1", "i": "A", "j": "B", "components": [
+                    {"component": "UX", "law": {"kind": "Elastic", "stiffness": k1}}]},
+                {"name": "L2", "i": "B", "j": "C", "components": [
+                    {"component": "UX", "law": {"kind": "Elastic", "stiffness": k2}}]}
+            ],
+            "load_patterns": [],
+            "time_functions": [
+                {"name": "PA", "points": [[0.0, p0]]},
+                {"name": "PC", "points": [[0.0, -p0]]}
+            ],
+            "load_cases": [{
+                "type": "TimeHistory", "name": "MS", "dt": 0.001, "steps": 200, "method": "direct",
+                "loads": [],
+                "support_motions": [
+                    {"joint": "A", "component": "UX", "function": "PA"},
+                    {"joint": "C", "component": "UX", "function": "PC"}
+                ]
+            }]
+        });
+        for backend in Backend::all() {
+            let r = run_control(multi.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let h = c.history.as_ref().expect("history");
+            let jb = h.joints.iter().find(|j| j.joint == "B").expect("B");
+            let ja = h.joints.iter().find(|j| j.joint == "A").expect("A");
+            let jc = h.joints.iter().find(|j| j.joint == "C").expect("C");
+            let amp = (k1 * p0 - k2 * p0) / (k1 + k2);
+            for step in [0usize, 100, 200] {
+                let t = step as f64 * 0.001;
+                let ue = amp * (1.0 - (wms * t).cos());
+                let ve = amp * wms * (wms * t).sin();
+                let ae = amp * wms * wms * (wms * t).cos();
+                assert!((jb.displacement[step][0] - ue).abs() <= 5e-3 * p0, "{backend:?} step {step} u");
+                assert!((jb.velocity[step][0] - ve).abs() <= 5e-3 * p0 * wms, "{backend:?} step {step} v");
+                assert!((jb.acceleration[step][0] - ae).abs() <= 5e-3 * p0 * wms * wms, "{backend:?} step {step} a");
+            }
+            for step in 0..=200 {
+                assert_eq!(ja.displacement[step][0], p0, "{backend:?} prescribed A");
+                assert_eq!(jc.displacement[step][0], -p0, "{backend:?} prescribed C");
+                assert_eq!(ja.velocity[step][0], 0.0);
+                assert_eq!(ja.acceleration[step][0], 0.0);
+            }
+            let final_b = c.joints.iter().find(|j| j.joint == "B").expect("B result");
+            assert!((final_b.displacement[0] - jb.displacement[200][0]).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn time_history_nonlinear_fiber_bar_matches_the_piecewise_closed_form_on_both_backends() {
+        let (l, a, e, fy, m): (f64, f64, f64, f64, f64) = (2.0, 0.001, 200e9, 250e6, 1000.0);
+        let k = e * a / l;
+        let fy_force = fy * a;
+        let f = 1.5 * fy_force;
+        let w: f64 = (k / m).sqrt();
+        let uy = fy_force / k;
+        let t1 = (1.0 - fy_force / f).acos() / w;
+        let v1 = w * ((f / k).powi(2) - (f / k - uy).powi(2)).sqrt();
+        let ap = (f - fy_force) / m;
+        let model = serde_json::json!({
+            "schema_version": 21,
+            "title": "nonlinear fiber time history",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": e, "nu": 0.3, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fy, "hardening": 0.0}}],
+            "sections": [{"name": "B", "material": "S", "j": 1e-6, "fibers": [
+                {"area": a / 4.0, "y": -0.02, "z": -0.02},
+                {"area": a / 4.0, "y": 0.02, "z": -0.02},
+                {"area": a / 4.0, "y": -0.02, "z": 0.02},
+                {"area": a / 4.0, "y": 0.02, "z": 0.02}
+            ]}],
+            "joints": [
+                {"name": "1", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "2", "x": l, "y": 0.0, "z": 0.0,
+                 "restraint": [false, true, true, true, true, true],
+                 "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]}
+            ],
+            "frames": [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "2", "values": [f, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "time_functions": [{"name": "STEP", "points": [[0.0, 1.0]]}],
+            "load_cases": [{
+                "type": "TimeHistory", "name": "NL", "dt": 0.0001, "steps": 60, "method": "direct",
+                "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP",
+                "max_iterations": 50, "tolerance": 1e-10
+            }]
+        });
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let h = c.history.as_ref().expect("history").joints.iter().find(|j| j.joint == "2").expect("2");
+            for step in [0usize, 20, 30, 45, 60] {
+                let t = step as f64 * 0.0001;
+                let (ue, ve, ae) = if t <= t1 {
+                    (f / k * (1.0 - (w * t).cos()), f / k * w * (w * t).sin(), f / m * (w * t).cos())
+                } else {
+                    let tau = t - t1;
+                    (uy + v1 * tau + 0.5 * ap * tau * tau, v1 + ap * tau, ap)
+                };
+                assert!(
+                    (h.displacement[step][0] - ue).abs() <= 5e-3 * f / k,
+                    "{backend:?} step {step} u {}",
+                    h.displacement[step][0]
+                );
+                assert!((h.velocity[step][0] - ve).abs() <= 5e-3 * f / k * w, "{backend:?} step {step} v");
+                assert!((h.acceleration[step][0] - ae).abs() <= 5e-3 * f / m, "{backend:?} step {step} a");
+            }
+            assert!(c.messages.iter().any(|msg| msg.contains("Newton iteration")), "{:?}", c.messages);
+            let reaction = c.joints.iter().find(|j| j.joint == "1").and_then(|j| j.reaction).expect("reaction");
+            assert!((reaction[0] + fy_force).abs() < 1e-4 * fy_force, "{backend:?}: {reaction:?}");
+        }
+    }
+
+    #[test]
+    fn time_history_nonlinear_bilinear_link_matches_the_piecewise_closed_form_on_both_backends() {
+        let (k, fy, m): (f64, f64, f64) = (1e6, 1000.0, 1000.0);
+        let f = 1.5 * fy;
+        let w: f64 = (k / m).sqrt();
+        let uy = fy / k;
+        let t1 = (1.0 - fy / f).acos() / w;
+        let v1 = w * ((f / k).powi(2) - (f / k - uy).powi(2)).sqrt();
+        let ap = (f - fy) / m;
+        let model = serde_json::json!({
+            "schema_version": 21,
+            "title": "bilinear link time history",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [],
+            "joints": [
+                {"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0,
+                 "restraint": [false, true, true, true, true, true],
+                 "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]}
+            ],
+            "frames": [],
+            "links": [{"name": "L", "i": "A", "j": "B", "components": [
+                {"component": "UX", "law": {"kind": "Bilinear", "stiffness": k, "yield_force": fy, "hardening": 0.0}}
+            ]}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "B", "values": [f, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "time_functions": [{"name": "STEP", "points": [[0.0, 1.0]]}],
+            "load_cases": [{
+                "type": "TimeHistory", "name": "NL", "dt": 0.001, "steps": 60, "method": "direct",
+                "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP",
+                "max_iterations": 50, "tolerance": 1e-10
+            }]
+        });
+        for backend in Backend::all() {
+            let r = run_control(model.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let h = c.history.as_ref().expect("history").joints.iter().find(|j| j.joint == "B").expect("B");
+            for step in [20usize, 45, 60] {
+                let t = step as f64 * 0.001;
+                let (ue, ve, ae) = if t <= t1 {
+                    (f / k * (1.0 - (w * t).cos()), f / k * w * (w * t).sin(), f / m * (w * t).cos())
+                } else {
+                    let tau = t - t1;
+                    (uy + v1 * tau + 0.5 * ap * tau * tau, v1 + ap * tau, ap)
+                };
+                assert!((h.displacement[step][0] - ue).abs() <= 5e-3 * f / k, "{backend:?} step {step} u");
+                assert!((h.velocity[step][0] - ve).abs() <= 5e-3 * f / k * w, "{backend:?} step {step} v");
+                assert!((h.acceleration[step][0] - ae).abs() <= 5e-3 * f / m, "{backend:?} step {step} a");
+            }
+        }
+    }
+
+    #[test]
+    fn time_history_without_mass_reports_an_error_and_prescribed_supports_are_held() {
+        let model = serde_json::json!({
+            "schema_version": 21,
+            "title": "no mass",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "S", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [{"name": "B", "material": "S", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 2e-4}],
+            "joints": [
+                {"name": "1", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [true, true, true, true, true, true]},
+                {"name": "2", "x": 2.0, "y": 0.0, "z": 0.0, "restraint": [false, true, true, true, true, true]}
+            ],
+            "frames": [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "2", "values": [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "time_functions": [{"name": "STEP", "points": [[0.0, 1.0]]}],
+            "load_cases": [th_case_json("NOMASS", "direct", true, 0.01, 10, serde_json::json!({}))]
+        });
+        let r = run_control(model, Backend::Faer);
+        let c = &r.cases[0];
+        assert_eq!(c.status.completion(), Completion::Error);
+        assert!(c.messages.iter().any(|m| m.contains("no mass")), "{:?}", c.messages);
+    }
+
+    #[test]
+    fn time_history_piecewise_ramp_and_modal_damping_match_closed_forms_on_both_backends() {
+        let (m, w, f, k): (f64, f64, f64, f64) =
+            (1000.0, 2.0 * std::f64::consts::PI, 1000.0, 1000.0 * (2.0 * std::f64::consts::PI).powi(2));
+        let ramp_t = 0.25;
+        let ramp = serde_json::json!({
+            "schema_version": 21,
+            "title": "ramp time history",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [],
+            "joints": [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0,
+                        "restraint": [false, true, true, true, true, true],
+                        "springs": [k, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "frames": [],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "A", "values": [f, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "time_functions": [{"name": "RAMP", "points": [[0.0, 0.0], [ramp_t, 1.0]]}],
+            "load_cases": [
+                {"type": "TimeHistory", "name": "RAMP_MODAL", "dt": 0.01, "steps": 40, "method": "modal",
+                 "modes": 1, "modal_damping": 0.0, "loads": [{"pattern": "P", "scale": 1.0}],
+                 "load_function": "RAMP"},
+                {"type": "TimeHistory", "name": "RAMP_DIRECT", "dt": 0.01, "steps": 40, "method": "direct",
+                 "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "RAMP"}
+            ]
+        });
+        let u_ramp = |t: f64| -> (f64, f64, f64) {
+            if t <= ramp_t {
+                let u = f / (k * ramp_t) * (t - (w * t).sin() / w);
+                let v = f / (k * ramp_t) * (1.0 - (w * t).cos());
+                let a = f / (m * w * ramp_t) * (w * t).sin();
+                (u, v, a)
+            } else {
+                let ut = f / (k * ramp_t) * (ramp_t - (w * ramp_t).sin() / w);
+                let vt = f / (k * ramp_t) * (1.0 - (w * ramp_t).cos());
+                let tau = t - ramp_t;
+                let u = f / k + (ut - f / k) * (w * tau).cos() + (vt / w) * (w * tau).sin();
+                let v = -w * (ut - f / k) * (w * tau).sin() + vt * (w * tau).cos();
+                let a = (f - k * u) / m;
+                (u, v, a)
+            }
+        };
+        for backend in Backend::all() {
+            let r = run_control(ramp.clone(), backend);
+            for c in &r.cases {
+                assert_eq!(c.status.completion(), Completion::Complete, "{backend:?} {}: {:?}", c.name, c.messages);
+                let h = &c.history.as_ref().expect("history").joints[0];
+                for step in [10usize, 20, 30] {
+                    let t = step as f64 * 0.01;
+                    let (ue, ve, ae) = u_ramp(t);
+                    assert!(
+                        (h.displacement[step][0] - ue).abs() <= 5e-3 * f / k,
+                        "{backend:?} {} step {step} u",
+                        c.name
+                    );
+                    assert!(
+                        (h.velocity[step][0] - ve).abs() <= 5e-3 * f / k * w,
+                        "{backend:?} {} step {step} v",
+                        c.name
+                    );
+                    assert!(
+                        (h.acceleration[step][0] - ae).abs() <= 5e-3 * f / m,
+                        "{backend:?} {} step {step} a",
+                        c.name
+                    );
+                }
+            }
+        }
+
+        let zeta: f64 = 0.05;
+        let wd = w * (1.0 - zeta * zeta).sqrt();
+        let modal_damped = serde_json::json!({
+            "schema_version": 21,
+            "title": "modal damping",
+            "units": {"force": "N", "length": "m"},
+            "materials": [{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+            "sections": [],
+            "joints": [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0,
+                        "restraint": [false, true, true, true, true, true],
+                        "springs": [k, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "added_mass": [m, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "frames": [],
+            "load_patterns": [{"name": "P"}],
+            "joint_loads": [{"pattern": "P", "joint": "A", "values": [f, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+            "time_functions": [{"name": "STEP", "points": [[0.0, 1.0]]}],
+            "load_cases": [{"type": "TimeHistory", "name": "MODAL_DAMPED", "dt": 0.01, "steps": 50,
+                            "method": "modal", "modes": 1, "modal_damping": zeta,
+                            "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"}]
+        });
+        for backend in Backend::all() {
+            let r = run_control(modal_damped.clone(), backend);
+            let c = &r.cases[0];
+            assert_eq!(c.status.completion(), Completion::Complete, "{backend:?}: {:?}", c.messages);
+            let h = &c.history.as_ref().expect("history").joints[0];
+            for step in [10usize, 30] {
+                let t = step as f64 * 0.01;
+                let e = (-zeta * w * t).exp();
+                let root = (1.0 - zeta * zeta).sqrt();
+                let ue = f / k * (1.0 - e * ((wd * t).cos() + zeta / root * (wd * t).sin()));
+                let ve = f / k * e * (w / root) * (wd * t).sin();
+                let ae = (f - k * ue - 2.0 * zeta * w * m * ve) / m;
+                assert!((h.displacement[step][0] - ue).abs() <= 5e-3 * f / k, "{backend:?} step {step} u");
+                assert!((h.velocity[step][0] - ve).abs() <= 5e-3 * f / k * w, "{backend:?} step {step} v");
+                assert!((h.acceleration[step][0] - ae).abs() <= 5e-3 * f / m, "{backend:?} step {step} a");
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod area_tests {
     use super::*;

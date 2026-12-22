@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v20.
+//! Canonical physical model, schema v21.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -66,7 +66,13 @@ use crate::units::{Dim, UnitSystem};
 /// with equivalent anchor/deviator loads), decision 0050. Older files migrate
 /// unchanged; carrying any of these collections in an older version is
 /// rejected.
-pub const SCHEMA_VERSION: u32 = 20;
+/// v21 (2026-12-21): time functions and `LoadCase::TimeHistory` (decision
+/// 0051): piecewise-linear excitation functions, direct Newmark/HHT
+/// integration, modal linear history, uniform base acceleration, prescribed
+/// support motions and nonlinear direct integration. Older files migrate
+/// unchanged; carrying `time_functions` or a `TimeHistory` case in an earlier
+/// version is rejected.
+pub const SCHEMA_VERSION: u32 = 21;
 
 pub type Name = String;
 
@@ -116,6 +122,9 @@ pub struct Model {
     pub mass_source: Option<MassSource>,
     #[serde(default)]
     pub load_cases: Vec<LoadCase>,
+    /// Piecewise-linear time functions for time-history cases (decision 0051).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_functions: Vec<TimeFunction>,
     #[serde(default)]
     pub combinations: Vec<Combination>,
 }
@@ -977,6 +986,138 @@ impl NonlinearControl {
     }
 }
 
+/// Piecewise-linear time function `[t (s), value]` used by time-history cases
+/// (decision 0051). Values are in SI units independent of the model's declared
+/// force/length units: load multipliers are dimensionless, base accelerations
+/// m/s² and support displacements m or rad. Outside the range the end values
+/// are held; at knots the left/right slope is used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeFunction {
+    pub name: Name,
+    pub points: Vec<[f64; 2]>,
+}
+
+impl TimeFunction {
+    pub fn value(&self, t: f64) -> f64 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        if self.points.len() == 1 || t <= self.points[0][0] {
+            return self.points[0][1];
+        }
+        let last = self.points[self.points.len() - 1];
+        if t >= last[0] {
+            return last[1];
+        }
+        for w in self.points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if t >= a[0] && t <= b[0] {
+                let f = (t - a[0]) / (b[0] - a[0]);
+                return a[1] + f * (b[1] - a[1]);
+            }
+        }
+        last[1]
+    }
+
+    pub fn slope(&self, t: f64) -> f64 {
+        if self.points.len() < 2 || t < self.points[0][0] || t >= self.points[self.points.len() - 1][0] {
+            return 0.0;
+        }
+        for w in self.points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if t >= a[0] && t < b[0] {
+                return (b[1] - a[1]) / (b[0] - a[0]);
+            }
+        }
+        0.0
+    }
+}
+
+/// Time integration scheme (decision 0051). Newmark defaults to the average
+/// acceleration method (`gamma = 0.5`, `beta = 0.25`); HHT uses `alpha` in
+/// `[-1/3, 0]` with the standard `gamma = 0.5 - alpha` and
+/// `beta = (1 - alpha)^2 / 4`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum TimeIntegrator {
+    Newmark {
+        #[serde(default = "TimeIntegrator::newmark_default_gamma")]
+        gamma: f64,
+        #[serde(default = "TimeIntegrator::newmark_default_beta")]
+        beta: f64,
+    },
+    Hht {
+        alpha: f64,
+    },
+}
+
+impl TimeIntegrator {
+    fn newmark_default_gamma() -> f64 {
+        0.5
+    }
+    fn newmark_default_beta() -> f64 {
+        0.25
+    }
+    pub fn kind_name(self) -> &'static str {
+        match self {
+            TimeIntegrator::Newmark { .. } => "newmark",
+            TimeIntegrator::Hht { .. } => "hht",
+        }
+    }
+    /// Newmark gamma, beta and the HHT alpha weighting (0 for Newmark).
+    pub fn coefficients(self) -> (f64, f64, f64) {
+        match self {
+            TimeIntegrator::Newmark { gamma, beta } => (gamma, beta, 0.0),
+            TimeIntegrator::Hht { alpha } => (0.5 - alpha, (1.0 - alpha) * (1.0 - alpha) / 4.0, alpha),
+        }
+    }
+}
+
+impl Default for TimeIntegrator {
+    fn default() -> Self {
+        TimeIntegrator::Newmark { gamma: 0.5, beta: 0.25 }
+    }
+}
+
+/// Rayleigh damping `C = mass * M + stiffness * K` for time histories.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RayleighDamping {
+    #[serde(default)]
+    pub mass: f64,
+    #[serde(default)]
+    pub stiffness: f64,
+}
+
+/// Time-history solution method (decision 0051).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeHistoryMethod {
+    #[default]
+    Direct,
+    Modal,
+}
+
+/// Uniform base acceleration along a global axis: a time function in m/s²
+/// (relative-coordinate formulation, `-M r a_g(t)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroundAcceleration {
+    pub axis: GlobalAxis,
+    pub function: Name,
+}
+
+/// Prescribed displacement at a held support joint component: a time function
+/// in m (translations) or rad (rotations).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupportMotion {
+    pub joint: Name,
+    pub component: DofComponent,
+    pub function: Name,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum LoadCase {
@@ -1038,6 +1179,40 @@ pub enum LoadCase {
         #[serde(default = "LoadCase::default_tolerance")]
         tolerance: f64,
     },
+    /// Linear or nonlinear time-history response (decision 0051).
+    TimeHistory {
+        name: Name,
+        /// Time increment [s], > 0.
+        dt: f64,
+        /// Number of steps after the initial state at t = 0.
+        steps: u32,
+        #[serde(default)]
+        method: TimeHistoryMethod,
+        #[serde(default)]
+        integrator: TimeIntegrator,
+        #[serde(default)]
+        damping: RayleighDamping,
+        /// Modal damping ratio for `method: "modal"` (default 0.05).
+        #[serde(default = "LoadCase::default_modal_damping")]
+        modal_damping: f64,
+        /// Number of modes for `method: "modal"` (default 1; ignored by direct).
+        #[serde(default = "LoadCase::one_step")]
+        modes: u32,
+        /// Reference load patterns scaled by the load function in time.
+        #[serde(default)]
+        loads: Vec<ScaledPattern>,
+        /// Time function multiplying the reference loads; omitted is constant 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load_function: Option<Name>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ground_acceleration: Option<GroundAcceleration>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        support_motions: Vec<SupportMotion>,
+        #[serde(default = "LoadCase::default_max_iterations")]
+        max_iterations: u32,
+        #[serde(default = "LoadCase::default_tolerance")]
+        tolerance: f64,
+    },
     /// Natural modes (decision 0020).
     Modal {
         name: Name,
@@ -1061,6 +1236,10 @@ pub enum LoadCase {
 
 impl LoadCase {
     fn default_damping() -> f64 {
+        0.05
+    }
+
+    fn default_modal_damping() -> f64 {
         0.05
     }
 
@@ -1090,6 +1269,7 @@ impl LoadCase {
             | LoadCase::NonlinearStatic { name, .. }
             | LoadCase::Pushover { name, .. }
             | LoadCase::Buckling { name, .. }
+            | LoadCase::TimeHistory { name, .. }
             | LoadCase::Modal { name, .. }
             | LoadCase::ResponseSpectrum { name, .. } => name,
         }

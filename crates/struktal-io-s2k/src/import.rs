@@ -1750,6 +1750,7 @@ pub fn import_with_options(s2k: &S2k, opts: ImportOptions) -> Result<Imported, V
         response_spectra: Vec::new(),
         mass_source: None,
         load_cases: Vec::new(),
+        time_functions: Vec::new(),
         combinations: Vec::new(),
     };
     im.loads(&mut model, &|f| frame_names.iter().any(|n| n == f));

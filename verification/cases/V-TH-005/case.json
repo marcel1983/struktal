@@ -1,0 +1,107 @@
+{
+  "case_id": "V-TH-005",
+  "title": "Multi-support excitation: two supports moving oppositely through two elastic links",
+  "feature_ids": [
+    "F11-004"
+  ],
+  "model": "model.json",
+  "model_sha256": "d05c6a0d7144054ad3387a9f73a866adbfee2166f6b2d4cdc6e5483593caecf2",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "time-history-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Free joint B with mass m between two prescribed supports through links k1 and k2: m u'' + (k1+k2) u = k1 pA(t) + k2 pC(t)",
+    "derivation": [
+      "k1 = 200000.0 N/m, k2 = 100000.0 N/m, m = 1000.0 kg, pA = 0.01 m and pC = -0.01 m (step at t = 0)",
+      "w = sqrt((k1+k2)/m) = 17.3205080757 rad/s; static displacement (k1 pA + k2 pC)/(k1+k2) = 0.00333333333333 m",
+      "u_B = amplitude (1 - cos(w t)), v_B = amplitude w sin(w t), a_B = amplitude w^2 cos(w t); prescribed support histories are held constant"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "history_displacement",
+      "case": "MS",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.00386852179524897,
+      "unit": "m",
+      "step": 100
+    },
+    {
+      "result": "history_velocity",
+      "case": "MS",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.0569860099182514,
+      "unit": "m/s",
+      "step": 100
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MS",
+      "entity": "B",
+      "component": "UX",
+      "value": -0.160556538574691,
+      "unit": "m/s^2",
+      "step": 100
+    },
+    {
+      "result": "history_displacement",
+      "case": "MS",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.006494810652806092,
+      "unit": "m",
+      "step": 200
+    },
+    {
+      "result": "history_velocity",
+      "case": "MS",
+      "entity": "B",
+      "component": "UX",
+      "value": -0.01829895299931491,
+      "unit": "m/s",
+      "step": 200
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MS",
+      "entity": "B",
+      "component": "UX",
+      "value": -0.9484431958418278,
+      "unit": "m/s^2",
+      "step": 200
+    },
+    {
+      "result": "history_displacement",
+      "case": "MS",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.01,
+      "unit": "m",
+      "step": 100
+    },
+    {
+      "result": "history_displacement",
+      "case": "MS",
+      "entity": "C",
+      "component": "UX",
+      "value": -0.01,
+      "unit": "m",
+      "step": 100
+    },
+    {
+      "result": "joint_displacement",
+      "case": "MS",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.006494810652806092,
+      "unit": "m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

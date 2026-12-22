@@ -1,0 +1,189 @@
+{
+  "case_id": "V-TH-002",
+  "title": "Direct linear history: Newmark undamped and damped with Rayleigh stiffness damping, and HHT",
+  "feature_ids": [
+    "F11-002"
+  ],
+  "model": "model.json",
+  "model_sha256": "380eb93f4a269ebae747c692e78beaf92ece15266f3ce6b69cc25d01f6a8665a",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "time-history-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Undamped step response and underdamped 1-DOF step response with zeta = a1 w/2 = 0.05",
+    "derivation": [
+      "Rayleigh C = a1 K with a1 = 2 zeta / w = 0.0159154943092 s gives zeta = 0.05; wd = w sqrt(1-zeta^2) = 6.27532641066 rad/s",
+      "u = F/k [1 - e^{-zeta w t}(cos(wd t) + zeta/sqrt(1-zeta^2) sin(wd t))], v = F/k e^{-zeta w t} (w/sqrt(1-zeta^2)) sin(wd t), a = (F - k u - a1 k v)/m",
+      "Newmark average acceleration and HHT alpha = -0.02 at dt = 0.01 s; the time-history tolerance bounds their discretization error against the closed form"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "history_displacement",
+      "case": "UNDAMPED",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.004837656046375395,
+      "unit": "m",
+      "step": 10
+    },
+    {
+      "result": "history_velocity",
+      "case": "UNDAMPED",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.09354892837886392,
+      "unit": "m/s",
+      "step": 10
+    },
+    {
+      "result": "history_acceleration",
+      "case": "UNDAMPED",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.8090169943749475,
+      "unit": "m/s^2",
+      "step": 10
+    },
+    {
+      "result": "history_displacement",
+      "case": "UNDAMPED",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.03315778781950127,
+      "unit": "m",
+      "step": 30
+    },
+    {
+      "result": "history_velocity",
+      "case": "UNDAMPED",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.15136534572813143,
+      "unit": "m/s",
+      "step": 30
+    },
+    {
+      "result": "history_acceleration",
+      "case": "UNDAMPED",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.30901699437494734,
+      "unit": "m/s^2",
+      "step": 30
+    },
+    {
+      "result": "history_displacement",
+      "case": "NEWMARK",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.004738573802704771,
+      "unit": "m",
+      "step": 10
+    },
+    {
+      "result": "history_velocity",
+      "case": "NEWMARK",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.09067100786808073,
+      "unit": "m/s",
+      "step": 10
+    },
+    {
+      "result": "history_acceleration",
+      "case": "NEWMARK",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.7559583301253641,
+      "unit": "m/s^2",
+      "step": 10
+    },
+    {
+      "result": "history_displacement",
+      "case": "NEWMARK",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.031303653645829245,
+      "unit": "m",
+      "step": 30
+    },
+    {
+      "result": "history_velocity",
+      "case": "NEWMARK",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.13802891470795217,
+      "unit": "m/s",
+      "step": 30
+    },
+    {
+      "result": "history_acceleration",
+      "case": "NEWMARK",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.32254483605810763,
+      "unit": "m/s^2",
+      "step": 30
+    },
+    {
+      "result": "history_displacement",
+      "case": "HHT",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.004738573802704771,
+      "unit": "m",
+      "step": 10
+    },
+    {
+      "result": "history_velocity",
+      "case": "HHT",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.09067100786808073,
+      "unit": "m/s",
+      "step": 10
+    },
+    {
+      "result": "history_acceleration",
+      "case": "HHT",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.7559583301253641,
+      "unit": "m/s^2",
+      "step": 10
+    },
+    {
+      "result": "history_displacement",
+      "case": "HHT",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.031303653645829245,
+      "unit": "m",
+      "step": 30
+    },
+    {
+      "result": "history_velocity",
+      "case": "HHT",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.13802891470795217,
+      "unit": "m/s",
+      "step": 30
+    },
+    {
+      "result": "history_acceleration",
+      "case": "HHT",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.32254483605810763,
+      "unit": "m/s^2",
+      "step": 30
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

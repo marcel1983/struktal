@@ -23,7 +23,7 @@ E, NU = 200e9, 0.3
 def model(title, joints, frames, sections, patterns, joint_loads=(), frame_loads=(), cases=None,
           combos=(), units=None, materials=None, schema=1, constraints=(), imposed=(),
           area_sections=(), areas=(), area_loads=(), spectra=(), mass_source=None,
-          links=(), cables=(), tendons=()):
+          links=(), cables=(), tendons=(), time_functions=()):
     # Cases created before schema v2 stay at v1 on purpose: they exercise the
     # v1 -> v2 migration end to end (decision 0007).
     extra = {"constraints": list(constraints)} if constraints else {}
@@ -35,6 +35,8 @@ def model(title, joints, frames, sections, patterns, joint_loads=(), frame_loads
         extra["cables"] = list(cables)
     if tendons:
         extra["tendons"] = list(tendons)
+    if time_functions:
+        extra["time_functions"] = list(time_functions)
     if areas:
         extra.update(area_sections=list(area_sections), areas=list(areas), area_loads=list(area_loads))
     if spectra:
@@ -66,10 +68,12 @@ FIX = [True] * 6
 SEC = {"name": "B", "material": "STEEL", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 2e-4}
 
 
-def exp(result, case, entity, component, value, unit, rel=None):
+def exp(result, case, entity, component, value, unit, rel=None, step=None):
     d = {"result": result, "case": case, "entity": entity, "component": component, "value": value, "unit": unit}
     if rel is not None:
         d["rel"] = rel
+    if step is not None:
+        d["step"] = step
     return d
 
 
@@ -3634,5 +3638,334 @@ write("V-TENDON-002", "Bent prestressing tendon: anchor forces and deviator forc
     exp("joint_reaction", "P", "C", "FX", -fc_tb[0], "N"),
     exp("joint_reaction", "P", "C", "FY", -fc_tb[1], "N"),
 ])
+
+
+# ---------------------------------------------------------------- time histories (decision 0051)
+TH_TOL = "time-history-v1"
+TH_ROWS = "history_displacement", "history_velocity", "history_acceleration"
+
+# V-TH-001: one grounded spring-mass oscillator, modal history under a step load.
+m_th = 1000.0
+w_th = 2.0 * math.pi
+k_th = m_th * w_th * w_th
+F_th = 1000.0
+
+
+def th_step(t, f=F_th, k=k_th, m=m_th, w=w_th):
+    return f / k * (1.0 - math.cos(w * t)), f / k * w * math.sin(w * t), f / m * math.cos(w * t)
+
+
+th1_model = model(
+    "V-TH-001 modal SDOF oscillator",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [k_th, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    [], [], [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "A", "values": [F_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    time_functions=[{"name": "STEP", "points": [[0.0, 1.0]]}],
+    cases=[{"type": "TimeHistory", "name": "MODAL", "dt": 0.01, "steps": 50, "method": "modal",
+            "modes": 1, "modal_damping": 0.0, "loads": [{"pattern": "P", "scale": 1.0}],
+            "load_function": "STEP"}],
+    schema=21,
+)
+th1_rows = []
+for step_th in (12, 25, 37):
+    t_th = step_th * 0.01
+    u_th, v_th, a_th = th_step(t_th)
+    th1_rows += [
+        exp("history_displacement", "MODAL", "A", "UX", u_th, "m", step=step_th),
+        exp("history_velocity", "MODAL", "A", "UX", v_th, "m/s", step=step_th),
+    ]
+    if step_th != 25:  # at quarter period the exact acceleration is zero
+        th1_rows.append(exp("history_acceleration", "MODAL", "A", "UX", a_th, "m/s^2", step=step_th))
+u_end, _, _ = th_step(0.5)
+th1_rows.append(exp("joint_displacement", "MODAL", "A", "UX", u_end, "m"))
+write("V-TH-001", "Modal history of a 1-DOF spring-mass oscillator under a step load against the closed form",
+      ["F11-001"], th1_model,
+      {"kind": "analytical",
+       "source": "Undamped 1-DOF step response u = F/k (1 - cos(w t)), v = F/k w sin(w t), a = F/m cos(w t)",
+       "derivation": [
+           f"m = {m_th} kg, k = m (2 pi)^2 = {k_th:.12g} N/m, w = 2 pi rad/s, F = {F_th} N; a modal history with one mode and Newmark average acceleration at dt = 0.01 s",
+           "the expected values are the continuous closed form; the time-history tolerance bounds the O(dt^2) Newmark discretization error at the sampled steps",
+       ]}, th1_rows, tol=TH_TOL)
+
+# V-TH-002: direct integration (Newmark undamped/damped with Rayleigh stiffness damping, and HHT).
+zeta_th = 0.05
+a1_th = 2.0 * zeta_th / w_th
+wd_th = w_th * math.sqrt(1.0 - zeta_th * zeta_th)
+
+
+def th_damped(t, f=F_th, k=k_th, m=m_th, w=w_th, z=zeta_th, wd=wd_th, a1=a1_th):
+    e = math.exp(-z * w * t)
+    root = math.sqrt(1.0 - z * z)
+    u = f / k * (1.0 - e * (math.cos(wd * t) + z / root * math.sin(wd * t)))
+    v = f / k * e * (w / root) * math.sin(wd * t)
+    a = (f - k * u - a1 * k * v) / m
+    return u, v, a
+
+
+th2_cases = [
+    {"type": "TimeHistory", "name": "UNDAMPED", "dt": 0.01, "steps": 50, "method": "direct",
+     "integrator": {"kind": "Newmark", "gamma": 0.5, "beta": 0.25},
+     "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+    {"type": "TimeHistory", "name": "NEWMARK", "dt": 0.01, "steps": 50, "method": "direct",
+     "integrator": {"kind": "Newmark", "gamma": 0.5, "beta": 0.25},
+     "damping": {"mass": 0.0, "stiffness": a1_th},
+     "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+    {"type": "TimeHistory", "name": "HHT", "dt": 0.01, "steps": 50, "method": "direct",
+     "integrator": {"kind": "Hht", "alpha": -0.02},
+     "damping": {"mass": 0.0, "stiffness": a1_th},
+     "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+]
+th2_model = json.loads(json.dumps(th1_model))
+th2_model["title"] = "V-TH-002 direct linear SDOF oscillator"
+th2_model["load_cases"] = th2_cases
+th2_rows = []
+for case_name, damped in (("UNDAMPED", False), ("NEWMARK", True), ("HHT", True)):
+    for step_th in (10, 30):
+        t_th = step_th * 0.01
+        u_th, v_th, a_th = th_damped(t_th) if damped else th_step(t_th)
+        th2_rows += [
+            exp("history_displacement", case_name, "A", "UX", u_th, "m", step=step_th),
+            exp("history_velocity", case_name, "A", "UX", v_th, "m/s", step=step_th),
+            exp("history_acceleration", case_name, "A", "UX", a_th, "m/s^2", step=step_th),
+        ]
+write("V-TH-002", "Direct linear history: Newmark undamped and damped with Rayleigh stiffness damping, and HHT",
+      ["F11-002"], th2_model,
+      {"kind": "analytical",
+       "source": "Undamped step response and underdamped 1-DOF step response with zeta = a1 w/2 = 0.05",
+       "derivation": [
+           f"Rayleigh C = a1 K with a1 = 2 zeta / w = {a1_th:.12g} s gives zeta = {zeta_th}; wd = w sqrt(1-zeta^2) = {wd_th:.12g} rad/s",
+           "u = F/k [1 - e^{-zeta w t}(cos(wd t) + zeta/sqrt(1-zeta^2) sin(wd t))], v = F/k e^{-zeta w t} (w/sqrt(1-zeta^2)) sin(wd t), a = (F - k u - a1 k v)/m",
+           "Newmark average acceleration and HHT alpha = -0.02 at dt = 0.01 s; the time-history tolerance bounds their discretization error against the closed form",
+       ]}, th2_rows, tol=TH_TOL)
+
+# V-TH-003: two coupled oscillators, modal and direct histories against the closed form.
+m2_th = 1000.0
+w1_2 = 2.0 * math.pi
+w2_2 = 4.0 * math.pi
+kg_2 = m2_th * w1_2 * w1_2
+kl_2 = 0.5 * m2_th * (w2_2 * w2_2 - w1_2 * w1_2)
+F2_th = 1000.0
+
+
+def th_two_dof(t, joint):
+    c1, s1 = math.cos(w1_2 * t), math.sin(w1_2 * t)
+    c2, s2 = math.cos(w2_2 * t), math.sin(w2_2 * t)
+    scale = F2_th / (2.0 * m2_th)
+    u = scale * ((1.0 - c1) / w1_2**2 + (1.0 - c2) / w2_2**2)
+    v = scale * (s1 / w1_2 + s2 / w2_2)
+    a = scale * (c1 + c2)
+    if joint == "B":
+        u = scale * ((1.0 - c1) / w1_2**2 - (1.0 - c2) / w2_2**2)
+        v = scale * (s1 / w1_2 - s2 / w2_2)
+        a = scale * (c1 - c2)
+    return u, v, a
+
+
+th3_model = model(
+    "V-TH-003 two coupled oscillators",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [kg_2, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m2_th, 0.0, 0.0, 0.0, 0.0, 0.0]},
+     {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [kg_2, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m2_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    [], [], [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "A", "values": [F2_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    links=[{"name": "L", "i": "A", "j": "B", "components": [
+        {"component": "UX", "law": {"kind": "Elastic", "stiffness": kl_2}}]}],
+    time_functions=[{"name": "STEP", "points": [[0.0, 1.0]]}],
+    cases=[
+        {"type": "TimeHistory", "name": "MODAL2", "dt": 0.005, "steps": 100, "method": "modal",
+         "modes": 2, "modal_damping": 0.0, "loads": [{"pattern": "P", "scale": 1.0}],
+         "load_function": "STEP"},
+        {"type": "TimeHistory", "name": "DIRECT2", "dt": 0.005, "steps": 100, "method": "direct",
+         "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+    ],
+    schema=21,
+)
+th3_rows = []
+for case_name in ("MODAL2", "DIRECT2"):
+    for step_th in (25, 75):
+        t_th = step_th * 0.005
+        for joint_th in ("A", "B"):
+            u_th, v_th, a_th = th_two_dof(t_th, joint_th)
+            th3_rows += [
+                exp("history_displacement", case_name, joint_th, "UX", u_th, "m", step=step_th),
+                exp("history_velocity", case_name, joint_th, "UX", v_th, "m/s", step=step_th),
+                exp("history_acceleration", case_name, joint_th, "UX", a_th, "m/s^2", step=step_th),
+            ]
+write("V-TH-003", "Two coupled oscillators: modal and direct time histories against modal superposition",
+      ["F11-001", "F11-002"], th3_model,
+      {"kind": "analytical",
+       "source": "Two equal masses with grounded springs and a coupler: modes (1,1) and (1,-1), w1 = 2 pi and w2 = 4 pi rad/s",
+       "derivation": [
+           f"kg = m w1^2 = {kg_2:.12g} N/m, kl = m (w2^2 - w1^2)/2 = {kl_2:.12g} N/m; modal force p_i = F/sqrt(2m) for i = 1, 2",
+           "u_A = F/(2m)[(1-cos w1 t)/w1^2 + (1-cos w2 t)/w2^2], u_B = F/(2m)[(1-cos w1 t)/w1^2 - (1-cos w2 t)/w2^2], and their time derivatives",
+           "modal history (two modes) and direct Newmark average acceleration at dt = 0.005 s; the time-history tolerance bounds the integrator error",
+       ]}, th3_rows, tol=TH_TOL)
+
+# V-TH-004: uniform base acceleration on a 1-DOF oscillator, direct and modal.
+ag_th = 3.0
+th4_model = model(
+    "V-TH-004 base acceleration SDOF",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [k_th, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    [], [], [],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    time_functions=[{"name": "AG", "points": [[0.0, ag_th]]}],
+    cases=[
+        {"type": "TimeHistory", "name": "BASE_DIRECT", "dt": 0.01, "steps": 50, "method": "direct",
+         "loads": [], "ground_acceleration": {"axis": "X", "function": "AG"}},
+        {"type": "TimeHistory", "name": "BASE_MODAL", "dt": 0.01, "steps": 50, "method": "modal",
+         "modes": 1, "modal_damping": 0.0, "loads": [],
+         "ground_acceleration": {"axis": "X", "function": "AG"}},
+    ],
+    schema=21,
+)
+th4_rows = []
+for case_name in ("BASE_DIRECT", "BASE_MODAL"):
+    for step_th in (10, 30):
+        t_th = step_th * 0.01
+        u_rel = -ag_th / w_th**2 * (1.0 - math.cos(w_th * t_th))
+        v_rel = -ag_th / w_th * math.sin(w_th * t_th)
+        a_rel = -ag_th * math.cos(w_th * t_th)
+        th4_rows += [
+            exp("history_displacement", case_name, "A", "UX", u_rel, "m", step=step_th),
+            exp("history_velocity", case_name, "A", "UX", v_rel, "m/s", step=step_th),
+            exp("history_acceleration", case_name, "A", "UX", a_rel, "m/s^2", step=step_th),
+        ]
+write("V-TH-004", "Uniform base acceleration: direct and modal histories of a 1-DOF oscillator relative to the ground",
+      ["F11-004", "F11-002", "F11-001"], th4_model,
+      {"kind": "analytical",
+       "source": "Relative-coordinate oscillator under uniform ground acceleration: u = -ag/w^2 (1 - cos(w t)), v = -ag/w sin(w t), a = -ag cos(w t)",
+       "derivation": [
+           f"m ü + k u = -m ag with m = {m_th} kg, k = {k_th:.12g} N/m, w = 2 pi rad/s and a constant ground acceleration ag = {ag_th} m/s^2",
+           "history displacement, velocity and acceleration are the relative-coordinate response of the free joint UX; supports stay at zero relative motion",
+       ]}, th4_rows, tol=TH_TOL)
+
+# V-TH-005: multi-support excitation through two links with different support movements.
+k1_ms, k2_ms, m_ms, p0_ms = 2e5, 1e5, 1000.0, 0.01
+w_ms = math.sqrt((k1_ms + k2_ms) / m_ms)
+
+
+def th_multi(t):
+    amp = (k1_ms * p0_ms + k2_ms * (-p0_ms)) / (k1_ms + k2_ms)
+    return amp * (1.0 - math.cos(w_ms * t)), amp * w_ms * math.sin(w_ms * t), amp * w_ms * w_ms * math.cos(w_ms * t)
+
+
+th5_model = model(
+    "V-TH-005 multi-support links",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": FIX},
+     {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "added_mass": [m_ms, 0.0, 0.0, 0.0, 0.0, 0.0]},
+     {"name": "C", "x": 2.0, "y": 0.0, "z": 0.0, "restraint": FIX}],
+    [], [], [],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    links=[
+        {"name": "L1", "i": "A", "j": "B", "components": [
+            {"component": "UX", "law": {"kind": "Elastic", "stiffness": k1_ms}}]},
+        {"name": "L2", "i": "B", "j": "C", "components": [
+            {"component": "UX", "law": {"kind": "Elastic", "stiffness": k2_ms}}]},
+    ],
+    time_functions=[{"name": "PA", "points": [[0.0, p0_ms]]},
+                    {"name": "PC", "points": [[0.0, -p0_ms]]}],
+    cases=[{"type": "TimeHistory", "name": "MS", "dt": 0.001, "steps": 200, "method": "direct",
+            "loads": [],
+            "support_motions": [{"joint": "A", "component": "UX", "function": "PA"},
+                                {"joint": "C", "component": "UX", "function": "PC"}]}],
+    schema=21,
+)
+th5_rows = []
+for step_th in (100, 200):
+    t_th = step_th * 0.001
+    u_ms, v_ms, a_ms = th_multi(t_th)
+    th5_rows += [
+        exp("history_displacement", "MS", "B", "UX", u_ms, "m", step=step_th),
+        exp("history_velocity", "MS", "B", "UX", v_ms, "m/s", step=step_th),
+        exp("history_acceleration", "MS", "B", "UX", a_ms, "m/s^2", step=step_th),
+    ]
+th5_rows += [
+    exp("history_displacement", "MS", "A", "UX", p0_ms, "m", step=100),
+    exp("history_displacement", "MS", "C", "UX", -p0_ms, "m", step=100),
+    exp("joint_displacement", "MS", "B", "UX", th_multi(0.2)[0], "m"),
+]
+write("V-TH-005", "Multi-support excitation: two supports moving oppositely through two elastic links",
+      ["F11-004"], th5_model,
+      {"kind": "analytical",
+       "source": "Free joint B with mass m between two prescribed supports through links k1 and k2: m u'' + (k1+k2) u = k1 pA(t) + k2 pC(t)",
+       "derivation": [
+           f"k1 = {k1_ms} N/m, k2 = {k2_ms} N/m, m = {m_ms} kg, pA = {p0_ms} m and pC = {-p0_ms} m (step at t = 0)",
+           f"w = sqrt((k1+k2)/m) = {w_ms:.12g} rad/s; static displacement (k1 pA + k2 pC)/(k1+k2) = {(k1_ms * p0_ms + k2_ms * (-p0_ms)) / (k1_ms + k2_ms):.12g} m",
+           "u_B = amplitude (1 - cos(w t)), v_B = amplitude w sin(w t), a_B = amplitude w^2 cos(w t); prescribed support histories are held constant",
+       ]}, th5_rows, tol=TH_TOL)
+
+# V-TH-006: nonlinear direct history of a fiber bar with a perfect plastic law.
+L_nl, A_nl, fy_nl, m_nl = 2.0, 0.001, 250e6, 1000.0
+k_nl = E * A_nl / L_nl
+Fy_nl = fy_nl * A_nl
+F_nl = 1.5 * Fy_nl
+w_nl = math.sqrt(k_nl / m_nl)
+uy_nl = Fy_nl / k_nl
+t1_nl = math.acos(1.0 - Fy_nl / F_nl) / w_nl
+v1_nl = w_nl * math.sqrt((F_nl / k_nl) ** 2 - (F_nl / k_nl - uy_nl) ** 2)
+fib_th = [{"area": A_nl / 4.0, "y": y, "z": z} for y in (-0.02, 0.02) for z in (-0.02, 0.02)]
+
+
+def th_nl(t):
+    if t <= t1_nl:
+        return th_step(t, f=F_nl, k=k_nl, m=m_nl, w=w_nl)
+    tau = t - t1_nl
+    a = (F_nl - Fy_nl) / m_nl
+    u = uy_nl + v1_nl * tau + 0.5 * a * tau * tau
+    v = v1_nl + a * tau
+    return u, v, a
+
+
+th6_model = model(
+    "V-TH-006 nonlinear fiber bar",
+    [J("1", 0.0, 0.0, 0.0, FIX),
+     J("2", L_nl, 0.0, 0.0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_th}],
+    [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "2", "values": [F_nl, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fy_nl, "hardening": 0.0}}],
+    time_functions=[{"name": "STEP", "points": [[0.0, 1.0]]}],
+    cases=[{"type": "TimeHistory", "name": "NL", "dt": 0.0001, "steps": 60, "method": "direct",
+            "integrator": {"kind": "Newmark", "gamma": 0.5, "beta": 0.25},
+            "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP",
+            "max_iterations": 50, "tolerance": 1e-10}],
+    schema=21,
+)
+# The material nonlinearity needs a fiber state with zero added mass; assign the tip mass explicitly.
+for joint in th6_model["joints"]:
+    if joint["name"] == "2":
+        joint["added_mass"] = [m_nl, 0.0, 0.0, 0.0, 0.0, 0.0]
+th6_rows = []
+for step_th in (30, 45, 60):
+    t_th = step_th * 0.0001
+    u_th, v_th, a_th = th_nl(t_th)
+    th6_rows += [
+        exp("history_displacement", "NL", "2", "UX", u_th, "m", step=step_th),
+        exp("history_velocity", "NL", "2", "UX", v_th, "m/s", step=step_th),
+        exp("history_acceleration", "NL", "2", "UX", a_th, "m/s^2", step=step_th),
+    ]
+u_nl_end, _, _ = th_nl(0.006)
+th6_rows += [
+    exp("joint_displacement", "NL", "2", "UX", u_nl_end, "m"),
+    exp("joint_reaction", "NL", "1", "FX", -Fy_nl, "N"),
+]
+write("V-TH-006", "Nonlinear direct history: elastic-perfectly plastic fiber bar under a step load",
+      ["F11-003", "F12-001"], th6_model,
+      {"kind": "analytical",
+       "source": "1-DOF elastic-perfectly plastic fiber bar under a step force F > Fy: elastic oscillator until yield, then constant acceleration (F - Fy)/m",
+       "derivation": [
+           f"E = {E:.12g} Pa, A = {A_nl} m^2, L = {L_nl} m, k = EA/L = {k_nl:.12g} N/m, m = {m_nl} kg, fy = {fy_nl:.12g} Pa, Fy = fy A = {Fy_nl:.12g} N, F = {F_nl:.12g} N",
+           f"yield displacement uy = Fy/k = {uy_nl:.12g} m; w = sqrt(k/m) = {w_nl:.12g} rad/s; t1 = acos(1 - Fy/F)/w = {t1_nl:.12g} s; v1 = w sqrt((F/k)^2 - (F/k - uy)^2) = {v1_nl:.12g} m/s",
+           f"t <= t1: elastic step response; t > t1: u = uy + v1 (t-t1) + 0.5 (F-Fy)/m (t-t1)^2, v = v1 + (F-Fy)/m (t-t1), a = (F-Fy)/m = {(F_nl - Fy_nl) / m_nl:.12g} m/s^2",
+           "Newmark average acceleration at dt = 1e-4 s with Newton residual tolerance 1e-10; final bar force is Fy = 250 kN, so the fixed-end reaction is -Fy",
+       ]}, th6_rows, tol=TH_TOL)
 
 print("cases written to", ROOT)

@@ -251,6 +251,7 @@ fn failed(name: &str, kind: &str, why: String) -> CaseResult {
         buckling: None,
         links: vec![],
         cables: vec![],
+        history: None,
     }
 }
 
@@ -348,6 +349,7 @@ pub(crate) fn modal_case(
         buckling: None,
         links: vec![],
         cables: vec![],
+        history: None,
     };
     (case, Ok(solved))
 }
@@ -525,6 +527,7 @@ pub(crate) fn combine_response(
         buckling: None,
         links: vec![],
         cables: vec![],
+        history: None,
     }
 }
 

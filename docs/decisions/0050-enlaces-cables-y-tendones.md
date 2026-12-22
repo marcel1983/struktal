@@ -1,6 +1,6 @@
 # 0050 — Enlaces, cables y tendones (F04-007, F12-003, F05-001/F05-002)
 
-Fecha: 2026-12-21. Estado: aceptada.
+Fecha: 2026-12-21. Estado: aceptada. Actualización (decisión 0051): los enlaces no lineales también se admiten en `TimeHistory` directo; el resto de límites de esta decisión se mantiene.
 
 ## Origen
 

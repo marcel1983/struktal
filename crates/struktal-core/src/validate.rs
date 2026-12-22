@@ -331,6 +331,19 @@ pub fn model_from_json(text: &str) -> Result<Model, LoadError> {
             return Err(newer(field));
         }
     }
+    // v21: time functions and time-history cases (decision 0051).
+    if ver < 21 {
+        if has_value(&raw, "time_functions") {
+            return Err(newer("time_functions"));
+        }
+        let has_history = raw
+            .get("load_cases")
+            .and_then(|v| v.as_array())
+            .is_some_and(|cases| cases.iter().any(|c| c.get("type").and_then(|t| t.as_str()) == Some("TimeHistory")));
+        if has_history {
+            return Err(newer("load_cases[] with type TimeHistory"));
+        }
+    }
     if ver < 6 {
         let has_triangle = raw.get("areas").and_then(|v| v.as_array()).is_some_and(|areas| {
             areas.iter().any(|a| a.get("joints").and_then(|j| j.as_array()).is_some_and(|j| j.len() != 4))
@@ -554,7 +567,7 @@ fn derive_section_properties(m: &mut Model, issues: &mut Vec<Issue>) {
     }
 }
 
-fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
+fn check_mass_and_spectra(m: &Model, joint_index: &HashMap<Name, usize>, issues: &mut Vec<Issue>) {
     for mat in &m.materials {
         if !mat.mass_density.is_finite() || mat.mass_density < 0.0 {
             issues.push(issue(format!("material {}", mat.name), "mass_density", "must be finite and >= 0"));
@@ -586,6 +599,25 @@ fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
             }
         }
     }
+    let time_functions = index_unique("time function", m.time_functions.iter().map(|f| f.name.as_str()), issues);
+    for f in &m.time_functions {
+        let e = format!("time function {}", f.name);
+        if f.points.is_empty() {
+            issues.push(issue(&e, "points", "needs at least one [time, value] point"));
+        }
+        if f.points.iter().flatten().any(|v| !v.is_finite()) {
+            issues.push(issue(&e, "points", "times and values must be finite"));
+        } else {
+            if f.points.iter().any(|p| p[0] < 0.0) {
+                issues.push(issue(&e, "points", "times must be >= 0"));
+            }
+            if f.points.windows(2).any(|w| w[1][0] <= w[0][0]) {
+                issues.push(issue(&e, "points", "times must be strictly increasing"));
+            }
+        }
+    }
+    let nonlinear_model = m.materials.iter().any(|x| x.nonlinear.is_some())
+        || m.links.iter().any(|l| l.components.iter().any(|c| !matches!(c.law, LinkLaw::Elastic { .. })));
     let functions = index_unique("response spectrum", m.response_spectra.iter().map(|f| f.name.as_str()), issues);
     for f in &m.response_spectra {
         let e = format!("response spectrum {}", f.name);
@@ -609,6 +641,149 @@ fn check_mass_and_spectra(m: &Model, issues: &mut Vec<Issue>) {
                 }
                 if !tolerance.is_finite() || *tolerance <= 0.0 {
                     issues.push(issue(&e, "tolerance", format!("must be finite and > 0, got {tolerance}")));
+                }
+            }
+            LoadCase::TimeHistory {
+                name,
+                dt,
+                steps,
+                method,
+                integrator,
+                damping,
+                modal_damping,
+                modes,
+                loads,
+                load_function,
+                ground_acceleration,
+                support_motions,
+                max_iterations,
+                tolerance,
+            } => {
+                let e = format!("load case {name}");
+                if !dt.is_finite() || *dt <= 0.0 {
+                    issues.push(issue(&e, "dt", format!("must be finite and > 0, got {dt}")));
+                }
+                if *steps == 0 {
+                    issues.push(issue(&e, "steps", "must be at least 1"));
+                }
+                if *max_iterations == 0 {
+                    issues.push(issue(&e, "max_iterations", "must be at least 1"));
+                }
+                if !tolerance.is_finite() || *tolerance <= 0.0 {
+                    issues.push(issue(&e, "tolerance", format!("must be finite and > 0, got {tolerance}")));
+                }
+                if !damping.mass.is_finite() || damping.mass < 0.0 {
+                    issues.push(issue(&e, "damping.mass", "must be finite and >= 0"));
+                }
+                if !damping.stiffness.is_finite() || damping.stiffness < 0.0 {
+                    issues.push(issue(&e, "damping.stiffness", "must be finite and >= 0"));
+                }
+                if !modal_damping.is_finite() || !(0.0..1.0).contains(modal_damping) {
+                    issues.push(issue(&e, "modal_damping", format!("must be in [0, 1), got {modal_damping}")));
+                }
+                match integrator {
+                    TimeIntegrator::Newmark { gamma, beta } => {
+                        if !gamma.is_finite() || !(0.0..=1.0).contains(gamma) {
+                            issues.push(issue(&e, "integrator.gamma", format!("must be in [0, 1], got {gamma}")));
+                        }
+                        if !beta.is_finite() || *beta <= 0.0 {
+                            issues.push(issue(&e, "integrator.beta", format!("must be finite and > 0, got {beta}")));
+                        }
+                    }
+                    TimeIntegrator::Hht { alpha } => {
+                        if !alpha.is_finite() || !(-1.0 / 3.0..=0.0).contains(alpha) {
+                            issues.push(issue(&e, "integrator.alpha", format!("must be in [-1/3, 0], got {alpha}")));
+                        }
+                    }
+                }
+                if let Some(f) = load_function
+                    && !time_functions.contains_key(f)
+                {
+                    issues.push(issue(&e, "load_function", format!("unknown time function '{f}'")));
+                }
+                for sp in loads {
+                    if !m.load_patterns.iter().any(|p| p.name == sp.pattern) {
+                        issues.push(issue(&e, "loads", format!("unknown load pattern '{}'", sp.pattern)));
+                    }
+                    check_finite(sp.scale, &e, "loads", issues);
+                }
+                if loads.is_empty() && ground_acceleration.is_none() && support_motions.is_empty() {
+                    issues.push(issue(
+                        &e,
+                        "loads",
+                        "needs at least one load pattern, ground_acceleration or support_motions",
+                    ));
+                }
+                if let Some(g) = ground_acceleration
+                    && !time_functions.contains_key(&g.function)
+                {
+                    issues.push(issue(
+                        &e,
+                        "ground_acceleration.function",
+                        format!("unknown time function '{}'", g.function),
+                    ));
+                }
+                if !support_motions.is_empty() && ground_acceleration.is_some() {
+                    issues.push(issue(
+                        &e,
+                        "support_motions",
+                        "use either ground_acceleration or support_motions, not both",
+                    ));
+                }
+                if !support_motions.is_empty() && *method != TimeHistoryMethod::Direct {
+                    issues.push(issue(&e, "support_motions", "prescribed support motions need method direct"));
+                }
+                if !support_motions.is_empty() && nonlinear_model {
+                    issues.push(issue(
+                        &e,
+                        "support_motions",
+                        "prescribed support motions are not supported with nonlinear materials or links yet",
+                    ));
+                }
+                let mut seen_motion = HashSet::new();
+                for sm in support_motions {
+                    if !time_functions.contains_key(&sm.function) {
+                        issues.push(issue(&e, "support_motions", format!("unknown time function '{}'", sm.function)));
+                    }
+                    match joint_index.get(&sm.joint) {
+                        None => issues.push(issue(&e, "support_motions", format!("unknown joint '{}'", sm.joint))),
+                        Some(&j) => {
+                            let d = sm.component.index();
+                            if !m.joints[j].restraint[d] {
+                                issues.push(issue(
+                                    &e,
+                                    "support_motions",
+                                    format!(
+                                        "{} of joint '{}' is not restrained: a support motion needs a support",
+                                        sm.component.name(),
+                                        sm.joint
+                                    ),
+                                ));
+                            }
+                            if !seen_motion.insert((j, d)) {
+                                issues.push(issue(
+                                    &e,
+                                    "support_motions",
+                                    format!("component {} of joint '{}' appears twice", sm.component.name(), sm.joint),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if *method == TimeHistoryMethod::Modal {
+                    if *modes == 0 {
+                        issues.push(issue(&e, "modes", "must be at least 1 for modal history"));
+                    }
+                    if nonlinear_model {
+                        issues.push(issue(&e, "method", "modal time history requires a linear model"));
+                    }
+                    if damping.mass != 0.0 || damping.stiffness != 0.0 {
+                        issues.push(issue(
+                            &e,
+                            "damping",
+                            "Rayleigh damping applies to method direct; use modal_damping for modal history",
+                        ));
+                    }
                 }
             }
             LoadCase::Modal { name, modes } => {
@@ -1300,10 +1475,14 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
     index_unique("tendon", m.tendons.iter().map(|t| t.name.as_str()), &mut issues);
     let material_index: HashMap<&str, usize> =
         m.materials.iter().enumerate().map(|(k, x)| (x.name.as_str(), k)).collect();
-    let all_nonlinear_static_none = !m.load_cases.is_empty()
-        && m.load_cases
-            .iter()
-            .all(|c| matches!(c, LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::None, .. }));
+    let all_nonlinear_or_direct_history = !m.load_cases.is_empty()
+        && m.load_cases.iter().all(|c| {
+            matches!(
+                c,
+                LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::None, .. }
+                    | LoadCase::TimeHistory { method: TimeHistoryMethod::Direct, .. }
+            )
+        });
     let all_linearish = !m.load_cases.is_empty()
         && m.load_cases.iter().all(|c| {
             matches!(
@@ -1312,6 +1491,7 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
                     | LoadCase::NonlinearStatic { geometric: GeometricNonlinearity::None, .. }
                     | LoadCase::Modal { .. }
                     | LoadCase::ResponseSpectrum { .. }
+                    | LoadCase::TimeHistory { .. }
             )
         });
     let mut has_nonlinear_links = false;
@@ -1464,14 +1644,14 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
         issues.push(issue(
             "model",
             "links/cables",
-            "links and cables are supported only with LinearStatic, NonlinearStatic geometric None, Modal and ResponseSpectrum cases",
+            "links and cables are supported only with LinearStatic, NonlinearStatic geometric None, Modal, ResponseSpectrum and TimeHistory cases",
         ));
     }
-    if has_nonlinear_links && !all_nonlinear_static_none {
+    if has_nonlinear_links && !all_nonlinear_or_direct_history {
         issues.push(issue(
             "model",
             "links",
-            "nonlinear link components require only NonlinearStatic cases with geometric None",
+            "nonlinear link components require only NonlinearStatic cases with geometric None or direct TimeHistory cases",
         ));
     }
     if !m.links.is_empty()
@@ -1872,7 +2052,14 @@ pub fn validate(input: &Model) -> Result<Snapshot, Vec<Issue>> {
             "tension/compression-only frames require only nonlinear static cases",
         ));
     }
-    check_mass_and_spectra(&m, &mut issues);
+    check_mass_and_spectra(&m, &joint_index, &mut issues);
+    if m.load_cases.iter().any(|c| matches!(c, LoadCase::TimeHistory { .. })) && !m.joint_displacements.is_empty() {
+        issues.push(issue(
+            "model",
+            "joint_displacements",
+            "time-history cases use support_motions for prescribed support displacements, not joint_displacements",
+        ));
+    }
     if has_pushover {
         if !m.areas.is_empty() {
             issues.push(issue("model", "areas", "pushover with area elements is not supported yet"));
@@ -2302,6 +2489,7 @@ mod tests {
                 name: "LC".into(),
                 loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
             }],
+            time_functions: vec![],
             combinations: vec![],
         }
     }
@@ -4663,5 +4851,357 @@ mod tests {
         }];
         let errs = validate(&control).expect_err("control");
         assert!(errs.iter().any(|i| i.field == "control" && i.cause.contains("geometric None")), "{errs:?}");
+    }
+
+    fn time_history_case(name: &str, dt: f64, steps: u32) -> LoadCase {
+        LoadCase::TimeHistory {
+            name: name.into(),
+            dt,
+            steps,
+            method: TimeHistoryMethod::Direct,
+            integrator: TimeIntegrator::default(),
+            damping: RayleighDamping::default(),
+            modal_damping: 0.0,
+            modes: 1,
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+            load_function: Some("F".into()),
+            ground_acceleration: None,
+            support_motions: vec![],
+            max_iterations: 50,
+            tolerance: 1e-9,
+        }
+    }
+
+    fn time_history_model() -> Model {
+        let mut m = cantilever();
+        m.joints[1].added_mass[0] = 1000.0;
+        m.time_functions = vec![TimeFunction { name: "F".into(), points: vec![[0.0, 1.0], [1.0, 2.0]] }];
+        m.load_cases = vec![time_history_case("TH", 0.01, 10)];
+        m
+    }
+
+    #[test]
+    fn time_functions_evaluate_slopes_and_clamp_outside_the_points() {
+        let f = TimeFunction { name: "F".into(), points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, 2.0]] };
+        assert_eq!(f.value(-1.0), 0.0);
+        assert!((f.value(0.5) - 1.0).abs() < 1e-15);
+        assert!((f.value(1.5) - 2.0).abs() < 1e-15);
+        assert_eq!(f.value(5.0), 2.0);
+        assert_eq!(f.slope(-1.0), 0.0);
+        assert_eq!(f.slope(0.5), 2.0);
+        assert_eq!(f.slope(1.5), 0.0);
+        assert_eq!(f.slope(2.0), 0.0);
+        let one = TimeFunction { name: "ONE".into(), points: vec![[1.0, 3.0]] };
+        assert_eq!((one.value(0.0), one.value(1.0), one.value(9.0)), (3.0, 3.0, 3.0));
+        assert_eq!(one.slope(1.0), 0.0);
+    }
+
+    #[test]
+    fn time_history_validation_units_and_schema_21() {
+        let m = time_history_model();
+        let text = model_to_json(&m);
+        let back = model_from_json(&text).expect("round trip");
+        assert_eq!(back, m);
+        let s = validate(&m).expect("valid direct time history");
+        assert_eq!(s.model.time_functions.len(), 1);
+        // Time-function values are SI (load multipliers, m/s^2 or m): they do
+        // not scale with the model's force or length units.
+        let mut mm = m.clone();
+        mm.units = UnitSystem { force: ForceUnit::KN, length: LengthUnit::Mm };
+        mm.materials[0].e = 200.0;
+        mm.sections[0].area = 1e4;
+        mm.sections[0].i33 = 1e8;
+        mm.sections[0].i22 = 1e8;
+        mm.sections[0].j = 2e8;
+        mm.joints[1].x = 3000.0;
+        mm.joints[0].x = 0.0;
+        mm.joints[1].added_mass[0] = 0.001; // kN s^2/mm = 1e6 kg, so 0.001 gives 1000 kg
+        let smm = validate(&mm).expect("kN/mm model");
+        assert_eq!(smm.model.time_functions[0].points, vec![[0.0, 1.0], [1.0, 2.0]]);
+
+        // Schema v21 rejects the new fields in older files, while plain older
+        // files still migrate unchanged.
+        let mut old: serde_json::Value = serde_json::from_str(&text).expect("json");
+        old["schema_version"] = 20.into();
+        assert!(matches!(
+            model_from_json(&old.to_string()),
+            Err(LoadError::NewerField { found: 20, ref field }) if field == "time_functions"
+        ));
+        let mut no_tf = old.clone();
+        no_tf.as_object_mut().expect("obj").remove("time_functions");
+        assert!(matches!(
+            model_from_json(&no_tf.to_string()),
+            Err(LoadError::NewerField { found: 20, ref field }) if field.contains("TimeHistory")
+        ));
+        let mut plain = cantilever();
+        plain.load_cases = vec![LoadCase::LinearStatic {
+            name: "LC".into(),
+            loads: vec![ScaledPattern { pattern: "P".into(), scale: 1.0 }],
+        }];
+        let mut plain_json: serde_json::Value = serde_json::from_str(&model_to_json(&plain)).expect("json");
+        plain_json["schema_version"] = 20.into();
+        assert_eq!(model_from_json(&plain_json.to_string()).expect("v20 migrates").schema_version, SCHEMA_VERSION);
+
+        // Time functions: unique names, non-empty, finite, non-negative and
+        // strictly increasing times.
+        for f in [
+            TimeFunction { name: "F".into(), points: vec![[0.0, 1.0]] },
+            TimeFunction { name: "F2".into(), points: vec![[0.0, 1.0], [0.0, 2.0]] },
+            TimeFunction { name: "F3".into(), points: vec![[-1.0, 1.0]] },
+            TimeFunction { name: "F4".into(), points: vec![[0.0, f64::NAN]] },
+            TimeFunction { name: "F5".into(), points: vec![] },
+        ] {
+            let mut bad = m.clone();
+            bad.time_functions.push(f);
+            let errs = validate(&bad).expect_err("bad time function");
+            assert!(errs.iter().any(|i| i.entity.starts_with("time function")), "{errs:?}");
+        }
+        let mut dup = m.clone();
+        dup.time_functions.push(TimeFunction { name: "F".into(), points: vec![[0.0, 1.0]] });
+        assert!(validate(&dup).expect_err("duplicate").iter().any(|i| i.field == "name"));
+
+        // Invalid numerical settings and references.
+        type CaseMutation = Box<dyn Fn(&mut LoadCase)>;
+        let bad_cases: Vec<(&str, CaseMutation)> = vec![
+            (
+                "dt",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { dt, .. } = c {
+                        *dt = 0.0
+                    }
+                }),
+            ),
+            (
+                "steps",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { steps, .. } = c {
+                        *steps = 0
+                    }
+                }),
+            ),
+            (
+                "max_iterations",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { max_iterations, .. } = c {
+                        *max_iterations = 0
+                    }
+                }),
+            ),
+            (
+                "tolerance",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { tolerance, .. } = c {
+                        *tolerance = 0.0
+                    }
+                }),
+            ),
+            (
+                "damping.mass",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { damping, .. } = c {
+                        damping.mass = -1.0
+                    }
+                }),
+            ),
+            (
+                "damping.stiffness",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { damping, .. } = c {
+                        damping.stiffness = -1.0
+                    }
+                }),
+            ),
+            (
+                "modal_damping",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { modal_damping, .. } = c {
+                        *modal_damping = 1.0
+                    }
+                }),
+            ),
+            (
+                "integrator.gamma",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { integrator, .. } = c {
+                        *integrator = TimeIntegrator::Newmark { gamma: 1.5, beta: 0.25 };
+                    }
+                }),
+            ),
+            (
+                "integrator.beta",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { integrator, .. } = c {
+                        *integrator = TimeIntegrator::Newmark { gamma: 0.5, beta: 0.0 };
+                    }
+                }),
+            ),
+            (
+                "integrator.alpha",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { integrator, .. } = c {
+                        *integrator = TimeIntegrator::Hht { alpha: -0.5 };
+                    }
+                }),
+            ),
+            (
+                "load_function",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { load_function, .. } = c {
+                        *load_function = Some("NOPE".into());
+                    }
+                }),
+            ),
+            (
+                "loads",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { loads, .. } = c {
+                        loads[0].pattern = "NOPE".into();
+                    }
+                }),
+            ),
+            (
+                "loads",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { loads, .. } = c {
+                        loads.clear();
+                    }
+                }),
+            ),
+            (
+                "ground_acceleration.function",
+                Box::new(|c| {
+                    if let LoadCase::TimeHistory { ground_acceleration, .. } = c {
+                        *ground_acceleration =
+                            Some(GroundAcceleration { axis: GlobalAxis::X, function: "NOPE".into() });
+                    }
+                }),
+            ),
+        ];
+        for (field, mutate) in bad_cases {
+            let mut bad = m.clone();
+            mutate(&mut bad.load_cases[0]);
+            let errs = validate(&bad).expect_err(field);
+            assert!(errs.iter().any(|i| i.field == field), "{field}: {errs:?}");
+        }
+
+        // Ground acceleration is a valid sole excitation; modal requires a
+        // linear model and modal damping instead of Rayleigh damping.
+        let mut ground = m.clone();
+        if let LoadCase::TimeHistory { loads, load_function, ground_acceleration, .. } = &mut ground.load_cases[0] {
+            loads.clear();
+            *load_function = None;
+            *ground_acceleration = Some(GroundAcceleration { axis: GlobalAxis::Y, function: "F".into() });
+        }
+        validate(&ground).expect("ground acceleration alone");
+        if let LoadCase::TimeHistory { method, damping, .. } = &mut ground.load_cases[0] {
+            *method = TimeHistoryMethod::Modal;
+            damping.mass = 1.0;
+        }
+        let errs = validate(&ground).expect_err("modal damping");
+        assert!(errs.iter().any(|i| i.field == "damping" && i.cause.contains("Rayleigh")), "{errs:?}");
+        if let LoadCase::TimeHistory { damping, .. } = &mut ground.load_cases[0] {
+            *damping = RayleighDamping::default();
+        }
+        validate(&ground).expect("modal history with modal damping");
+        if let LoadCase::TimeHistory { method, modes, .. } = &mut ground.load_cases[0] {
+            *method = TimeHistoryMethod::Modal;
+            *modes = 0;
+        }
+        let errs = validate(&ground).expect_err("modal modes");
+        assert!(errs.iter().any(|i| i.field == "modes"), "{errs:?}");
+
+        let mut fib = fiber_cantilever();
+        fib.joints[1].added_mass[0] = 1000.0;
+        fib.time_functions = m.time_functions.clone();
+        let mut modal = time_history_case("TH", 0.01, 10);
+        if let LoadCase::TimeHistory { method, .. } = &mut modal {
+            *method = TimeHistoryMethod::Modal;
+        }
+        fib.load_cases = vec![modal];
+        let errs = validate(&fib).expect_err("modal nonlinear");
+        assert!(errs.iter().any(|i| i.cause.contains("modal time history requires a linear model")), "{errs:?}");
+
+        // Support motions require a restrained joint, direct method and a
+        // linear model, and cannot be combined with ground acceleration.
+        let mut support = m.clone();
+        if let LoadCase::TimeHistory { loads, load_function, support_motions, .. } = &mut support.load_cases[0] {
+            loads.clear();
+            *load_function = None;
+            *support_motions =
+                vec![SupportMotion { joint: "1".into(), component: DofComponent::Ux, function: "F".into() }];
+        }
+        validate(&support).expect("single support motion");
+        let mut cases_bad = vec![];
+        let mut free_joint = support.clone();
+        if let LoadCase::TimeHistory { support_motions, .. } = &mut free_joint.load_cases[0] {
+            support_motions[0].joint = "2".into();
+        }
+        cases_bad.push(("needs a support", free_joint));
+        let mut unknown_joint = support.clone();
+        if let LoadCase::TimeHistory { support_motions, .. } = &mut unknown_joint.load_cases[0] {
+            support_motions[0].joint = "NOPE".into();
+        }
+        cases_bad.push(("unknown joint", unknown_joint));
+        let mut unknown_fun = support.clone();
+        if let LoadCase::TimeHistory { support_motions, .. } = &mut unknown_fun.load_cases[0] {
+            support_motions[0].function = "NOPE".into();
+        }
+        cases_bad.push(("unknown time function", unknown_fun));
+        let mut duplicate = support.clone();
+        if let LoadCase::TimeHistory { support_motions, .. } = &mut duplicate.load_cases[0] {
+            support_motions.push(support_motions[0].clone());
+        }
+        cases_bad.push(("appears twice", duplicate));
+        let mut modal_support = support.clone();
+        if let LoadCase::TimeHistory { method, .. } = &mut modal_support.load_cases[0] {
+            *method = TimeHistoryMethod::Modal;
+        }
+        cases_bad.push(("method direct", modal_support));
+        let mut nonlinear_support = fib.clone();
+        if let LoadCase::TimeHistory { support_motions, .. } = &mut nonlinear_support.load_cases[0] {
+            *support_motions =
+                vec![SupportMotion { joint: "1".into(), component: DofComponent::Ux, function: "F".into() }];
+        }
+        cases_bad.push(("nonlinear materials", nonlinear_support));
+        let mut both = support.clone();
+        if let LoadCase::TimeHistory { ground_acceleration, .. } = &mut both.load_cases[0] {
+            *ground_acceleration = Some(GroundAcceleration { axis: GlobalAxis::X, function: "F".into() });
+        }
+        cases_bad.push(("not both", both));
+        for (cause, bad) in cases_bad {
+            let errs = validate(&bad).expect_err(cause);
+            assert!(errs.iter().any(|i| i.cause.contains(cause)), "{cause}: {errs:?}");
+        }
+
+        // Time-history cases use support_motions, not joint_displacements.
+        let mut jd = m.clone();
+        jd.joint_displacements.push(JointDisplacement {
+            pattern: "P".into(),
+            joint: "1".into(),
+            values: [0.001, 0.0, 0.0, 0.0, 0.0, 0.0],
+        });
+        let errs = validate(&jd).expect_err("joint displacements");
+        assert!(
+            errs.iter().any(|i| i.field == "joint_displacements" && i.cause.contains("support_motions")),
+            "{errs:?}"
+        );
+
+        // Nonlinear links are allowed in a direct time history, not in modal.
+        let mut links = m.clone();
+        links.links = vec![Link {
+            name: "L".into(),
+            i: "1".into(),
+            j: "2".into(),
+            components: vec![LinkComponent {
+                component: DofComponent::Uy,
+                law: LinkLaw::Gap { stiffness: 1e6, gap: 0.001 },
+            }],
+        }];
+        validate(&links).expect("nonlinear link in direct time history");
+        if let LoadCase::TimeHistory { method, .. } = &mut links.load_cases[0] {
+            *method = TimeHistoryMethod::Modal;
+        }
+        let errs = validate(&links).expect_err("nonlinear link modal");
+        assert!(errs.iter().any(|i| i.cause.contains("nonlinear link")), "{errs:?}");
     }
 }
