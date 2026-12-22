@@ -126,7 +126,7 @@ def main():
             spec = json.loads(model.read_text(encoding="utf-8"))
             # A nonlinear static solution depends on its discretization and on
             # the geometric formulation: differences are reported, not failed.
-            discretized = discretized or any(c.get("type") == "NonlinearStatic" for c in spec.get("load_cases", []))
+            discretized = discretized or any(c.get("type") in ("NonlinearStatic", "Buckling") for c in spec.get("load_cases", []))
             if any(s.get("shape") for s in spec["sections"]):
                 for engine in engines:
                     print(f"{label:<15} {engine:<9} {'':<8} n/a       parametric sections are not translated")
@@ -170,6 +170,17 @@ def main():
                         any_diff = True
                     else:
                         checks, worst, what, diffs = compare_case(s, r, joints_model, rtol, ENGINE_ATOL.get(engine, 0.0))
+                        if "load_factor" in r and s.get("pushover"):
+                            a = s["pushover"]["load_factor"]
+                            b = r["load_factor"]
+                            checks += 1
+                            allowed = rtol * max(abs(a), abs(b)) + 1e-12
+                            err = abs(a - b)
+                            ratio = err / allowed if allowed > 0 else (0.0 if err == 0 else float("inf"))
+                            if ratio > worst:
+                                worst, what = ratio, "pushover load factor"
+                            if ratio > 1.0:
+                                diffs.append(f"load_factor: struktal {a:.8e}, engine {b:.8e}")
                         # At a mesh, formulations legitimately differ: the case's
                         # own reference judges it, so this is shown but not a failure.
                         state = ("FORM-DIFF" if discretized else "DIFF") if diffs else "match"

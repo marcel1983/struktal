@@ -1,0 +1,169 @@
+{
+  "schema_version": 19,
+  "title": "V-MAZ-001 Mazars damage fiber bar",
+  "units": {
+    "force": "N",
+    "length": "m"
+  },
+  "materials": [
+    {
+      "name": "M",
+      "e": 30000000000.0,
+      "nu": 0.2,
+      "unit_weight": 0.0,
+      "nonlinear": {
+        "kind": "Mazars",
+        "threshold_strain": 0.0001,
+        "tensile_parameter": 0.8,
+        "tensile_rate": 2000.0,
+        "compressive_parameter": 0.8,
+        "compressive_rate": 1000.0
+      }
+    }
+  ],
+  "sections": [
+    {
+      "name": "B",
+      "material": "M",
+      "j": 1e-06,
+      "fibers": [
+        {
+          "area": 0.0025,
+          "y": -0.02,
+          "z": -0.02
+        },
+        {
+          "area": 0.0025,
+          "y": -0.02,
+          "z": 0.02
+        },
+        {
+          "area": 0.0025,
+          "y": 0.02,
+          "z": -0.02
+        },
+        {
+          "area": 0.0025,
+          "y": 0.02,
+          "z": 0.02
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "name": "1",
+      "x": 0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "2",
+      "x": 2.0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "name": "BAR",
+      "i": "1",
+      "j": "2",
+      "section": "B"
+    }
+  ],
+  "load_patterns": [
+    {
+      "name": "TENS"
+    },
+    {
+      "name": "COMP"
+    }
+  ],
+  "joint_loads": [
+    {
+      "pattern": "TENS",
+      "joint": "2",
+      "values": [
+        58685.91706502652,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "pattern": "COMP",
+      "joint": "2",
+      "values": [
+        -221108.99945507027,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frame_loads": [],
+  "load_cases": [
+    {
+      "type": "NonlinearStatic",
+      "name": "TENS",
+      "loads": [
+        {
+          "pattern": "TENS",
+          "scale": 1.0
+        }
+      ],
+      "geometric": "None",
+      "steps": 4,
+      "max_iterations": 50,
+      "tolerance": 1e-11,
+      "control": {
+        "type": "Displacement",
+        "joint": "2",
+        "component": "UX",
+        "target": 0.0008
+      }
+    },
+    {
+      "type": "NonlinearStatic",
+      "name": "COMP",
+      "loads": [
+        {
+          "pattern": "COMP",
+          "scale": 1.0
+        }
+      ],
+      "geometric": "None",
+      "steps": 4,
+      "max_iterations": 50,
+      "tolerance": 1e-11,
+      "control": {
+        "type": "Displacement",
+        "joint": "2",
+        "component": "UX",
+        "target": -0.002
+      }
+    }
+  ],
+  "combinations": []
+}

@@ -1,0 +1,104 @@
+{
+  "schema_version": 18,
+  "title": "V-CORO-001 co-rotational cantilever",
+  "units": {
+    "force": "N",
+    "length": "m"
+  },
+  "materials": [
+    {
+      "name": "STEEL",
+      "e": 200000000000.0,
+      "nu": 0.3,
+      "unit_weight": 0.0
+    }
+  ],
+  "sections": [
+    {
+      "name": "B",
+      "material": "STEEL",
+      "area": 0.01,
+      "i33": 0.0001,
+      "i22": 0.0002,
+      "j": 0.0002
+    }
+  ],
+  "joints": [
+    {
+      "name": "A",
+      "x": 0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "T",
+      "x": 5.0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "name": "BEAM",
+      "i": "A",
+      "j": "T",
+      "section": "B",
+      "auto_mesh": {
+        "segments": 16
+      }
+    }
+  ],
+  "load_patterns": [
+    {
+      "name": "M"
+    }
+  ],
+  "joint_loads": [
+    {
+      "pattern": "M",
+      "joint": "T",
+      "values": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -4000000.0,
+        0.0
+      ]
+    }
+  ],
+  "frame_loads": [],
+  "load_cases": [
+    {
+      "type": "NonlinearStatic",
+      "name": "CORO",
+      "loads": [
+        {
+          "pattern": "M",
+          "scale": 1.0
+        }
+      ],
+      "geometric": "Corotational",
+      "steps": 8,
+      "max_iterations": 80,
+      "tolerance": 1e-10
+    }
+  ],
+  "combinations": []
+}

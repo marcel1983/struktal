@@ -1,0 +1,61 @@
+{
+  "case_id": "V-CORO-001",
+  "title": "Co-rotational cantilever under a tip moment: large-rotation circular arc",
+  "feature_ids": [
+    "F12-004",
+    "F08-001",
+    "F18"
+  ],
+  "model": "model.json",
+  "model_sha256": "fb1788b03e2edc8f1fed860c59e524900df9379eef2439325b605a176d2da3a8",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "mesh-convergence-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Euler-Bernoulli beam under a pure end moment: constant curvature kappa = M/(E I), circular arc of angle theta = M L/(E I)",
+    "derivation": [
+      "theta = M L/(E I) = 1 rad; tip rotation RY = -theta",
+      "tip displacement of the circular arc of length L: UX = L sin(theta)/theta - L, UZ = L (1-cos(theta))/theta",
+      "base reaction moment MY = M; 16 equal co-rotational segments, mesh error below the declared 1 % tolerance"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "CORO",
+      "entity": "T",
+      "component": "UX",
+      "value": -0.7926450759605173,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "CORO",
+      "entity": "T",
+      "component": "UZ",
+      "value": 2.298488470659301,
+      "unit": "m"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "CORO",
+      "entity": "T",
+      "component": "RY",
+      "value": -1.0,
+      "unit": "rad"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "CORO",
+      "entity": "A",
+      "component": "MY",
+      "value": 4000000.0,
+      "unit": "N*m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

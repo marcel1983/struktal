@@ -95,6 +95,19 @@ pub(crate) fn lumped_mass(
                 lumped[fd.dofs[6 + d]] += half;
             }
         }
+        for cable in &m.cables {
+            let mat = m.materials.iter().find(|x| x.name == cable.material).expect("validated cable material");
+            let i = s.joint_index[&cable.i];
+            let j = s.joint_index[&cable.j];
+            let xi = s.joint_xyz(i);
+            let xj = s.joint_xyz(j);
+            let len = ((xj[0] - xi[0]).powi(2) + (xj[1] - xi[1]).powi(2) + (xj[2] - xi[2]).powi(2)).sqrt();
+            let half = 0.5 * mat.mass_density * cable.area * len;
+            for d in 0..3 {
+                lumped[6 * i + d] += half;
+                lumped[6 * j + d] += half;
+            }
+        }
         for (a, def) in areas.iter().zip(&m.areas) {
             let sec = m.area_sections.iter().find(|x| x.name == def.section).expect("validated section");
             let density = m.materials.iter().find(|x| x.name == sec.material).map_or(0.0, |x| x.mass_density);
@@ -234,6 +247,11 @@ fn failed(name: &str, kind: &str, why: String) -> CaseResult {
         modal: None,
         envelope: None,
         nonlinear: None,
+        pushover: None,
+        buckling: None,
+        links: vec![],
+        cables: vec![],
+        history: None,
     }
 }
 
@@ -327,6 +345,11 @@ pub(crate) fn modal_case(
         }),
         envelope: None,
         nonlinear: None,
+        pushover: None,
+        buckling: None,
+        links: vec![],
+        cables: vec![],
+        history: None,
     };
     (case, Ok(solved))
 }
@@ -500,6 +523,11 @@ pub(crate) fn combine_response(
         modal: None,
         envelope: None,
         nonlinear: None,
+        pushover: None,
+        buckling: None,
+        links: vec![],
+        cables: vec![],
+        history: None,
     }
 }
 

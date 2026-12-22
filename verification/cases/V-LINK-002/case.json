@@ -1,0 +1,126 @@
+{
+  "case_id": "V-LINK-002",
+  "title": "Gap and hook links parallel to an axial bar: opening and closing against the closed form",
+  "feature_ids": [
+    "F12-003",
+    "F04-007"
+  ],
+  "model": "model.json",
+  "model_sha256": "c6c2a84516f748ef55caea7af7507558efa3237ff48acbb418136c669a367863",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Gap (open for delta > -gap, F = k(delta+gap) below) and hook (slack below gap, F = k(delta-gap) above) parallel to an axial bar",
+    "derivation": [
+      "tension P = 5000.0: gap open, hook active; 1000000.0 u + 3000000.0(u - 0.002) = 5000.0 gives u = 0.00275 m, hook force 2249.9999999999995 N",
+      "compression P = -8000.0: hook slack, gap active; 1000000.0 u + 2000000.0(u + 0.001) = -8000.0 gives u = -0.0033333333333333335 m, gap force -4666.666666666667 N",
+      "frame axial force kf u = 2750.0 N in tension and -3333.3333333333335 N in compression; reactions are -P"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "T",
+      "entity": "B",
+      "component": "UX",
+      "value": 0.00275,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "T",
+      "entity": "A",
+      "component": "FX",
+      "value": -5000.0,
+      "unit": "N"
+    },
+    {
+      "result": "link_relative",
+      "case": "T",
+      "entity": "GAP",
+      "component": "UX",
+      "value": 0.00275,
+      "unit": "m"
+    },
+    {
+      "result": "link_force",
+      "case": "T",
+      "entity": "GAP",
+      "component": "FX",
+      "value": 0.0,
+      "unit": "N"
+    },
+    {
+      "result": "link_force",
+      "case": "T",
+      "entity": "HOOK",
+      "component": "FX",
+      "value": 2249.9999999999995,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "T",
+      "entity": "BAR",
+      "component": "P",
+      "value": 2750.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "joint_displacement",
+      "case": "C",
+      "entity": "B",
+      "component": "UX",
+      "value": -0.0033333333333333335,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "C",
+      "entity": "A",
+      "component": "FX",
+      "value": 8000.0,
+      "unit": "N"
+    },
+    {
+      "result": "link_relative",
+      "case": "C",
+      "entity": "GAP",
+      "component": "UX",
+      "value": -0.0033333333333333335,
+      "unit": "m"
+    },
+    {
+      "result": "link_force",
+      "case": "C",
+      "entity": "GAP",
+      "component": "FX",
+      "value": -4666.666666666667,
+      "unit": "N"
+    },
+    {
+      "result": "link_force",
+      "case": "C",
+      "entity": "HOOK",
+      "component": "FX",
+      "value": 0.0,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "C",
+      "entity": "BAR",
+      "component": "P",
+      "value": -3333.3333333333335,
+      "unit": "N",
+      "rel": 0.5
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

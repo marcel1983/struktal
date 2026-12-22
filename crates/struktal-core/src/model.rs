@@ -1,4 +1,4 @@
-//! Canonical physical model, schema v14.
+//! Canonical physical model, schema v21.
 //!
 //! Entity names are free text (SAP2000 names are not assumed to be integers).
 //! Values are stored in the declared `units` and converted to SI by
@@ -39,7 +39,40 @@ use crate::units::{Dim, UnitSystem};
 /// eccentricity of automatic seismic loads (decisions 0042 and 0044).
 /// v14 (2026-12-19): integration of all branches into one schema; v1 to v13
 /// migrate unchanged and each branch keeps its meaning.
-pub const SCHEMA_VERSION: u32 = 14;
+/// v15 (2026-12-19): concentrated plastic hinges (`sections[].plastic`) and
+/// `Pushover` load cases (decision 0045, ported from PyNiteFEA). Older files
+/// have neither and migrate unchanged; carrying them in an older version is
+/// rejected.
+/// v16 (2026-12-20): nonlinear static control modes (`control` on
+/// `NonlinearStatic`: load, displacement and cylindrical arc-length, OOFEM
+/// `nlinearstatic`/`nrsolver`/`calmls`, decision 0046). Older files have no
+/// `control` and migrate with load control; carrying it in an older version is
+/// rejected. `Bilinear.hardening` also admits negative values (linear
+/// softening, in (-1, 1)).
+/// v17 (2026-12-20): linearized buckling load cases (`Buckling { loads, modes,
+/// tolerance }`, from OOFEM `linearstability.C`, decision 0047). Older files
+/// have no buckling cases and migrate unchanged; carrying one in an older
+/// version is rejected.
+/// v18 (2026-12-20): co-rotational large-displacement frames (`geometric:
+/// Corotational` on `NonlinearStatic`, decision 0048). Older files migrate
+/// unchanged; carrying that value in an older version is rejected.
+/// v19 (2026-12-21): concrete and Mazars damage uniaxial laws
+/// (`materials[].nonlinear.kind: Concrete | Mazars`, decision 0049). Older
+/// files migrate unchanged; carrying those kinds in an older version is
+/// rejected.
+/// v20 (2026-12-21): two-joint links (`links[].components` with elastic,
+/// gap, hook and bilinear component laws), taut cables (`cables[]` with
+/// initial tension or parabolic sag) and prestressing tendons (`tendons[]`
+/// with equivalent anchor/deviator loads), decision 0050. Older files migrate
+/// unchanged; carrying any of these collections in an older version is
+/// rejected.
+/// v21 (2026-12-21): time functions and `LoadCase::TimeHistory` (decision
+/// 0051): piecewise-linear excitation functions, direct Newmark/HHT
+/// integration, modal linear history, uniform base acceleration, prescribed
+/// support motions and nonlinear direct integration. Older files migrate
+/// unchanged; carrying `time_functions` or a `TimeHistory` case in an earlier
+/// version is rejected.
+pub const SCHEMA_VERSION: u32 = 21;
 
 pub type Name = String;
 
@@ -56,6 +89,16 @@ pub struct Model {
     pub joints: Vec<Joint>,
     #[serde(default)]
     pub frames: Vec<Frame>,
+    /// Two-joint links with independent global component laws (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// Taut two-joint cables with initial tension or parabolic sag (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cables: Vec<Cable>,
+    /// Prestressing tendons applying equivalent anchor and deviator loads
+    /// (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tendons: Vec<Tendon>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub area_sections: Vec<AreaSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +122,9 @@ pub struct Model {
     pub mass_source: Option<MassSource>,
     #[serde(default)]
     pub load_cases: Vec<LoadCase>,
+    /// Piecewise-linear time functions for time-history cases (decision 0051).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_functions: Vec<TimeFunction>,
     #[serde(default)]
     pub combinations: Vec<Combination>,
 }
@@ -112,7 +158,8 @@ pub struct Material {
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum UniaxialLaw {
     /// Bilinear kinematic hardening (Steel01-like): initial modulus E, yield
-    /// stress and post-yield tangent ratio b = Et/E in [0, 1).
+    /// stress and post-yield tangent ratio b = Et/E in (-1, 1). Zero is
+    /// elastic-perfectly plastic; negative is linear softening (decision 0046).
     Bilinear { yield_stress: f64, hardening: f64 },
     /// Elastic-perfectly plastic: yields at `yield_stress` and keeps the
     /// stress there under further strain in the same direction.
@@ -130,11 +177,57 @@ pub enum UniaxialLaw {
         #[serde(default = "UniaxialLaw::default_smoothing")]
         smoothing: f64,
     },
+    /// Uniaxial concrete law (decision 0049): parabolic compression up to
+    /// `peak_strain`, linear softening to `residual_strength` at
+    /// `ultimate_strain`, linear tension softening, and hysteretic
+    /// unloading/reloading with the unloading slope degrading from `e` to
+    /// `unloading_slope_ratio * e` at `ultimate_strain`.
+    Concrete {
+        /// Peak compressive strength magnitude [stress], > 0.
+        compressive_strength: f64,
+        /// Compression strain magnitude at peak stress, > 0.
+        peak_strain: f64,
+        /// Crushing strength magnitude [stress], 0 <= residual_strength <= compressive_strength.
+        residual_strength: f64,
+        /// Ultimate compression strain magnitude, > peak_strain.
+        ultimate_strain: f64,
+        /// Ratio of the unloading slope at `ultimate_strain` to the initial
+        /// tangent `e` (in (0, 1]).
+        unloading_slope_ratio: f64,
+        /// Tensile strength [stress], >= 0; zero means no tension.
+        tensile_strength: f64,
+        /// Linear tension softening stiffness magnitude [stress], > 0.
+        tension_softening_modulus: f64,
+    },
+    /// One-dimensional Mazars scalar damage law (decision 0049), reduced from
+    /// OOFEM `MazarsMaterial` (`src/sm/Materials/ConcreteMaterials/mazarsmodel.C`,
+    /// LGPL-2.1-or-later): equivalent strain from the uniaxial strain and the
+    /// lateral Poisson contraction, tensile/compressive damage functions
+    /// `gt`, `gc`, and secant unloading at the maximum damage reached.
+    Mazars {
+        /// Damage threshold strain `e0`, > 0.
+        threshold_strain: f64,
+        /// Tensile damage parameter `At`, in [0, 1].
+        tensile_parameter: f64,
+        /// Tensile damage rate `Bt`, > 0.
+        tensile_rate: f64,
+        /// Compressive damage parameter `Ac`, in [0, 1].
+        compressive_parameter: f64,
+        /// Compressive damage rate `Bc`, > 0.
+        compressive_rate: f64,
+        /// Exponent `beta` combining the two damage functions; default 1.06.
+        #[serde(default = "UniaxialLaw::default_mazars_beta")]
+        beta: f64,
+    },
 }
 
 impl UniaxialLaw {
     fn default_smoothing() -> f64 {
         15.0
+    }
+
+    fn default_mazars_beta() -> f64 {
+        1.06
     }
 
     pub fn scale_stress(&mut self, factor: f64) {
@@ -143,6 +236,19 @@ impl UniaxialLaw {
                 *yield_stress *= factor
             }
             UniaxialLaw::AsymmetricElastic { tension_modulus, .. } => *tension_modulus *= factor,
+            UniaxialLaw::Concrete {
+                compressive_strength,
+                residual_strength,
+                tensile_strength,
+                tension_softening_modulus,
+                ..
+            } => {
+                *compressive_strength *= factor;
+                *residual_strength *= factor;
+                *tensile_strength *= factor;
+                *tension_softening_modulus *= factor;
+            }
+            UniaxialLaw::Mazars { .. } => {}
         }
     }
 }
@@ -190,6 +296,21 @@ pub struct FrameSection {
     /// (decision 0029). Not with a parametric shape; shear areas must be 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fibers: Option<Vec<Fiber>>,
+    /// Concentrated plastic hinge surface: yield stress and plastic section
+    /// moduli about local axes 2 and 3 (PyNiteFEA `SteelSection.Phi`, decision
+    /// 0045). Mutually exclusive with `fibers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plastic: Option<PlasticSection>,
+}
+
+/// Plastic properties of a frame section for concentrated hinges: fy in stress
+/// units, z22 and z33 in length³ (plastic moduli about local axes 2 and 3).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlasticSection {
+    pub yield_stress: f64,
+    pub z22: f64,
+    pub z33: f64,
 }
 
 /// One fiber of a frame section. `y` is along local axis 2 and `z` along
@@ -286,6 +407,90 @@ pub struct Frame {
     /// section (decision 0042). Used to apply line loads along other elements.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub load_only: bool,
+}
+
+/// A two-joint link with independent global components (decision 0050).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub name: Name,
+    pub i: Name,
+    pub j: Name,
+    /// Independent component laws; at most one per component.
+    pub components: Vec<LinkComponent>,
+}
+
+/// One component of a link in global axes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkComponent {
+    pub component: DofComponent,
+    pub law: LinkLaw,
+}
+
+/// Uniaxial force-displacement law of a link component. Stiffness units are
+/// force/length for translations and force·length/rad for rotations; gap units
+/// are length for translations and radians for rotations; yield_force units
+/// are force or force·length accordingly.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum LinkLaw {
+    /// Linear spring F = k Δ with Δ = u_J − u_I on this component.
+    Elastic { stiffness: f64 },
+    /// Contact gap: open for Δ > −gap, linear compression F = k(Δ + gap)
+    /// for Δ <= −gap.
+    Gap { stiffness: f64, gap: f64 },
+    /// Hook: slack for Δ < gap, linear tension F = k(Δ − gap) for Δ >= gap.
+    Hook { stiffness: f64, gap: f64 },
+    /// Kinematic-hardening bilinear link: initial slope stiffness, yield force
+    /// yield_force and post-yield tangent ratio hardening in [0, 1) (0 is
+    /// perfectly plastic friction-like sliding).
+    Bilinear { stiffness: f64, yield_force: f64, hardening: f64 },
+}
+
+impl LinkLaw {
+    /// Elastic stiffness of the component (initial tangent for bilinear).
+    pub fn stiffness(self) -> f64 {
+        match self {
+            LinkLaw::Elastic { stiffness }
+            | LinkLaw::Gap { stiffness, .. }
+            | LinkLaw::Hook { stiffness, .. }
+            | LinkLaw::Bilinear { stiffness, .. } => stiffness,
+        }
+    }
+}
+
+/// Taut cable element between two joints (decision 0050). It has axial
+/// stiffness EA/L and transverse geometric stiffness T0/L from its initial
+/// tension T0 (zero if omitted). If `sag` is given instead of
+/// `initial_tension`, the parabolic approximation gives T0 = w Lh²/(8 sag)
+/// with w the material weight per length and Lh the horizontal chord span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cable {
+    pub name: Name,
+    pub i: Name,
+    pub j: Name,
+    pub material: Name,
+    pub area: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_tension: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sag: Option<f64>,
+}
+
+/// Prestressing tendon polyline (decision 0050): tension `force` applied along
+/// the consecutive joints produces equal opposite anchor forces and the
+/// resultant deviator force at each interior joint, all in `pattern`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tendon {
+    pub name: Name,
+    pub pattern: Name,
+    /// Joint names from one anchorage to the other.
+    pub joints: Vec<Name>,
+    /// Prestressing force magnitude [force], > 0.
+    pub force: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,6 +881,241 @@ pub enum GeometricNonlinearity {
     /// Iterative P-Delta on frames: geometric stiffness from each frame's
     /// axial force, updated until displacements converge.
     PDelta,
+    /// Co-rotational large-displacement frames (decision 0048): the current
+    /// chord and mean nodal rotation define the local triad, and Newton load
+    /// stepping follows the finite-rotation equilibrium path.
+    Corotational,
+}
+
+/// One of the six global joint components, in the model's result naming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DofComponent {
+    #[serde(rename = "UX")]
+    Ux,
+    #[serde(rename = "UY")]
+    Uy,
+    #[serde(rename = "UZ")]
+    Uz,
+    #[serde(rename = "RX")]
+    Rx,
+    #[serde(rename = "RY")]
+    Ry,
+    #[serde(rename = "RZ")]
+    Rz,
+}
+
+impl DofComponent {
+    pub fn index(self) -> usize {
+        match self {
+            DofComponent::Ux => 0,
+            DofComponent::Uy => 1,
+            DofComponent::Uz => 2,
+            DofComponent::Rx => 3,
+            DofComponent::Ry => 4,
+            DofComponent::Rz => 5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DofComponent::Ux => "UX",
+            DofComponent::Uy => "UY",
+            DofComponent::Uz => "UZ",
+            DofComponent::Rx => "RX",
+            DofComponent::Ry => "RY",
+            DofComponent::Rz => "RZ",
+        }
+    }
+}
+
+/// Path control for a nonlinear static case (decision 0046, based on OOFEM
+/// `nlinearstatic.C`, `nrsolver` and `calmls`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum NonlinearControl {
+    /// Equal load increments from 0 to the full reference load, `λ = k/steps`.
+    /// This is the behaviour of models before schema v16 and the default.
+    #[default]
+    Load,
+    /// Direct displacement control: in each of `steps` increments the total
+    /// displacement of the named free component is prescribed to
+    /// `k/steps * target`, and the load factor `λ` is solved.
+    Displacement { joint: Name, component: DofComponent, target: f64 },
+    /// Cylindrical arc-length control (OOFEM CALM): each accepted increment
+    /// satisfies `||Δu||² + (psi ||f_ref|| Δλ)² = ΔL²` around the previous
+    /// equilibrium point, where `f_ref` is the reduced reference load vector.
+    ArcLength {
+        /// Weight of the load-factor term; units length/force in the model's
+        /// declared units (0 reduces the constraint to a displacement sphere).
+        #[serde(default = "NonlinearControl::default_psi")]
+        psi: f64,
+        /// Maximum arc length, in the model's length units.
+        step_length: f64,
+        /// Initial arc length; defaults to `step_length`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_step_length: Option<f64>,
+        /// Minimum arc length allowed when a step is cut back; 0 allows any.
+        #[serde(default)]
+        min_step_length: f64,
+        /// Iteration count the step-length adaptation aims for (OOFEM
+        /// `reqiterations`, default 3, at least 1).
+        #[serde(default = "NonlinearControl::default_required_iterations")]
+        required_iterations: u32,
+        /// Number of restarts with a quarter step length when a step fails to
+        /// converge (OOFEM `maxrestarts`, default 4).
+        #[serde(default = "NonlinearControl::default_max_restarts")]
+        max_restarts: u32,
+    },
+}
+
+impl NonlinearControl {
+    fn default_psi() -> f64 {
+        1.0
+    }
+
+    fn default_required_iterations() -> u32 {
+        3
+    }
+
+    fn default_max_restarts() -> u32 {
+        4
+    }
+
+    fn is_load(control: &Self) -> bool {
+        matches!(control, NonlinearControl::Load)
+    }
+}
+
+/// Piecewise-linear time function `[t (s), value]` used by time-history cases
+/// (decision 0051). Values are in SI units independent of the model's declared
+/// force/length units: load multipliers are dimensionless, base accelerations
+/// m/s² and support displacements m or rad. Outside the range the end values
+/// are held; at knots the left/right slope is used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeFunction {
+    pub name: Name,
+    pub points: Vec<[f64; 2]>,
+}
+
+impl TimeFunction {
+    pub fn value(&self, t: f64) -> f64 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        if self.points.len() == 1 || t <= self.points[0][0] {
+            return self.points[0][1];
+        }
+        let last = self.points[self.points.len() - 1];
+        if t >= last[0] {
+            return last[1];
+        }
+        for w in self.points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if t >= a[0] && t <= b[0] {
+                let f = (t - a[0]) / (b[0] - a[0]);
+                return a[1] + f * (b[1] - a[1]);
+            }
+        }
+        last[1]
+    }
+
+    pub fn slope(&self, t: f64) -> f64 {
+        if self.points.len() < 2 || t < self.points[0][0] || t >= self.points[self.points.len() - 1][0] {
+            return 0.0;
+        }
+        for w in self.points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if t >= a[0] && t < b[0] {
+                return (b[1] - a[1]) / (b[0] - a[0]);
+            }
+        }
+        0.0
+    }
+}
+
+/// Time integration scheme (decision 0051). Newmark defaults to the average
+/// acceleration method (`gamma = 0.5`, `beta = 0.25`); HHT uses `alpha` in
+/// `[-1/3, 0]` with the standard `gamma = 0.5 - alpha` and
+/// `beta = (1 - alpha)^2 / 4`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum TimeIntegrator {
+    Newmark {
+        #[serde(default = "TimeIntegrator::newmark_default_gamma")]
+        gamma: f64,
+        #[serde(default = "TimeIntegrator::newmark_default_beta")]
+        beta: f64,
+    },
+    Hht {
+        alpha: f64,
+    },
+}
+
+impl TimeIntegrator {
+    fn newmark_default_gamma() -> f64 {
+        0.5
+    }
+    fn newmark_default_beta() -> f64 {
+        0.25
+    }
+    pub fn kind_name(self) -> &'static str {
+        match self {
+            TimeIntegrator::Newmark { .. } => "newmark",
+            TimeIntegrator::Hht { .. } => "hht",
+        }
+    }
+    /// Newmark gamma, beta and the HHT alpha weighting (0 for Newmark).
+    pub fn coefficients(self) -> (f64, f64, f64) {
+        match self {
+            TimeIntegrator::Newmark { gamma, beta } => (gamma, beta, 0.0),
+            TimeIntegrator::Hht { alpha } => (0.5 - alpha, (1.0 - alpha) * (1.0 - alpha) / 4.0, alpha),
+        }
+    }
+}
+
+impl Default for TimeIntegrator {
+    fn default() -> Self {
+        TimeIntegrator::Newmark { gamma: 0.5, beta: 0.25 }
+    }
+}
+
+/// Rayleigh damping `C = mass * M + stiffness * K` for time histories.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RayleighDamping {
+    #[serde(default)]
+    pub mass: f64,
+    #[serde(default)]
+    pub stiffness: f64,
+}
+
+/// Time-history solution method (decision 0051).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeHistoryMethod {
+    #[default]
+    Direct,
+    Modal,
+}
+
+/// Uniform base acceleration along a global axis: a time function in m/s²
+/// (relative-coordinate formulation, `-M r a_g(t)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroundAcceleration {
+    pub axis: GlobalAxis,
+    pub function: Name,
+}
+
+/// Prescribed displacement at a held support joint component: a time function
+/// in m (translations) or rad (rotations).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupportMotion {
+    pub joint: Name,
+    pub component: DofComponent,
+    pub function: Name,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -687,7 +1127,10 @@ pub enum LoadCase {
     },
     /// Nonlinear static case (decision 0028). With `geometric: PDelta` the
     /// frames get geometric stiffness from their axial force, iterated until
-    /// the displacements converge.
+    /// the displacements converge; fiber sections and load `steps` are
+    /// allowed with P-Delta too (decision 0048). With `geometric:
+    /// Corotational` a co-rotational frame formulation follows large rotations
+    /// by Newton load stepping (decision 0048).
     NonlinearStatic {
         name: Name,
         loads: Vec<ScaledPattern>,
@@ -697,10 +1140,78 @@ pub enum LoadCase {
         max_iterations: u32,
         #[serde(default = "LoadCase::default_tolerance")]
         tolerance: f64,
-        /// Equal load increments for material nonlinearity with fiber
-        /// sections (decision 0029); 1 applies the full load in one step.
+        /// Equal increments of the path (load steps, displacement increments
+        /// or arc-length increments; decisions 0029 and 0046); 1 applies the
+        /// full load in one step under load control.
         #[serde(default = "LoadCase::one_step")]
         steps: u32,
+        /// Path control; omitted or `Load` is the historical load stepping.
+        #[serde(default, skip_serializing_if = "NonlinearControl::is_load")]
+        control: NonlinearControl,
+    },
+    /// Adaptive pushover analysis with concentrated plastic hinges (decision
+    /// 0045, ported from PyNiteFEA). `preload` is applied in full; `push` is
+    /// added in `steps` base increments, cut back adaptively when a hinge
+    /// forms. First-order only; the model must not contain areas, fibers,
+    /// releases, offsets, load-only or tension/compression-only frames.
+    Pushover {
+        name: Name,
+        #[serde(default)]
+        preload: Vec<ScaledPattern>,
+        push: Vec<ScaledPattern>,
+        #[serde(default = "LoadCase::pushover_steps")]
+        steps: u32,
+        #[serde(default = "LoadCase::default_max_iterations")]
+        max_iterations: u32,
+        /// Relative tangent stiffness along the push pattern (against the
+        /// first step) below which a collapse mechanism is declared.
+        #[serde(default = "LoadCase::default_mechanism_tol")]
+        mechanism_tol: f64,
+    },
+    /// Linearized buckling under the reference loads (decision 0047, from
+    /// OOFEM `linearstability.C`): solves the linear static reference state
+    /// for frame axial forces, assembles the initial-stress matrix and returns
+    /// the lowest positive critical load-factor multipliers.
+    Buckling {
+        name: Name,
+        loads: Vec<ScaledPattern>,
+        modes: u32,
+        #[serde(default = "LoadCase::default_tolerance")]
+        tolerance: f64,
+    },
+    /// Linear or nonlinear time-history response (decision 0051).
+    TimeHistory {
+        name: Name,
+        /// Time increment [s], > 0.
+        dt: f64,
+        /// Number of steps after the initial state at t = 0.
+        steps: u32,
+        #[serde(default)]
+        method: TimeHistoryMethod,
+        #[serde(default)]
+        integrator: TimeIntegrator,
+        #[serde(default)]
+        damping: RayleighDamping,
+        /// Modal damping ratio for `method: "modal"` (default 0.05).
+        #[serde(default = "LoadCase::default_modal_damping")]
+        modal_damping: f64,
+        /// Number of modes for `method: "modal"` (default 1; ignored by direct).
+        #[serde(default = "LoadCase::one_step")]
+        modes: u32,
+        /// Reference load patterns scaled by the load function in time.
+        #[serde(default)]
+        loads: Vec<ScaledPattern>,
+        /// Time function multiplying the reference loads; omitted is constant 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load_function: Option<Name>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ground_acceleration: Option<GroundAcceleration>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        support_motions: Vec<SupportMotion>,
+        #[serde(default = "LoadCase::default_max_iterations")]
+        max_iterations: u32,
+        #[serde(default = "LoadCase::default_tolerance")]
+        tolerance: f64,
     },
     /// Natural modes (decision 0020).
     Modal {
@@ -728,6 +1239,10 @@ impl LoadCase {
         0.05
     }
 
+    fn default_modal_damping() -> f64 {
+        0.05
+    }
+
     fn default_max_iterations() -> u32 {
         50
     }
@@ -740,10 +1255,21 @@ impl LoadCase {
         1
     }
 
+    fn pushover_steps() -> u32 {
+        10
+    }
+
+    fn default_mechanism_tol() -> f64 {
+        1e-3
+    }
+
     pub fn name(&self) -> &str {
         match self {
             LoadCase::LinearStatic { name, .. }
             | LoadCase::NonlinearStatic { name, .. }
+            | LoadCase::Pushover { name, .. }
+            | LoadCase::Buckling { name, .. }
+            | LoadCase::TimeHistory { name, .. }
             | LoadCase::Modal { name, .. }
             | LoadCase::ResponseSpectrum { name, .. } => name,
         }
@@ -806,9 +1332,27 @@ impl Model {
                 law.scale_stress(u.factor(Dim::STRESS));
             }
         }
+        let force_factor = u.factor(Dim::FORCE);
         for c in &mut m.load_cases {
-            if let LoadCase::ResponseSpectrum { scale, .. } = c {
-                *scale *= l;
+            match c {
+                LoadCase::ResponseSpectrum { scale, .. } => *scale *= l,
+                LoadCase::NonlinearStatic { control, .. } => match control {
+                    NonlinearControl::Displacement { component, target, .. } => {
+                        if component.index() < 3 {
+                            *target *= l;
+                        }
+                    }
+                    NonlinearControl::ArcLength { psi, step_length, initial_step_length, min_step_length, .. } => {
+                        *psi *= l / force_factor;
+                        *step_length *= l;
+                        if let Some(s) = initial_step_length {
+                            *s *= l;
+                        }
+                        *min_step_length *= l;
+                    }
+                    NonlinearControl::Load => {}
+                },
+                _ => {}
             }
         }
         for s in &mut m.sections {
@@ -828,6 +1372,43 @@ impl Model {
                     fiber.z *= l;
                 }
             }
+            if let Some(plastic) = &mut s.plastic {
+                plastic.yield_stress *= u.factor(Dim::STRESS);
+                plastic.z22 *= u.factor(Dim::SECTION_MODULUS);
+                plastic.z33 *= u.factor(Dim::SECTION_MODULUS);
+            }
+        }
+        for link in &mut m.links {
+            for component in &mut link.components {
+                let rotational = component.component.index() >= 3;
+                let stiff_dim = if rotational { Dim::MOMENT } else { Dim::FORCE_PER_LENGTH };
+                let yield_dim = if rotational { Dim::MOMENT } else { Dim::FORCE };
+                match &mut component.law {
+                    LinkLaw::Elastic { stiffness } => *stiffness *= u.factor(stiff_dim),
+                    LinkLaw::Gap { stiffness, gap } | LinkLaw::Hook { stiffness, gap } => {
+                        *stiffness *= u.factor(stiff_dim);
+                        if !rotational {
+                            *gap *= l;
+                        }
+                    }
+                    LinkLaw::Bilinear { stiffness, yield_force, .. } => {
+                        *stiffness *= u.factor(stiff_dim);
+                        *yield_force *= u.factor(yield_dim);
+                    }
+                }
+            }
+        }
+        for cable in &mut m.cables {
+            cable.area *= u.factor(Dim::AREA);
+            if let Some(t) = &mut cable.initial_tension {
+                *t *= u.factor(Dim::FORCE);
+            }
+            if let Some(sag) = &mut cable.sag {
+                *sag *= l;
+            }
+        }
+        for tendon in &mut m.tendons {
+            tendon.force *= u.factor(Dim::FORCE);
         }
         for s in &mut m.area_sections {
             s.thickness *= l;

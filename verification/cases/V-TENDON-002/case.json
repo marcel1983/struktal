@@ -1,0 +1,75 @@
+{
+  "case_id": "V-TENDON-002",
+  "title": "Bent prestressing tendon: anchor forces and deviator force at the interior joint",
+  "feature_ids": [
+    "F05-002"
+  ],
+  "model": "model.json",
+  "model_sha256": "b3568abedbf65072d4ccb6dfee39af66d70bea48d8675a624d820de0e46df35a",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Polyline tendon tension T: anchor forces +T along each end segment, interior deviator force T(e_prev + e_next), all opposed by support reactions",
+    "derivation": [
+      "A(0,0,0), B(3,0,0), C(6,3,0); e_AB = (1, 0, 0), e_BC = (0.707106781187, 0.707106781187, 0)",
+      "loads on structure: A (1000.0, 0.0, 0.0), B (-292.89321881345245, 707.1067811865476, 0.0), C (-707.1067811865476, -707.1067811865476, -0.0) (N); reactions are minus those loads",
+      "the three forces sum to zero and their moment about A is zero"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "A",
+      "component": "FX",
+      "value": -1000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "A",
+      "component": "FY",
+      "value": -0.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "B",
+      "component": "FX",
+      "value": 292.89321881345245,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "B",
+      "component": "FY",
+      "value": -707.1067811865476,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "C",
+      "component": "FX",
+      "value": 707.1067811865476,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "C",
+      "component": "FY",
+      "value": 707.1067811865476,
+      "unit": "N"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

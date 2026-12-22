@@ -1,0 +1,70 @@
+{
+  "case_id": "V-BUCK-001",
+  "title": "Linearized buckling of a fixed-free column: weak and strong axis Euler loads",
+  "feature_ids": [
+    "F08-006",
+    "F08-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "11df3c130ecf68d71b473b984cff04139071611287480adf311f3e14e9de732a",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Euler buckling of a fixed-free column: P_cr = pi^2 EI/(4 L^2); two bending planes with I33 and I22",
+    "derivation": [
+      "the linear static reference state gives uniform axial compression P_ref in the column",
+      "the critical load factors are P_cr/P_ref for weak (I33) and strong (I22) bending planes",
+      "P_cr,weak/P_ref = 1.97392088022, P_cr,strong/P_ref = 7.89568352087",
+      "reference linear static tip shortening UZ = -P_ref L/(E A), base reaction FZ = P_ref"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "buckling_load_factor",
+      "case": "BUCK",
+      "entity": "1",
+      "component": "",
+      "value": 1.9739208802178716,
+      "unit": "1"
+    },
+    {
+      "result": "buckling_load_factor",
+      "case": "BUCK",
+      "entity": "2",
+      "component": "",
+      "value": 7.895683520871486,
+      "unit": "1"
+    },
+    {
+      "result": "joint_displacement",
+      "case": "BUCK",
+      "entity": "T",
+      "component": "UZ",
+      "value": -0.0025,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "BUCK",
+      "entity": "A",
+      "component": "FZ",
+      "value": 1000000.0,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "BUCK",
+      "entity": "COL",
+      "component": "P",
+      "value": -1000000.0,
+      "unit": "N",
+      "rel": 0.5
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "case_id": "V-TH-001",
+  "title": "Modal history of a 1-DOF spring-mass oscillator under a step load against the closed form",
+  "feature_ids": [
+    "F11-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "91ac48b7f87e92a26d42bbb8bef206c916b81fd308ad76e6db9dfb65a84a43b1",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "time-history-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Undamped 1-DOF step response u = F/k (1 - cos(w t)), v = F/k w sin(w t), a = F/m cos(w t)",
+    "derivation": [
+      "m = 1000.0 kg, k = m (2 pi)^2 = 39478.4176044 N/m, w = 2 pi rad/s, F = 1000.0 N; a modal history with one mode and Newmark average acceleration at dt = 0.01 s",
+      "the expected values are the continuous closed form; the time-history tolerance bounds the O(dt^2) Newmark discretization error at the sampled steps"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "history_displacement",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.006865304868467509,
+      "unit": "m",
+      "step": 12
+    },
+    {
+      "result": "history_velocity",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.1089490556878021,
+      "unit": "m/s",
+      "step": 12
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.7289686274214116,
+      "unit": "m/s^2",
+      "step": 12
+    },
+    {
+      "result": "history_displacement",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.025330295910584444,
+      "unit": "m",
+      "step": 25
+    },
+    {
+      "result": "history_velocity",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.15915494309189535,
+      "unit": "m/s",
+      "step": 25
+    },
+    {
+      "result": "history_displacement",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.04267007666849233,
+      "unit": "m",
+      "step": 37
+    },
+    {
+      "result": "history_velocity",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.1160189604130318,
+      "unit": "m/s",
+      "step": 37
+    },
+    {
+      "result": "history_acceleration",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.6845471059286887,
+      "unit": "m/s^2",
+      "step": 37
+    },
+    {
+      "result": "joint_displacement",
+      "case": "MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.050660591821168895,
+      "unit": "m"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

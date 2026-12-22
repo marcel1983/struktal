@@ -1,0 +1,126 @@
+{
+  "case_id": "V-TH-006",
+  "title": "Nonlinear direct history: elastic-perfectly plastic fiber bar under a step load",
+  "feature_ids": [
+    "F11-003",
+    "F12-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "424ddf608e1c78178aa7066b5c2c1339f0a4835959af1ab2c87a6b015f8720ac",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "time-history-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "1-DOF elastic-perfectly plastic fiber bar under a step force F > Fy: elastic oscillator until yield, then constant acceleration (F - Fy)/m",
+    "derivation": [
+      "E = 200000000000 Pa, A = 0.001 m^2, L = 2.0 m, k = EA/L = 100000000 N/m, m = 1000.0 kg, fy = 250000000 Pa, Fy = fy A = 250000 N, F = 375000 N",
+      "yield displacement uy = Fy/k = 0.0025 m; w = sqrt(k/m) = 316.227766017 rad/s; t1 = acos(1 - Fy/F)/w = 0.00389263546603 s; v1 = w sqrt((F/k)^2 - (F/k - uy)^2) = 1.11803398875 m/s",
+      "t <= t1: elastic step response; t > t1: u = uy + v1 (t-t1) + 0.5 (F-Fy)/m (t-t1)^2, v = v1 + (F-Fy)/m (t-t1), a = (F-Fy)/m = 125 m/s^2",
+      "Newmark average acceleration at dt = 1e-4 s with Newton residual tolerance 1e-10; final bar force is Fy = 250 kN, so the fixed-end reaction is -Fy"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "history_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.001564673959866657,
+      "unit": "m",
+      "step": 30
+    },
+    {
+      "result": "history_velocity",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.9636830442793484,
+      "unit": "m/s",
+      "step": 30
+    },
+    {
+      "result": "history_acceleration",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 218.5326040133343,
+      "unit": "m/s^2",
+      "step": 30
+    },
+    {
+      "result": "history_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.003202109922359252,
+      "unit": "m",
+      "step": 45
+    },
+    {
+      "result": "history_velocity",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 1.193954555496068,
+      "unit": "m/s",
+      "step": 45
+    },
+    {
+      "result": "history_acceleration",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 125.0,
+      "unit": "m/s^2",
+      "step": 45
+    },
+    {
+      "result": "history_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.005133666755603354,
+      "unit": "m",
+      "step": 60
+    },
+    {
+      "result": "history_velocity",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 1.381454555496068,
+      "unit": "m/s",
+      "step": 60
+    },
+    {
+      "result": "history_acceleration",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 125.0,
+      "unit": "m/s^2",
+      "step": 60
+    },
+    {
+      "result": "joint_displacement",
+      "case": "NL",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.005133666755603354,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "NL",
+      "entity": "1",
+      "component": "FX",
+      "value": -250000.0,
+      "unit": "N"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

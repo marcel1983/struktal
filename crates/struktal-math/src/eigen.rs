@@ -34,6 +34,9 @@ pub enum EigenError {
     NoMass,
     /// M-orthonormalization broke down: too few DOF with mass for the subspace.
     RankDeficient,
+    /// The geometric stiffness has no positive eigenvalue under the reference
+    /// load (no compressive buckling mode).
+    NoBuckling,
 }
 
 impl std::fmt::Display for EigenError {
@@ -41,6 +44,10 @@ impl std::fmt::Display for EigenError {
         match self {
             EigenError::NoMass => write!(f, "no mass on any free degree of freedom"),
             EigenError::RankDeficient => write!(f, "too few degrees of freedom with mass for this subspace"),
+            EigenError::NoBuckling => write!(
+                f,
+                "no positive buckling eigenvalue: the reference load produces no compressive geometric stiffness"
+            ),
         }
     }
 }
@@ -250,6 +257,238 @@ pub fn subspace_iteration(
     Ok(Modes { values, vectors: x, residuals, iterations, converged, missed_mode_probe })
 }
 
+/// Critical buckling modes of the symmetric generalized problem
+/// `K φ = λ G φ`, where K is symmetrically positive definite and `G` is the
+/// initial-stress (geometric) matrix, positive on compressive modes. `λ` is
+/// returned positive and increasing. OOFEM `LinearStability` assembles the same
+/// problem as `K y = w K_sigma y` with `K_sigma = -InitialStressMatrix`.
+#[derive(Debug, Clone)]
+pub struct BucklingModes {
+    /// Positive critical load factors λ, increasing.
+    pub values: Vec<f64>,
+    /// K-orthonormal buckling vectors in reduced numbering.
+    pub vectors: Vec<Vec<f64>>,
+    /// ‖K φ − λ G φ‖ / ‖K φ‖ per mode.
+    pub residuals: Vec<f64>,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// K-orthonormalizes vectors in place, dropping dependent or zero directions.
+fn orthonormalize_k(vectors: Vec<Vec<f64>>, k: &Csc) -> Vec<Vec<f64>> {
+    let mut basis: Vec<Vec<f64>> = Vec::new();
+    let mut kbasis: Vec<Vec<f64>> = Vec::new();
+    for mut v in vectors {
+        let orig = v.clone();
+        let orig_kv = k.mul_vec(&orig);
+        let orig_n2 = dot(&orig, &orig_kv);
+        if !orig_n2.is_finite() || orig_n2 <= 0.0 {
+            continue;
+        }
+        for _ in 0..2 {
+            for (b, kb) in basis.iter().zip(&kbasis) {
+                let d = dot(&v, kb);
+                if d != 0.0 {
+                    for (vi, bi) in v.iter_mut().zip(b) {
+                        *vi -= d * bi;
+                    }
+                }
+            }
+        }
+        let mut kv = k.mul_vec(&v);
+        let n2 = dot(&v, &kv);
+        if !n2.is_finite() || n2 <= 0.0 || n2 <= 1e-24 * orig_n2 {
+            continue;
+        }
+        let inv = 1.0 / n2.sqrt();
+        for (vi, kvi) in v.iter_mut().zip(kv.iter_mut()) {
+            *vi *= inv;
+            *kvi *= inv;
+        }
+        basis.push(v);
+        kbasis.push(kv);
+    }
+    basis
+}
+
+/// Deterministic start vectors for the buckling inverse iteration: random
+/// directions biased by the diagonal ratio of geometric to elastic stiffness.
+fn buckling_start_vectors(n: usize, q: usize, kd: &[f64], gd: &[f64]) -> Vec<Vec<f64>> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    };
+    let mut order: Vec<usize> = (0..n).filter(|&i| kd[i] > 0.0).collect();
+    order.sort_by(|&a, &b| {
+        (gd[b].abs() / kd[b].max(f64::MIN_POSITIVE))
+            .total_cmp(&(gd[a].abs() / kd[a].max(f64::MIN_POSITIVE)))
+            .then(a.cmp(&b))
+    });
+    let mut out = Vec::with_capacity(q);
+    for seed in 0..q {
+        let mut v: Vec<f64> = (0..n).map(|i| if kd[i] > 0.0 { next() } else { 0.0 }).collect();
+        if !order.is_empty() {
+            let i = order[seed % order.len()];
+            v[i] += 1.0;
+            let first = order[0];
+            v[first] += 0.25;
+        } else if n > 0 {
+            v[seed % n] += 1.0;
+        }
+        out.push(v);
+    }
+    out
+}
+
+/// Subspace iteration for `K φ = λ G φ` with K SPD and G symmetric. The
+/// operator `K⁻¹ G` is self-adjoint in the K inner product; its largest
+/// positive eigenvalues `μ = 1/λ` give the smallest positive critical load
+/// factors. Zero and negative eigenvalues correspond to modes without
+/// compressive geometric stiffness (e.g. tension or axial modes) and are
+/// reported only by their absence.
+pub fn buckling_modes(
+    factor: &Factor,
+    k: &Csc,
+    g: &Csc,
+    modes: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Result<BucklingModes, EigenError> {
+    let n = k.n;
+    if n == 0 || modes == 0 {
+        return Err(EigenError::NoBuckling);
+    }
+    if g.values.iter().all(|v| *v == 0.0) {
+        return Err(EigenError::NoBuckling);
+    }
+    let p = modes.min(n);
+    let q = (2 * p + 4).min(n);
+    let kd = k.diagonal();
+    let gd = g.diagonal();
+    let mut x = orthonormalize_k(buckling_start_vectors(n, q, &kd, &gd), k);
+    if x.is_empty() {
+        return Err(EigenError::NoBuckling);
+    }
+    let mut prev_positive: Option<Vec<f64>> = None;
+    let mut last_worst = f64::INFINITY;
+    let mut iterations = 0;
+    let mut converged = false;
+    let mut last_positive: Vec<f64> = Vec::new();
+    let mut last_x: Vec<Vec<f64>> = Vec::new();
+    for it in 1..=max_iter {
+        iterations = it;
+        let z: Vec<Vec<f64>> = x.iter().map(|v| factor.solve(&g.mul_vec(v))).collect();
+        let v = orthonormalize_k(z, k);
+        if v.is_empty() {
+            return Err(EigenError::NoBuckling);
+        }
+        let gv: Vec<Vec<f64>> = v.iter().map(|vi| g.mul_vec(vi)).collect();
+        let m = v.len();
+        let mut br = vec![vec![0.0; m]; m];
+        for i in 0..m {
+            for j in 0..=i {
+                let a = dot(&v[i], &gv[j]);
+                br[i][j] = a;
+                br[j][i] = a;
+            }
+        }
+        let (mu_raw, qmat) = jacobi(br);
+        let mut order: Vec<usize> = (0..m).collect();
+        // Largest positive μ = smallest positive λ first; zero and negative
+        // eigenvalues follow in descending order.
+        order.sort_by(|&a, &b| mu_raw[b].total_cmp(&mu_raw[a]).then(a.cmp(&b)));
+        let new_x: Vec<Vec<f64>> = order
+            .iter()
+            .map(|&col| {
+                let mut out = vec![0.0; n];
+                for (i, vi) in v.iter().enumerate() {
+                    let c = qmat[i][col];
+                    if c != 0.0 {
+                        for (o, b) in out.iter_mut().zip(vi) {
+                            *o += c * b;
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let mu_sorted: Vec<f64> = order.iter().map(|&c| mu_raw[c]).collect();
+        let scale = mu_sorted.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if scale == 0.0 || !scale.is_finite() {
+            return Err(EigenError::NoBuckling);
+        }
+        let positive: Vec<f64> = mu_sorted.iter().copied().filter(|m| m.is_finite() && *m > 1e-12 * scale).collect();
+        if positive.is_empty()
+            && let Some(prev) = &prev_positive
+            && prev.is_empty()
+            && it >= 2
+        {
+            return Err(EigenError::NoBuckling);
+        }
+        let mut stop = false;
+        if let Some(prev) = &prev_positive {
+            let take = positive.len().min(p);
+            let prev_take = prev.len().min(p);
+            let stable_count = if positive.len() >= p && prev.len() >= p { true } else { positive.len() == prev.len() };
+            if stable_count && take > 0 && take == prev_take {
+                let change = (0..take)
+                    .map(|i| (positive[i] - prev[i]).abs() / positive[i].abs().max(f64::MIN_POSITIVE))
+                    .fold(0.0_f64, f64::max);
+                if change <= tol {
+                    let mut worst = 0.0_f64;
+                    for (i, &mu) in positive.iter().take(take).enumerate() {
+                        let lambda = 1.0 / mu;
+                        let xv = &new_x[i];
+                        let kx = k.mul_vec(xv);
+                        let gx = g.mul_vec(xv);
+                        let num = (0..n).map(|j| (kx[j] - lambda * gx[j]).powi(2)).sum::<f64>().sqrt();
+                        let den = dot(&kx, &kx).sqrt().max(f64::MIN_POSITIVE);
+                        worst = worst.max(num / den);
+                    }
+                    if worst <= RESIDUAL_GOAL || worst >= last_worst {
+                        converged = true;
+                        stop = true;
+                    }
+                    last_worst = worst;
+                }
+            }
+        }
+        last_positive = positive;
+        last_x = new_x;
+        x = last_x.clone();
+        if stop {
+            break;
+        }
+        prev_positive = Some(last_positive.clone());
+    }
+    let count = last_positive.len().min(p);
+    if count == 0 {
+        return Err(EigenError::NoBuckling);
+    }
+    let values: Vec<f64> = last_positive[..count].iter().map(|mu| 1.0 / mu).collect();
+    let vectors: Vec<Vec<f64>> = last_x[..count].to_vec();
+    let residuals: Vec<f64> = vectors
+        .iter()
+        .zip(&values)
+        .map(|(xv, &lambda)| {
+            let kx = k.mul_vec(xv);
+            let gx = g.mul_vec(xv);
+            let num = (0..n).map(|j| (kx[j] - lambda * gx[j]).powi(2)).sum::<f64>().sqrt();
+            let den = dot(&kx, &kx).sqrt().max(f64::MIN_POSITIVE);
+            num / den
+        })
+        .collect();
+    if !converged {
+        // The last iterate is still returned so the caller can report its
+        // residual and iteration count; convergence is the caller's decision.
+        iterations = max_iter;
+    }
+    Ok(BucklingModes { values, vectors, residuals, iterations, converged })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +577,43 @@ mod tests {
             let (x, y) = (vectors[0][c], vectors[1][c]);
             assert!((2.0 * x + y - values[c] * x).abs() < 1e-13);
         }
+    }
+
+    #[test]
+    fn buckling_solves_the_generalized_problem_on_both_backends() {
+        let mut kt = TripletBuilder::new(2).expect("n");
+        kt.add(0, 0, 2.0).expect("add");
+        kt.add(1, 1, 3.0).expect("add");
+        let k = kt.to_csc();
+        let mut gt = TripletBuilder::new(2).expect("n");
+        gt.add(0, 0, 1.0).expect("add");
+        gt.add(1, 1, 0.5).expect("add");
+        let g = gt.to_csc();
+        for backend in Backend::all() {
+            let f = factorize(backend, &k, MatrixClass::Spd, 1 << 30).expect("factor");
+            let r = buckling_modes(&f, &k, &g, 2, 1e-13, 100).expect("buckling");
+            assert!(r.converged, "{backend:?}: {} iterations", r.iterations);
+            assert!((r.values[0] - 2.0).abs() < 1e-10, "{backend:?}: {:?}", r.values);
+            assert!((r.values[1] - 6.0).abs() < 1e-10, "{backend:?}: {:?}", r.values);
+            assert!(r.residuals.iter().all(|x| *x < 1e-8), "{backend:?}: {:?}", r.residuals);
+        }
+    }
+
+    #[test]
+    fn buckling_requires_compressive_geometric_stiffness() {
+        let mut kt = TripletBuilder::new(2).expect("n");
+        kt.add(0, 0, 2.0).expect("add");
+        kt.add(1, 1, 3.0).expect("add");
+        let k = kt.to_csc();
+        let mut gt = TripletBuilder::new(2).expect("n");
+        gt.add(0, 0, 0.0).expect("add");
+        let zero = gt.to_csc();
+        let mut neg = TripletBuilder::new(2).expect("n");
+        neg.add(0, 0, -1.0).expect("add");
+        neg.add(1, 1, -0.5).expect("add");
+        let neg = neg.to_csc();
+        let f = factorize(Backend::Skyline, &k, MatrixClass::Spd, 1 << 30).expect("factor");
+        assert_eq!(buckling_modes(&f, &k, &zero, 1, 1e-12, 20).err(), Some(EigenError::NoBuckling));
+        assert_eq!(buckling_modes(&f, &k, &neg, 1, 1e-12, 20).err(), Some(EigenError::NoBuckling));
     }
 }

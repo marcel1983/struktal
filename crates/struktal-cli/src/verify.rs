@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use struktal_analysis::{
     CaseResult, Completion, PhysicalStatus, RunResult, results::AREA_AXISYM_COMPONENTS, results::AREA_COMPONENTS,
-    results::COMPONENTS, results::REACTION_COMPONENTS, results::STATION_COMPONENTS,
+    results::COMPONENTS, results::LINK_FORCE_COMPONENTS, results::LINK_RELATIVE_COMPONENTS,
+    results::REACTION_COMPONENTS, results::STATION_COMPONENTS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +64,9 @@ pub struct Expected {
     /// In envelope results: "max" or "min".
     #[serde(default)]
     pub bound: Option<String>,
+    /// Time-history sample index (0 is t = 0, steps is the final time).
+    #[serde(default)]
+    pub step: Option<u32>,
     /// In envelope results: the term that must govern.
     #[serde(default)]
     pub governing: Option<String>,
@@ -160,7 +164,72 @@ fn lookup(r: &RunResult, e: &Expected) -> Result<f64, String> {
                 .ok_or_else(|| format!("no station at rel {rel}"))?;
             Ok(st.actions[comp(&STATION_COMPONENTS)?])
         }
+        "link_relative" | "link_force" => {
+            let l = c
+                .links
+                .iter()
+                .find(|l| l.link == e.entity)
+                .ok_or_else(|| format!("link '{}' not in results", e.entity))?;
+            if e.result == "link_relative" {
+                Ok(l.relative[comp(&LINK_RELATIVE_COMPONENTS)?])
+            } else {
+                Ok(l.force[comp(&LINK_FORCE_COMPONENTS)?])
+            }
+        }
+        "cable_force" => c
+            .cables
+            .iter()
+            .find(|cb| cb.cable == e.entity)
+            .map(|cb| cb.force)
+            .ok_or_else(|| format!("cable '{}' not in results", e.entity)),
+        "history_displacement" | "history_velocity" | "history_acceleration" => {
+            let h = c.history.as_ref().ok_or_else(|| "case has no time-history result".to_string())?;
+            let joint = h
+                .joints
+                .iter()
+                .find(|j| j.joint == e.entity)
+                .ok_or_else(|| format!("joint '{}' not in history", e.entity))?;
+            let step = e.step.ok_or_else(|| format!("{} needs 'step'", e.result))? as usize;
+            let series = match e.result.as_str() {
+                "history_displacement" => &joint.displacement,
+                "history_velocity" => &joint.velocity,
+                _ => &joint.acceleration,
+            };
+            let row = series
+                .get(step)
+                .ok_or_else(|| format!("step {step} out of range 0..={}", series.len().saturating_sub(1)))?;
+            Ok(row[comp(&COMPONENTS)?])
+        }
         "external_work" => c.checks.as_ref().map(|k| k.external_work).ok_or_else(|| "no checks in case".into()),
+        "pushover_load_factor" => {
+            c.pushover.as_ref().map(|p| p.load_factor).ok_or_else(|| "case has no pushover result".into())
+        }
+        "pushover_push_steps" => {
+            c.pushover.as_ref().map(|p| p.push_steps).ok_or_else(|| "case has no pushover result".into())
+        }
+        "pushover_active_hinges" => {
+            c.pushover.as_ref().map(|p| p.active_hinges as f64).ok_or_else(|| "case has no pushover result".into())
+        }
+        "pushover_stiffness_ratio" => {
+            let p = c.pushover.as_ref().ok_or_else(|| "case has no pushover result".to_string())?;
+            p.stiffness_ratio.ok_or_else(|| "pushover result has no stiffness ratio".into())
+        }
+        "nonlinear_load_factor" => {
+            c.nonlinear.as_ref().map(|n| n.load_factor).ok_or_else(|| "case has no nonlinear result".into())
+        }
+        "nonlinear_controlled_displacement" => {
+            let n = c.nonlinear.as_ref().ok_or_else(|| "case has no nonlinear result".to_string())?;
+            n.controlled_displacement.ok_or_else(|| "nonlinear result has no controlled displacement".into())
+        }
+        "nonlinear_final_step_length" => {
+            let n = c.nonlinear.as_ref().ok_or_else(|| "case has no nonlinear result".to_string())?;
+            n.final_step_length.ok_or_else(|| "nonlinear result has no final step length".into())
+        }
+        "buckling_load_factor" => {
+            let b = c.buckling.as_ref().ok_or("case has no buckling result")?;
+            let n: usize = e.entity.parse().map_err(|_| format!("mode number, got '{}'", e.entity))?;
+            b.modes.get(n.wrapping_sub(1)).map(|m| m.load_factor).ok_or_else(|| format!("no buckling mode {n}"))
+        }
         "modal_period" | "modal_mass_ratio" => {
             let modal = c.modal.as_ref().ok_or("case has no modes")?;
             let n: usize = e.entity.parse().map_err(|_| format!("mode number, got '{}'", e.entity))?;
@@ -312,12 +381,13 @@ pub fn compare(cf: &CaseFile, tol: &ToleranceSet, r: &RunResult, actual_hash: &s
 
     for e in &cf.expected {
         let what = format!(
-            "{} {} {} {}{}",
+            "{} {} {} {}{}{}",
             e.case,
             e.result,
             e.entity,
             e.component,
-            e.rel.map(|r| format!(" @rel {r}")).unwrap_or_default()
+            e.rel.map(|r| format!(" @rel {r}")).unwrap_or_default(),
+            e.step.map(|s| format!(" @step {s}")).unwrap_or_default()
         );
         let row = match (lookup(r, e), tol.atol.get(&e.unit)) {
             (Err(msg), _) => CheckRow {

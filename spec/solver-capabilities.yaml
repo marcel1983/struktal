@@ -1,22 +1,22 @@
 # Capacidades reales de cada backend (guía §6). Generado a mano; la fuente de
-# verdad ejecutable es `struktal capabilities`.
+# verdad ejecutable es `struktal capabilities`. Decisión 0046.
 default_backend: faer-sparse-ldlt   # decisión 0005
 backends:
   - name: faer-sparse-ldlt
     version: faer 0.24.4 (fijada)
     pure_rust: true
-    matrix_classes: [spd]
-    unsupported: [symmetric_indefinite, general_unsymmetric, complex]
-    pivoting: none (LDLT)
-    ordering: AMD (faer)
-    scaling: symmetric diagonal 1/sqrt(a_ii)
-    singularity: regularización dinámica de faer (eps 1e-10, delta centinela 1e30); pivotes nulos y negativos leídos de D
+    matrix_classes: [spd, symmetric_indefinite, general_unsymmetric]
+    unsupported: [complex]
+    pivoting: none (LDLT, SPD); partial row pivoting (sparse LU, indefinidas/no simétricas)
+    ordering: AMD (LDLT); COLAMD (LU)
+    scaling: diagonal simétrico 1/sqrt(a_ii) (LDLT); equilibrado de filas 1/max|a_ij| (LU)
+    singularity: SPD: regularización dinámica de faer (eps 1e-10, delta centinela 1e30), pivotes nulos y negativos leídos de D; LU: pivote nulo/no finito o sonda determinista con residuo escalado > 1e-8 (sin índice de pivote)
     nullity_count: pivotes NO revelan el rango (0005); nulidad vía struktal_math::nullspace con cotas verificadas (0006)
     psd_regularized_mode: true (signs=+1, eps 1e-8, delta 1e30)
-    inertia: signos de D; exacta solo sin pivotes nulos
+    inertia: SPD: signos de D, exacta solo sin pivotes nulos; LU: no calculada (0/0/0, exact=false)
     multiple_rhs: true
     symbolic_reuse: posible en faer, no usado aún
-    memory_estimate_before_factorization: true
+    memory_estimate_before_factorization: true (LDLT: tamaño simbólico; LU: cota conservadora 12 n² + 64(n+1) bytes)
     index_types: {csc: u32}
     threads: 1 (Par::Seq)
     determinism: resultados idénticos bit a bit entre ejecuciones (medido)
@@ -24,21 +24,21 @@ backends:
   - name: skyline-ldlt
     version: 0.1.0
     pure_rust: true
-    matrix_classes: [spd]
-    unsupported: [symmetric_indefinite, general_unsymmetric, complex]   # -> unsupported_backend
-    pivoting: none
-    ordering: reverse_cuthill_mckee
-    scaling: symmetric diagonal 1/sqrt(a_ii)
-    singularity: pivotes escalados |d| <= 1e-10; DOF identificados
+    matrix_classes: [spd, symmetric_indefinite, general_unsymmetric]
+    unsupported: [complex]   # -> unsupported_backend
+    pivoting: none (LDLT de perfil, SPD); partial row pivoting (LU denso de referencia, indefinidas/no simétricas)
+    ordering: reverse_cuthill_mckee (LDLT); orden denso de filas (LU de referencia)
+    scaling: diagonal simétrico 1/sqrt(a_ii) (LDLT); equilibrado de filas 1/max|a_ij| (LU de referencia)
+    singularity: pivotes escalados |d| <= 1e-10; LU de referencia con pivotes equilibrados |p| <= 1e-10
     nullity_count: pivotes NO revelan el rango (0005); nulidad vía struktal_math::nullspace (0006)
     psd_regularized_mode: true
-    inertia: exacta solo sin pivotes nulos (Sylvester)
+    inertia: exacta solo sin pivotes nulos (Sylvester) en SPD; LU de referencia sin inercia exacta (exact=false)
     multiple_rhs: true (una factorización por modelo)
     symbolic_reuse: false
-    memory_estimate_before_factorization: true   # rechaza si excede --memory-budget-mib
+    memory_estimate_before_factorization: true   # SPD: perfil; LU de referencia: n² denso; rechaza si excede --memory-budget-mib
     index_types: {csc_rows: u32, profile: usize}
     threads: 1
     measured_limits: docs/benchmarks.md
 candidates_pending_evaluation:
-  - MUMPS (FFI opcional, indefinidas con pivoteo, inercia) [S11] — necesario para F08-004
+  - MUMPS (FFI opcional, indefinidas con pivoteo e inercia exacta) — mejora futura de rendimiento/inercia; F08-004 ya se cubre con faer LU (decisión 0046)
   - faer LBLT intranodal: descartado como solver indefinido general (pivoteo solo dentro del supernodo)

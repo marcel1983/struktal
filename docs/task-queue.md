@@ -1,6 +1,6 @@
 # Cola de tareas del plan OpenSees
 
-Estado de la integración (2026-12-19): `main`, el PR #8 y el PR #10 integrados en el esquema v14; 81/81 casos de verificación con ambos backends y 255 pruebas.
+Estado de la integración (2026-12-21): esquema v21; 103/103 casos de verificación con ambos backends y 315 pruebas. Tareas 5, 6, 7, 8, 9, 10 y 11 completadas (decisiones 0045–0051); siguiente: tarea 12.
 
 Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (modelo/validación, cálculo, prueba independiente, comparación externa si aplica, documentación y comprobaciones locales), pasarla a `hecho` en este archivo y en `docs/agent-state.md`, actualizar el PR y repetir con la siguiente. No se abre un PR nuevo apilado sobre otro: se sigue en la rama/PR activos hasta que se integren.
 
@@ -13,13 +13,13 @@ Bucle de trabajo: tomar la primera tarea `pendiente`, implementarla completa (mo
 | 4b | Secciones con I33/I22/J nulos (pórticos 2D) y guarda de cargas de vano sin rigidez | F0/F2 | Propia, decisión 0033 | Hecho |
 | 4c | Mallado de áreas, láminas laminadas, áreas planas/axisimétricas y núcleo de sólido (T-001..T-005 de la cola por familias) | F0/F6 | Decisiones 0038–0041 y 0035–0037 | Hecho |
 | 4d | Barras solo carga, sismo automático con W de nudos libres y excentricidad por diafragmas; contraste con 4 archivos reales | F0 | Decisiones 0042–0044 | Hecho |
-| 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Pendiente (siguiente) |
-| 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Pendiente |
-| 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Pendiente |
-| 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Pendiente |
-| 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Pendiente |
-| 10 | Enlaces no lineales, cables y tendones (F04-007, F12-003, F05-001/002) | F3 | OpenSees `zeroLength`/`twoNodeLink`; OOFEM | Pendiente |
-| 11 | Historia temporal lineal y no lineal (F11-001..004) | F5 | OOFEM `nlineardynamic.C`, `diidynamic.C` | Pendiente |
+| 5 | Rótulas plásticas concentradas y pushover adaptativo | F2/F3 | PyNiteFEA `Analysis._pushover_step`, `Section.SteelSection`, `Member3D.km` | Hecho (decisión 0045) |
+| 6 | Control por desplazamiento y longitud de arco; backend indefinido/no simétrico | F1 | OOFEM `nlinearstatic.C`/`nrsolver`/`calmls` | Hecho (decisión 0046) |
+| 7 | Pandeo lineal (F08-006) | F4 | OOFEM `linearstability.C` | Hecho (decisión 0047) |
+| 8 | Grandes desplazamientos corotacionales y P-Delta con fibras (F12-004) | F4 | OOFEM `libeam3dnl.C`; OpenSees Corotational | Hecho (decisión 0048) |
+| 9 | Materiales de hormigón, histéresis y daño (F12-001) | F2 | OOFEM `ConcreteMaterials/`, `mazarsmodel.C` | Hecho (decisión 0049) |
+| 10 | Enlaces no lineales, cables y tendones (F04-007, F12-003, F05-001/002) | F3 | OpenSees `zeroLength`/`twoNodeLink`; OOFEM | Hecho (decisión 0050; parcial en amortiguadores viscosos) |
+| 11 | Historia temporal lineal y no lineal (F11-001..004) | F5 | OOFEM `nlineardynamic.C`, `diidynamic.C`; OpenSees `Transient`/`Newmark`/`HHT` como oráculo | Hecho (decisión 0051; V-TH-001..006; multi-apoyo `n/a` en OpenSees) |
 | 12 | Láminas por capas y sólidos no lineales (F03-004..007) | F6 | OOFEM `Shells/mitc4.C`, `shell7base.C` | Pendiente |
 | 13 | Construcción por etapas, fluencia, retracción y pretensado (F13-001..003) | F7 | OOFEM | Pendiente |
 | 14 | Brechas lineales: cargas proyectadas, temperatura, ejes locales de nudo, I23, links lineales (I22/J nulas ya hechas, decisión 0033) | F0 | Propia | Pendiente |
@@ -49,7 +49,7 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 | F08 análisis lineal | 3 | T-035 … T-038 |
 | F09 Ritz | 1 | T-039 … T-040 |
 | F10 sismo | 3 | T-041 … T-045 |
-| F11 historia | 4 | T-046 … T-053 |
+| F11 historia | 0 | T-046 … T-053 (T-051 pendiente) |
 | F12 no lineal | 5 | T-054 … T-062 |
 | F13 etapas | 3 | T-063 … T-066 |
 | F14 estado estacionario | 5 | T-067 … T-072 |
@@ -82,16 +82,16 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 - [ ] **T-013** F04-004 — Puntos cardinales y zonas rígidas por factor. *Criterio*: reacción y desplazamiento de una viga con zona rígida contra la teoría. *Depende de*: —
 - [ ] **T-014** F04-005 — Restricciones locales (por excentricidad y dirección). *Criterio*: caso con apoyo inclinado. *Depende de*: —
 - [ ] **T-015** F04-005 — Weld (soldadura rígida entre nudos). *Criterio*: dos barras con weld y su equivalente. *Depende de*: —
-- [ ] **T-016** F04-007 — Links lineales (rigidez axial, de cortante y rotacional). *Criterio*: dos nudos con link y su resorte equivalente. *Depende de*: —
+- [x] **T-016** F04-007 — Links lineales (rigidez axial, de cortante y rotacional). *Criterio*: dos nudos con link y su resorte equivalente. *Cumplido*: `links[]` con componentes globales `Elastic` (V-LINK-001, OpenSees `zeroLength` match), `Gap`, `Hook` y `Bilinear` (decisión 0050). *Depende de*: —
 - [ ] **T-017** F04-008 — Ejes locales de nudo. *Criterio*: cargas y resultados en los ejes del nudo. *Depende de*: —
 - [ ] **T-018** F04 — Casos de verificación de todo lo anterior. *Criterio*: `verification/cases/` con dos backends. *Depende de*: T-013 … T-017
 
 ## F05 — Cables y tendones
 
-- [ ] **T-019** F05-001 — Núcleo y elemento de cable (geometría por tensión/flecha). *Criterio*: *patch test* y modos rígidos. *Depende de*: —
-- [ ] **T-020** F05-001 — Cargas equivalentes del cable y caso (catenaria o parábola, declarando la aproximación). *Criterio*: reacción en los apoyos. *Depende de*: T-019
-- [ ] **T-021** F05-002 — Tendones: geometría, anclajes y cargas equivalentes. *Criterio*: par de fuerzas en los anclajes. *Depende de*: —
-- [ ] **T-022** F05 — Casos de cable y tendón. *Criterio*: `verification/cases/` con dos backends. *Depende de*: T-020, T-021
+- [x] **T-019** F05-001 — Núcleo y elemento de cable (geometría por tensión/flecha). *Criterio*: *patch test* y modos rígidos. *Cumplido*: `cable.rs` con rigidez axial `EA/L`, transversal `T0/L` y `T0` de `initial_tension` o sag parabólica; pruebas de patch test, traslación rígida y rigidez transversal (decisión 0050). *Depende de*: —
+- [x] **T-020** F05-001 — Cargas equivalentes del cable y caso (catenaria o parábola, declarando la aproximación). *Criterio*: reacción en los apoyos. *Cumplido*: peso propio repartido en anclajes y V-CABLE-001 con reacciones `±H`, `+wL/2` y tracción `H` (decisión 0050). *Depende de*: T-019
+- [x] **T-021** F05-002 — Tendones: geometría, anclajes y cargas equivalentes. *Criterio*: par de fuerzas en los anclajes. *Cumplido*: `tendons[]` con cargas equivalentes de anclajes y desviadores; V-TENDON-001/002 con reacciones opuestas y equilibrio (decisión 0050). *Depende de*: —
+- [x] **T-022** F05 — Casos de cable y tendón. *Criterio*: `verification/cases/` con dos backends. *Cumplido*: V-CABLE-001, V-TENDON-001 y V-TENDON-002 pasan con `faer` y `skyline`; OpenSees `match` en tendones y `n/a` en cable (decisión 0050). *Depende de*: T-020, T-021
 
 ## F06 — Cargas
 
@@ -114,9 +114,9 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 ## F08 — Análisis lineal
 
 - [x] **T-035** F08-005 — P-Delta (segundo orden por geometría). *Criterio*: columna con carga axial contra la teoría. *Cumplido*: rigidez geométrica de Hermite, V-PD-001/002 y decisión 0028. *Depende de*: —
-- [ ] **T-036** F08-006 — Pandeo lineal (autovalores de carga). *Criterio*: pilar de Euler y marco con su factor. *Depende de*: T-035
-- [ ] **T-037** F08 — Casos de P-Delta y pandeo. *Criterio*: `verification/cases/` con dos backends. *Parcial*: P-Delta hecho (V-PD-001/002); pandeo pendiente. *Depende de*: T-036
-- [ ] **T-038** F08-004 — Sistemas indefinidos y multiplicadores de Lagrange. *Criterio*: backend que resuelva indefinidos. *Depende de*: bloqueado por el backend actual
+- [x] **T-036** F08-006 — Pandeo lineal (autovalores de carga). *Criterio*: pilar de Euler y marco con su factor. *Cumplido*: `LoadCase::Buckling` (esquema v17, resultados v6) con `K φ = λ G φ` resuelto por iteración de subespacio en `struktal-math::eigen`; V-BUCK-001 (Euler en dos planos) y V-BUCK-002 (pórtico contra funciones de estabilidad continuas), ambos backends (decisión 0047). *Depende de*: T-035
+- [x] **T-037** F08 — Casos de P-Delta y pandeo. *Criterio*: `verification/cases/` con dos backends. *Cumplido*: V-PD-001/002 y V-BUCK-001/002, todos `pass` con `faer` y `skyline`. *Depende de*: T-036
+- [x] **T-038** F08-004 — Sistemas indefinidos y multiplicadores de Lagrange. *Criterio*: backend que resuelva indefinidos. *Cumplido*: `faer` LU disperso con pivoteo parcial por filas y equilibrado para indefinidas/no simétricas y `skyline` con LU denso de referencia; V-CTRL-001/002 usan sistemas aumentados no simétricos y 6 pruebas de backend (decisión 0046). *Depende de*: —
 
 ## F09 — Vectores Ritz
 
@@ -133,26 +133,26 @@ trabajo del plan OpenSees y esta sección conserva el detalle por requisito.
 
 ## F11 — Historia en el tiempo
 
-- [ ] **T-046** F11-001 — Historia modal lineal. *Criterio*: oscilador de 1 GDL contra la solución cerrada. *Depende de*: —
-- [ ] **T-047** F11-002 — Integración directa lineal (Newmark y HHT). *Criterio*: oscilador sin amortiguar y amortiguado. *Depende de*: T-046
-- [ ] **T-048** F11 — Casos de historia lineal (1 y 2 GDL). *Criterio*: `verification/cases/` con dos backends. *Depende de*: T-047
-- [ ] **T-049** F11-004 — Aceleración de base y excitación multi-apoyo. *Criterio*: caso con dos apoyos y su diferencia. *Depende de*: T-047
-- [ ] **T-050** F11-003 — Integración directa no lineal. *Criterio*: caso con material no lineal. *Depende de*: T-054
-- [ ] **T-051** F11 — Persistencia de resultados de historia. *Criterio*: leer un caso largo por bloques. *Depende de*: T-092
-- [ ] **T-052** F11 — Casos de aceleración de base y multi-apoyo. *Criterio*: `verification/cases/`. *Depende de*: T-049
-- [ ] **T-053** F11 — Casos de historia no lineal. *Criterio*: `verification/cases/`. *Depende de*: T-050
+- [x] **T-046** F11-001 — Historia modal lineal. *Criterio*: oscilador de 1 GDL contra la solución cerrada. *Cumplido*: `TimeHistory` modal con modos normalizados en masa y ζ uniforme, Newmark/HHT, `time_functions` lineales a trozos; `V-TH-001` (1 GDL) y `V-TH-003` (2 GDL acoplado) contra solución cerrada, ambos backends; OpenSees `match` en V-TH-001/003 (decisión 0051). *Depende de*: —
+- [x] **T-047** F11-002 — Integración directa lineal (Newmark y HHT). *Criterio*: oscilador sin amortiguar y amortiguado. *Cumplido*: `TimeHistory` directo con Newmark/HHT y Rayleigh por masa o rigidez; `V-TH-002` (sin amortiguar, Newmark amortiguado ζ=0.05 y HHT α=-0.02) contra formas cerradas, ambos backends; OpenSees `match` en los tres casos (decisión 0051). *Depende de*: T-046
+- [x] **T-048** F11 — Casos de historia lineal (1 y 2 GDL). *Criterio*: `verification/cases/` con dos backends. *Cumplido*: `V-TH-001`..`V-TH-005` cubren 1 y 2 GDL, modal/directo, base y multi-apoyo; todos pasan con `faer` y `skyline` (decisión 0051). *Depende de*: T-047
+- [x] **T-049** F11-004 — Aceleración de base y excitación multi-apoyo. *Criterio*: caso con dos apoyos y su diferencia. *Cumplido*: `ground_acceleration` relativo `-M r a_g` y `support_motions` absolutos con acoplamiento `K_fp` y amortiguamiento de rigidez; `V-TH-004` (base directa/modal) y `V-TH-005` (dos apoyos opuestos con dos enlaces) contra soluciones cerradas, ambos backends (decisión 0051). *Depende de*: T-047
+- [x] **T-050** F11-003 — Integración directa no lineal. *Criterio*: caso con material no lineal. *Cumplido*: Newton directo con materiales de fibra y enlaces `Gap`/`Hook`/`Bilinear` y estado confirmado solo al aceptar el paso; `V-TH-006` (barra de fibra `Bilinear` perfectamente plástica bajo escalón) contra la solución por tramos, ambos backends; OpenSees `match`; prueba unitaria con enlace bilineal (decisión 0051). *Depende de*: T-054
+- [ ] **T-051** F11 — Persistencia de resultados de historia. *Criterio*: leer un caso largo por bloques. *Depende de*: T-092. *Pendiente*: `CaseResult.history` emite las muestras completas en el JSON; no hay lectura/escritura por bloques (seguirá con F18-010/T-092).
+- [x] **T-052** F11 — Casos de aceleración de base y multi-apoyo. *Criterio*: `verification/cases/`. *Cumplido*: `V-TH-004` y `V-TH-005` (decisión 0051); OpenSees `match` en V-TH-004 y `n/a` en multi-apoyo. *Depende de*: T-049
+- [x] **T-053** F11 — Casos de historia no lineal. *Criterio*: `verification/cases/`. *Cumplido*: `V-TH-006` (decisión 0051); OpenSees `match`. *Depende de*: T-050
 
 ## F12 — No lineal
 
-- [ ] **T-054** F12-001 — Materiales uniaxiales (acero y hormigón) con commit/revert. *Criterio*: tracción, compresión y descarga contra el resorte equivalente. *Parcial*: Bilinear, ElasticPerfectlyPlastic y AsymmetricElastic (V-NL-001/002, V-MAT-001, decisiones 0029 y 0032); faltan hormigón e histéresis. *Depende de*: —
-- [ ] **T-055** F12-002 — Rótulas plásticas (momento y axial). *Criterio*: viga con rótula contra el mecanismo plástico. *Siguiente*: tarea 5 (PyNiteFEA). *Depende de*: T-054
-- [ ] **T-056** F12-002 — Interacción P-M-M. *Criterio*: sección con su superficie de interacción. *Parcial*: plasticidad distribuida con fibra (V-NL-002); faltan rótulas concentradas. *Depende de*: T-055
-- [ ] **T-057** F12-003 — Links no lineales: gap y hook. *Criterio*: ciclo de carga con apertura y cierre. *Depende de*: —
-- [ ] **T-058** F12-003 — Fricción, aisladores y amortiguadores no lineales. *Criterio*: ciclo con histeresis conocida. *Depende de*: T-057
-- [ ] **T-059** F12-004 — Grandes desplazamientos (corotacional). *Criterio*: columna con su pandeo aproximado. *Depende de*: T-035
-- [ ] **T-060** F12-005 — Pushover con control de carga y de desplazamiento. *Criterio*: curva capacidad de un marco. *Parcial*: pushover adaptativo en tarea 5 (PyNiteFEA); control por desplazamiento/arco en tarea 6. *Depende de*: T-055
-- [ ] **T-061** F12 — Casos de no linealidad (material, rótula, links). *Criterio*: `verification/cases/`. *Depende de*: T-054 … T-058
-- [ ] **T-062** F12 — Casos de grandes desplazamientos y pushover. *Criterio*: `verification/cases/`. *Depende de*: T-059, T-060
+- [ ] **T-054** F12-001 — Materiales uniaxiales (acero y hormigón) con commit/revert. *Criterio*: tracción, compresión y descarga contra el resorte equivalente. *Parcial*: Bilinear (con ablandamiento lineal para hardening negativo), ElasticPerfectlyPlastic, AsymmetricElastic (V-NL-001/002, V-MAT-001, V-CTRL-001/002, decisiones 0029, 0032 y 0046), Concrete (envolvente de hormigón e histéresis de descarga/recarga, V-CONC-001) y Mazars (daño escalar reducido de OOFEM, V-MAZ-001, decisión 0049); faltan Steel02, Hysteretic genérico y ElasticPPGap. *Depende de*: —
+- [x] **T-055** F12-002 — Rótulas plásticas (momento y axial). *Criterio*: viga con rótula contra el mecanismo plástico. *Cumplido*: rótulas concentradas en extremos con `sections[].plastic` y `LoadCase::Pushover` adaptativo (PyNiteFEA, decisión 0045), V-PUSH-001 contra la superficie P-M; 5 pruebas de plasticidad, 2 de análisis y 4 de validación. *Depende de*: T-054
+- [ ] **T-056** F12-002 — Interacción P-M-M. *Criterio*: sección con su superficie de interacción. *Parcial*: plasticidad distribuida con fibra (V-NL-002) y superficie concentrada `SteelSection.Phi/G` P-M-M (V-PUSH-001, decisión 0045); las leyes de fibra admiten hormigón histéretico y daño Mazars desde la decisión 0049, pero faltan ciclos de rótulas concentradas y superficies personalizadas. *Depende de*: T-055
+- [x] **T-057** F12-003 — Links no lineales: gap y hook. *Criterio*: ciclo de carga con apertura y cierre. *Cumplido*: leyes `Gap`/`Hook` en `links[]` con V-LINK-002 (apertura/cierre en compresión y tracción) y pruebas unitarias de ciclo reversible; `Bilinear` añade histéresis con energía disipada (decisión 0050). *Depende de*: —
+- [ ] **T-058** F12-003 — Fricción, aisladores y amortiguadores no lineales. *Criterio*: ciclo con histeresis conocida. *Parcial*: fricción/aislador bilineal con `Bilinear` (V-LINK-003, ciclo unitario con energía disipada); faltan amortiguadores viscosos y fricción dependiente de velocidad, que requieren historia temporal (decisión 0050). *Depende de*: T-057
+- [x] **T-059** F12-004 — Grandes desplazamientos (corotacional) y P-Delta con fibras. *Criterio*: columna con su pandeo aproximado. *Cumplido*: `geometric: Corotational` (esquema v18, resultados v7) con tríada media nodal, tangente consistente por números duales y pasos con recorte adaptativo; P-Delta con secciones de fibra; V-CORO-001 (gran giro contra arco circular), V-CORO-002 (P-Delta con fibras contra funciones de estabilidad) y V-CORO-003 (fibra elastoplástica corotacional contra suma de fibras), ambos backends y decisión 0048. *Depende de*: T-035
+- [ ] **T-060** F12-005 — Pushover con control de carga y de desplazamiento. *Criterio*: curva capacidad de un marco. *Parcial*: control de carga adaptativo con rótulas concentradas hecho (decisión 0045, V-PUSH-001); control por desplazamiento y longitud de arco hecho en `NonlinearStatic` con materiales/fibras (decisión 0046, V-CTRL-001/002), pero el `Pushover` concentrado sigue solo por control de carga; P-Delta en el pushover concentrado sigue pendiente. *Depende de*: T-055
+- [ ] **T-061** F12 — Casos de no linealidad (material, rótula, links). *Criterio*: `verification/cases/`. *Parcial*: V-NL, V-MAT, V-CONC, V-MAZ, V-CTRL, V-PUSH y V-LINK-001/002/003; faltan casos de amortiguadores viscosos y ciclos estructurales (decisión 0050). *Depende de*: T-054 … T-058
+- [ ] **T-062** F12 — Casos de grandes desplazamientos y pushover. *Criterio*: `verification/cases/`. *Parcial*: V-CORO-001/002/003 cubren corotacional y P-Delta con fibras (decisión 0048) y V-PUSH-001 el pushover concentrado; falta el control por desplazamiento/arco en `Pushover` concentrado. *Depende de*: T-059, T-060
 
 ## F13 — Etapas y tiempo
 

@@ -1,0 +1,160 @@
+{
+  "schema_version": 17,
+  "title": "V-BUCK-002 portal frame buckling",
+  "units": {
+    "force": "N",
+    "length": "m"
+  },
+  "materials": [
+    {
+      "name": "STEEL",
+      "e": 200000000000.0,
+      "nu": 0.3,
+      "unit_weight": 0.0
+    }
+  ],
+  "sections": [
+    {
+      "name": "B",
+      "material": "STEEL",
+      "area": 0.01,
+      "i33": 0.0001,
+      "i22": 0.0002,
+      "j": 0.0001
+    }
+  ],
+  "joints": [
+    {
+      "name": "BL",
+      "x": 0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "BR",
+      "x": 6.0,
+      "y": 0,
+      "z": 0,
+      "restraint": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "name": "TL",
+      "x": 0,
+      "y": 0,
+      "z": 4.0,
+      "restraint": [
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ]
+    },
+    {
+      "name": "TR",
+      "x": 6.0,
+      "y": 0,
+      "z": 4.0,
+      "restraint": [
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "name": "CL",
+      "i": "BL",
+      "j": "TL",
+      "section": "B",
+      "auto_mesh": {
+        "segments": 64
+      }
+    },
+    {
+      "name": "CR",
+      "i": "BR",
+      "j": "TR",
+      "section": "B",
+      "auto_mesh": {
+        "segments": 64
+      }
+    },
+    {
+      "name": "BEAM",
+      "i": "TL",
+      "j": "TR",
+      "section": "B",
+      "auto_mesh": {
+        "segments": 64
+      }
+    }
+  ],
+  "load_patterns": [
+    {
+      "name": "P"
+    }
+  ],
+  "joint_loads": [
+    {
+      "pattern": "P",
+      "joint": "TL",
+      "values": [
+        0.0,
+        0.0,
+        -1000000.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "pattern": "P",
+      "joint": "TR",
+      "values": [
+        0.0,
+        0.0,
+        -1000000.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frame_loads": [],
+  "load_cases": [
+    {
+      "type": "Buckling",
+      "name": "BUCK",
+      "loads": [
+        {
+          "pattern": "P",
+          "scale": 1.0
+        }
+      ],
+      "modes": 1,
+      "tolerance": 1e-10
+    }
+  ],
+  "combinations": []
+}

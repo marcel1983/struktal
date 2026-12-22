@@ -1,0 +1,100 @@
+{
+  "time_functions": [
+    {
+      "name": "STEP",
+      "points": [
+        [
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  ],
+  "schema_version": 21,
+  "title": "V-TH-001 modal SDOF oscillator",
+  "units": {
+    "force": "N",
+    "length": "m"
+  },
+  "materials": [
+    {
+      "name": "M",
+      "e": 200000000000.0,
+      "nu": 0.3,
+      "unit_weight": 0.0
+    }
+  ],
+  "sections": [],
+  "joints": [
+    {
+      "name": "A",
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0,
+      "restraint": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "springs": [
+        39478.417604357426,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "added_mass": [
+        1000.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frames": [],
+  "load_patterns": [
+    {
+      "name": "P"
+    }
+  ],
+  "joint_loads": [
+    {
+      "pattern": "P",
+      "joint": "A",
+      "values": [
+        1000.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "frame_loads": [],
+  "load_cases": [
+    {
+      "type": "TimeHistory",
+      "name": "MODAL",
+      "dt": 0.01,
+      "steps": 50,
+      "method": "modal",
+      "modes": 1,
+      "modal_damping": 0.0,
+      "loads": [
+        {
+          "pattern": "P",
+          "scale": 1.0
+        }
+      ],
+      "load_function": "STEP"
+    }
+  ],
+  "combinations": []
+}

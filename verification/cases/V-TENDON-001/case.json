@@ -1,0 +1,67 @@
+{
+  "case_id": "V-TENDON-001",
+  "title": "Straight prestressing tendon: equivalent equal and opposite anchor forces",
+  "feature_ids": [
+    "F05-002"
+  ],
+  "model": "model.json",
+  "model_sha256": "a90e8c56fb588d5dbfbc99052d27ceb85cad336d1d1ad9569ed6f79415026954",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Straight tendon tension T along the unit chord e = (0.8, 0.6, 0) applies +T e at one anchor and -T e at the other",
+    "derivation": [
+      "unit vector A->B = (0.8, 0.6, 0); T = 2500.0 N",
+      "joint loads on the structure: A (2000.0, 1500.0, 0), B (-2000.0, -1500.0, 0)",
+      "fixed anchor reactions are the opposite pair; net force and moment are zero"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "A",
+      "component": "FX",
+      "value": -2000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "A",
+      "component": "FY",
+      "value": -1500.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "B",
+      "component": "FX",
+      "value": 2000.0,
+      "unit": "N"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "P",
+      "entity": "B",
+      "component": "FY",
+      "value": 1500.0,
+      "unit": "N"
+    },
+    {
+      "result": "external_work",
+      "case": "P",
+      "entity": "",
+      "component": "",
+      "value": 0.0,
+      "unit": "J"
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

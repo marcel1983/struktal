@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::CaseStatus;
 
-pub const RESULTS_SCHEMA_VERSION: u32 = 3;
+pub const RESULTS_SCHEMA_VERSION: u32 = 9;
 pub const COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
 pub const REACTION_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 pub const STATION_COMPONENTS: [&str; 6] = ["P", "V2", "V3", "T", "M2", "M3"];
+pub const LINK_RELATIVE_COMPONENTS: [&str; 6] = ["UX", "UY", "UZ", "RX", "RY", "RZ"];
+pub const LINK_FORCE_COMPONENTS: [&str; 6] = ["FX", "FY", "FZ", "MX", "MY", "MZ"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunResult {
@@ -136,12 +138,121 @@ pub struct CaseResult {
     /// Present in nonlinear static cases (decision 0028).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear: Option<NonlinearResult>,
+    /// Present in pushover cases (decision 0045).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushover: Option<PushoverResult>,
+    /// Present in linear buckling cases (decision 0047).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckling: Option<BucklingResult>,
+    /// Two-joint links in model order (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkResult>,
+    /// Taut cables in model order (decision 0050).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cables: Vec<CableResult>,
+    /// Present in time-history cases (decision 0051).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<TimeHistoryResult>,
 }
 
-/// Convergence record of a nonlinear static case (decision 0028).
+/// Time-history response sampled at `t = 0, dt, ..., steps * dt` (decision
+/// 0051). Kinematics are in global axes. With `ground_acceleration` they are
+/// relative to the ground (held supports stay at zero); with `support_motions`
+/// they are absolute and the prescribed support components follow their time
+/// functions (velocity from the segment slope, acceleration zero between
+/// knots); with only applied loads they are absolute.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeHistoryResult {
+    pub dt: f64,
+    pub steps: u32,
+    pub method: String,
+    pub integrator: String,
+    pub joints: Vec<HistoryJoint>,
+}
+
+/// Sampled joint kinematics of one time-history case.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryJoint {
+    pub joint: String,
+    pub displacement: Vec<[f64; 6]>,
+    pub velocity: Vec<[f64; 6]>,
+    pub acceleration: Vec<[f64; 6]>,
+}
+
+/// Result of one two-joint link: relative displacement of joints J minus I in
+/// global components, and internal force at J in global components (force at I
+/// is the opposite). Moment/rotation units apply on RX..RZ and MX..MZ.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkResult {
+    pub link: String,
+    pub relative: [f64; 6],
+    pub force: [f64; 6],
+}
+
+/// Result of one taut cable: axial tension positive in tension.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CableResult {
+    pub cable: String,
+    pub force: f64,
+}
+
+/// Outcome of a linearized buckling case (decision 0047).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucklingResult {
+    /// Positive critical load factors on the case reference loads, increasing.
+    pub modes: Vec<BucklingMode>,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// One buckling mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucklingMode {
+    /// Multiplier λ on the reference loads (`K φ = λ G φ`).
+    pub load_factor: f64,
+    /// ‖K φ − λ G φ‖ / ‖K φ‖ at the normalized shape.
+    pub residual: f64,
+    /// Mode shape per joint, in the order of the model joints, normalized so
+    /// the largest translation (or rotation if there is no translation) is 1.
+    pub shape: Vec<[f64; 6]>,
+}
+
+/// Outcome of an adaptive pushover case (decision 0045).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushoverResult {
+    /// "completed", "mechanism" or "limit_point".
+    pub status: String,
+    /// Fraction of the push load reached at the last accepted step.
+    pub load_factor: f64,
+    /// Accepted increments measured in base steps (a partial increment counts
+    /// its applied fraction).
+    pub push_steps: f64,
+    /// Base increments requested by `steps`.
+    pub requested_steps: u32,
+    /// Number of member ends that are plastic at the last accepted state.
+    pub active_hinges: usize,
+    /// Tangent stiffness along the push pattern relative to the first step,
+    /// when it was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stiffness_ratio: Option<f64>,
+    /// Hinges formed and unloaded during the analysis, in order.
+    pub hinge_events: Vec<HingeEvent>,
+    pub message: String,
+}
+
+/// One plastic hinge event of a pushover case.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HingeEvent {
+    pub frame: String,
+    pub end: String,
+    pub event: String,
+    pub load_factor: f64,
+}
+
+/// Convergence record of a nonlinear static case (decisions 0028, 0046 and 0048).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NonlinearResult {
-    /// "none" or "p_delta".
+    /// "none", "p_delta" or "corotational".
     pub geometric: String,
     /// Iterations performed, including the initial elastic solve (1 when
     /// there is no geometric nonlinearity).
@@ -150,14 +261,36 @@ pub struct NonlinearResult {
     /// iteration, or relative residual of the last material iteration.
     pub relative_change: f64,
     pub converged: bool,
-    /// Equal load increments applied (1 unless material nonlinearity stepped).
+    /// Increments applied (1 unless material nonlinearity stepped).
     #[serde(default = "NonlinearResult::one")]
     pub steps: u32,
+    /// Path control: "load", "displacement" or "arc_length".
+    #[serde(default = "NonlinearResult::default_control")]
+    pub control: String,
+    /// Final factor multiplying the case reference load vector (1 for load
+    /// control and P-Delta/tension-compression-only cases).
+    #[serde(default = "NonlinearResult::one_f64")]
+    pub load_factor: f64,
+    /// Final prescribed displacement for displacement control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controlled_displacement: Option<f64>,
+    /// Arc length of the next step after the last accepted one under
+    /// arc-length control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_step_length: Option<f64>,
 }
 
 impl NonlinearResult {
     fn one() -> u32 {
         1
+    }
+
+    fn one_f64() -> f64 {
+        1.0
+    }
+
+    fn default_control() -> String {
+        "load".into()
     }
 }
 

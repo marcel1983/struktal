@@ -1,0 +1,136 @@
+{
+  "case_id": "V-TH-004",
+  "title": "Uniform base acceleration: direct and modal histories of a 1-DOF oscillator relative to the ground",
+  "feature_ids": [
+    "F11-004",
+    "F11-002",
+    "F11-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "c0fa527670b8188cfaae537d1171f037b17d7aca5819a2887826bf845ca088b6",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "time-history-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Relative-coordinate oscillator under uniform ground acceleration: u = -ag/w^2 (1 - cos(w t)), v = -ag/w sin(w t), a = -ag cos(w t)",
+    "derivation": [
+      "m \u00fc + k u = -m ag with m = 1000.0 kg, k = 39478.4176044 N/m, w = 2 pi rad/s and a constant ground acceleration ag = 3.0 m/s^2",
+      "history displacement, velocity and acceleration are the relative-coordinate response of the free joint UX; supports stay at zero relative motion"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "history_displacement",
+      "case": "BASE_DIRECT",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.014512968139126184,
+      "unit": "m",
+      "step": 10
+    },
+    {
+      "result": "history_velocity",
+      "case": "BASE_DIRECT",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.2806467851365917,
+      "unit": "m/s",
+      "step": 10
+    },
+    {
+      "result": "history_acceleration",
+      "case": "BASE_DIRECT",
+      "entity": "A",
+      "component": "UX",
+      "value": -2.4270509831248424,
+      "unit": "m/s^2",
+      "step": 10
+    },
+    {
+      "result": "history_displacement",
+      "case": "BASE_DIRECT",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.09947336345850381,
+      "unit": "m",
+      "step": 30
+    },
+    {
+      "result": "history_velocity",
+      "case": "BASE_DIRECT",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.45409603718439423,
+      "unit": "m/s",
+      "step": 30
+    },
+    {
+      "result": "history_acceleration",
+      "case": "BASE_DIRECT",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.927050983124842,
+      "unit": "m/s^2",
+      "step": 30
+    },
+    {
+      "result": "history_displacement",
+      "case": "BASE_MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.014512968139126184,
+      "unit": "m",
+      "step": 10
+    },
+    {
+      "result": "history_velocity",
+      "case": "BASE_MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.2806467851365917,
+      "unit": "m/s",
+      "step": 10
+    },
+    {
+      "result": "history_acceleration",
+      "case": "BASE_MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": -2.4270509831248424,
+      "unit": "m/s^2",
+      "step": 10
+    },
+    {
+      "result": "history_displacement",
+      "case": "BASE_MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.09947336345850381,
+      "unit": "m",
+      "step": 30
+    },
+    {
+      "result": "history_velocity",
+      "case": "BASE_MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": -0.45409603718439423,
+      "unit": "m/s",
+      "step": 30
+    },
+    {
+      "result": "history_acceleration",
+      "case": "BASE_MODAL",
+      "entity": "A",
+      "component": "UX",
+      "value": 0.927050983124842,
+      "unit": "m/s^2",
+      "step": 30
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}

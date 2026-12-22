@@ -22,12 +22,21 @@ E, NU = 200e9, 0.3
 
 def model(title, joints, frames, sections, patterns, joint_loads=(), frame_loads=(), cases=None,
           combos=(), units=None, materials=None, schema=1, constraints=(), imposed=(),
-          area_sections=(), areas=(), area_loads=(), spectra=(), mass_source=None):
+          area_sections=(), areas=(), area_loads=(), spectra=(), mass_source=None,
+          links=(), cables=(), tendons=(), time_functions=()):
     # Cases created before schema v2 stay at v1 on purpose: they exercise the
     # v1 -> v2 migration end to end (decision 0007).
     extra = {"constraints": list(constraints)} if constraints else {}
     if imposed:
         extra["joint_displacements"] = list(imposed)
+    if links:
+        extra["links"] = list(links)
+    if cables:
+        extra["cables"] = list(cables)
+    if tendons:
+        extra["tendons"] = list(tendons)
+    if time_functions:
+        extra["time_functions"] = list(time_functions)
     if areas:
         extra.update(area_sections=list(area_sections), areas=list(areas), area_loads=list(area_loads))
     if spectra:
@@ -59,10 +68,12 @@ FIX = [True] * 6
 SEC = {"name": "B", "material": "STEEL", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 2e-4}
 
 
-def exp(result, case, entity, component, value, unit, rel=None):
+def exp(result, case, entity, component, value, unit, rel=None, step=None):
     d = {"result": result, "case": case, "entity": entity, "component": component, "value": value, "unit": unit}
     if rel is not None:
         d["rel"] = rel
+    if step is not None:
+        d["step"] = step
     return d
 
 
@@ -2541,6 +2552,106 @@ write("V-MAT-001", "OOFEM isoasymm1d asymmetric elastic material in a fiber bar:
     exp("joint_reaction", "C", "1", "FX", Pmat, "N"),
 ])
 
+# ---------------------------------------------------------------- concrete and Mazars damage (decision 0049)
+Econ, nuc, fc, epsc0, fcu, epscu, lamc, ftc, Ets = 30e9, 0.2, 30e6, 0.002, 5e6, 0.01, 0.1, 3e6, 30e9
+Lc, Ac = 2.0, 0.01
+a_conc = 0.02
+fib_conc = [{"area": Ac / 4.0, "y": y, "z": z} for y in (-a_conc, a_conc) for z in (-a_conc, a_conc)]
+eps_conc_c, eps_conc_t = -0.006, 0.00015
+sig_conc_c = -fc + (fc - fcu) * ((-eps_conc_c) - epsc0) / (epscu - epsc0)
+sig_conc_t = ftc - Ets * (eps_conc_t - ftc / Econ)
+N_conc_c, N_conc_t = sig_conc_c * Ac, sig_conc_t * Ac
+write("V-CONC-001", "Concrete uniaxial law in a fiber bar: compression softening and tension softening under displacement control",
+      ["F12-001"], model(
+    "V-CONC-001 concrete fiber bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "C", "j": 1e-6, "fibers": fib_conc}], [{"name": "COMP"}, {"name": "TENS"}],
+    materials=[{"name": "C", "e": Econ, "nu": nuc, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Concrete", "compressive_strength": fc, "peak_strain": epsc0,
+                              "residual_strength": fcu, "ultimate_strain": epscu,
+                              "unloading_slope_ratio": lamc, "tensile_strength": ftc,
+                              "tension_softening_modulus": Ets}}],
+    joint_loads=[{"pattern": "COMP", "joint": "2", "values": [N_conc_c, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "TENS", "joint": "2", "values": [N_conc_t, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "COMP", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 6, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_conc_c * Lc}},
+        {"type": "NonlinearStatic", "name": "TENS", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_conc_t * Lc}},
+    ],
+    schema=19,
+), {"kind": "analytical",
+    "source": "Uniaxial concrete envelope in tools/gen_cases.py: parabolic compression, linear softening to residual strength, linear tension softening",
+    "derivation": [
+        f"E0 = 2 fc/epsc0 = {2*fc/epsc0:.12g} Pa; compression at eps = {eps_conc_c}: sigma = -fc + (fc - fcu)(|eps| - epsc0)/(epscu - epsc0) = {sig_conc_c:.12g} Pa",
+        f"tension peak strain ft/E0 = {ftc/Econ:.12g}; at eps = {eps_conc_t}: sigma = ft - Ets (eps - ft/E0) = {sig_conc_t:.12g} Pa",
+        f"uniform fiber bar: u = eps L (compression {eps_conc_c*Lc:.12g} m, tension {eps_conc_t*Lc:.12g} m); N = sigma A = {N_conc_c:.12g} N and {N_conc_t:.12g} N",
+        "load factor is 1 because each reference pattern is the equilibrium nodal force; reactions are -N; the controlled path crosses the compression peak into the softening branch",
+    ]}, [
+    exp("joint_displacement", "COMP", "2", "UX", eps_conc_c * Lc, "m"),
+    exp("nonlinear_load_factor", "COMP", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "COMP", "", "", eps_conc_c * Lc, "m"),
+    exp("joint_reaction", "COMP", "1", "FX", -N_conc_c, "N"),
+    exp("frame_station", "COMP", "BAR", "P", N_conc_c, "N", 0.5),
+    exp("joint_displacement", "TENS", "2", "UX", eps_conc_t * Lc, "m"),
+    exp("nonlinear_load_factor", "TENS", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "TENS", "", "", eps_conc_t * Lc, "m"),
+    exp("joint_reaction", "TENS", "1", "FX", -N_conc_t, "N"),
+    exp("frame_station", "TENS", "BAR", "P", N_conc_t, "N", 0.5),
+])
+
+Ema, numa, e0m, atm, btm, acm, bcm = 30e9, 0.2, 1e-4, 0.8, 2000.0, 0.8, 1000.0
+eps_ma_t, eps_ma_c = 4e-4, -0.001
+kap_ma_t = eps_ma_t
+kap_ma_c = math.sqrt(2.0) * numa * (-eps_ma_c)
+d_ma_t = 1.0 - (1.0 - atm) * e0m / kap_ma_t - atm * math.exp(-btm * (kap_ma_t - e0m))
+d_ma_c = 1.0 - (1.0 - acm) * e0m / kap_ma_c - acm * math.exp(-bcm * (kap_ma_c - e0m))
+sig_ma_t, sig_ma_c = (1.0 - d_ma_t) * Ema * eps_ma_t, (1.0 - d_ma_c) * Ema * eps_ma_c
+N_ma_t, N_ma_c = sig_ma_t * Ac, sig_ma_c * Ac
+write("V-MAZ-001", "Mazars scalar damage law in a fiber bar: tension and compression damage under displacement control",
+      ["F12-001"], model(
+    "V-MAZ-001 Mazars damage fiber bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "M", "j": 1e-6, "fibers": fib_conc}], [{"name": "TENS"}, {"name": "COMP"}],
+    materials=[{"name": "M", "e": Ema, "nu": numa, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Mazars", "threshold_strain": e0m,
+                              "tensile_parameter": atm, "tensile_rate": btm,
+                              "compressive_parameter": acm, "compressive_rate": bcm}}],
+    joint_loads=[{"pattern": "TENS", "joint": "2", "values": [N_ma_t, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "2", "values": [N_ma_c, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[
+        {"type": "NonlinearStatic", "name": "TENS", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_ma_t * Lc}},
+        {"type": "NonlinearStatic", "name": "COMP", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11,
+         "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": eps_ma_c * Lc}},
+    ],
+    schema=19,
+), {"kind": "analytical",
+    "source": "OOFEM MazarsMaterial uniaxial reduction in tools/gen_cases.py: kappa = eps in tension and kappa = sqrt(2) nu |eps| in compression, gt/gc power-law damage from MazarsMaterial::computeGt/computeGc, sigma = (1-omega) E eps",
+    "derivation": [
+        f"threshold e0 = {e0m}; tension eps = {eps_ma_t}: kappa = {kap_ma_t:.12g}, damage = {d_ma_t:.12g}, sigma = {sig_ma_t:.12g} Pa",
+        f"compression eps = {eps_ma_c}: lateral Poisson strain gives kappa = sqrt(2) nu |eps| = {kap_ma_c:.12g}, damage = {d_ma_c:.12g}, sigma = {sig_ma_c:.12g} Pa",
+        "secant stiffness (1-damage) E; uniform fiber bar u = eps L, N = sigma A, reference pattern equals N so the load factor is 1",
+        "reactions are -N; damage grows monotonically and is committed only when a displacement step converges",
+    ]}, [
+    exp("joint_displacement", "TENS", "2", "UX", eps_ma_t * Lc, "m"),
+    exp("nonlinear_load_factor", "TENS", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "TENS", "", "", eps_ma_t * Lc, "m"),
+    exp("joint_reaction", "TENS", "1", "FX", -N_ma_t, "N"),
+    exp("frame_station", "TENS", "BAR", "P", N_ma_t, "N", 0.5),
+    exp("joint_displacement", "COMP", "2", "UX", eps_ma_c * Lc, "m"),
+    exp("nonlinear_load_factor", "COMP", "", "", 1.0, "1"),
+    exp("nonlinear_controlled_displacement", "COMP", "", "", eps_ma_c * Lc, "m"),
+    exp("joint_reaction", "COMP", "1", "FX", -N_ma_c, "N"),
+    exp("frame_station", "COMP", "BAR", "P", N_ma_c, "N", 0.5),
+])
+
 # ---------------------------------------------------------------- zero I22 and J section (2D frame)
 Lz0, Pz0 = 4.0, 10_000.0
 Z2D = {"name": "B", "material": "STEEL", "area": 0.01, "i33": 1e-4, "i22": 0.0, "j": 0.0}
@@ -2866,5 +2977,995 @@ write("V-SEIS-005", "Automatic seismic: accidental eccentricity through a diaphr
                       "column shear = k u_i: the torque splits the base shear unequally",
                       "sum of base MZ = B V/2 + e B V",
                       "u = V/(2k) -/+ theta B/2, theta = -e B V/(2 k (B/2)^2 + 2 G J/L), k = 3 E I/L^3"]}, exp_e)
+
+
+# ---------------------------------------------------------------- pushover with concentrated plastic hinges
+# Bottom-fixed cantilever column under a constant axial preload P and a lateral
+# push load H applied at the tip. The base section yields when its force point
+# reaches the PyNiteFEA SteelSection interaction surface
+#   Phi = p^2 + mz^2 + 3.5 p^2 mz^2 = 1   (p = P/(fy A), mz = M/(fy z33), my = 0)
+# Since my = 0, the collapse moment is solved in closed form:
+#   mz = sqrt((1 - p^2)/(1 + 3.5 p^2)),  H_cap = fy z33 mz / L.
+# Before the hinge the response is linear elastic, so the tip displacement and
+# reactions at the collapse load factor are the linear formulas at H_cap.
+Lpo, Ppo, Hpo = 4.0, 750_000.0, 20_000.0
+fypo, Apo, I33po, z22po, z33po = 250e6, 0.01, 1e-4, 2e-4, 2e-4
+ppo = Ppo / (fypo * Apo)
+mzpo = math.sqrt((1.0 - ppo**2) / (1.0 + 3.5 * ppo**2))
+Mcap_po = fypo * z33po * mzpo
+Hcap_po = Mcap_po / Lpo
+lambda_po = Hcap_po / Hpo
+ux_po = Hcap_po * Lpo**3 / (3 * E * I33po)
+uz_po = -Ppo * Lpo / (E * Apo)
+ry_po = Hcap_po * Lpo**2 / (2 * E * I33po)
+SEC_po = {"name": "B", "material": "STEEL", "area": Apo, "i33": I33po, "i22": I33po, "j": 2e-4,
+          "plastic": {"yield_stress": fypo, "z22": z22po, "z33": z33po}}
+write("V-PUSH-001", "Concentrated plastic hinge: cantilever under axial preload and lateral pushover, P-M interaction surface",
+      ["F12-002", "F12-005"], model(
+    "V-PUSH-001 pushover cantilever",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lpo)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B"}],
+    [SEC_po], [{"name": "P"}, {"name": "H"}],
+    joint_loads=[{"pattern": "P", "joint": "T", "values": [0.0, 0.0, -Ppo, 0.0, 0.0, 0.0]},
+                 {"pattern": "H", "joint": "T", "values": [Hpo, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "Pushover", "name": "PO",
+            "preload": [{"pattern": "P", "scale": 1.0}],
+            "push": [{"pattern": "H", "scale": 1.0}],
+            "steps": 20, "max_iterations": 30, "mechanism_tol": 1e-3}],
+    schema=15,
+), {"kind": "analytical",
+    "source": "PyNiteFEA SteelSection P-M yield surface (McGuire Eq. 10.18) on a cantilever with axial preload and lateral tip load; linear elastic response up to the base hinge",
+    "derivation": [
+        "p = P/(fy A) = 0.3; with my = 0, Phi = p^2 + mz^2 + 3.5 p^2 mz^2 = 1 gives mz = sqrt((1-p^2)/(1+3.5 p^2))",
+        "base moment magnitude M = H L equals fy z33 mz at the base hinge, so load factor = (fy z33 mz / L) / H_full",
+        f"mz = {mzpo:.12g}; collapse load factor = {lambda_po:.12g}",
+        "before the hinge, u_x = H L^3/(3 E I33), u_z = -P L/(E A), r_y = H L^2/(2 E I33)",
+        "reactions at base: FX = -H, FZ = +P, MY = -H L"]}, [
+    exp("pushover_load_factor", "PO", "", "", lambda_po, "1"),
+    exp("pushover_active_hinges", "PO", "", "", 1.0, "1"),
+    exp("joint_displacement", "PO", "T", "UX", ux_po, "m"),
+    exp("joint_displacement", "PO", "T", "UZ", uz_po, "m"),
+    exp("joint_displacement", "PO", "T", "RY", ry_po, "rad"),
+    exp("joint_reaction", "PO", "A", "FX", -Hcap_po, "N"),
+    exp("joint_reaction", "PO", "A", "FZ", Ppo, "N"),
+    exp("joint_reaction", "PO", "A", "MY", -Mcap_po, "N*m"),
+])
+
+# ---------------------------------------------------------------- linearized buckling (decision 0047)
+# Independent continuum beam-column stability functions for a 2D portal frame
+# in the X-Z plane (columns vertical +Z, beam horizontal +X, global DOFs
+# [ux, uz, ry]). Columns carry axial compression P = lambda * P_ref; the beam
+# carries no axial force. The 6x6 reduced tangent matrix on the two top joints
+# is exact for beam-column members (not the cubic FE discretization), and its
+# first loss of positive definiteness gives the critical load factor.
+def _matmul(a, b):
+    n, m, q = len(a), len(b), len(b[0])
+    return [[sum(a[i][k] * b[k][j] for k in range(m)) for j in range(q)] for i in range(n)]
+
+
+def _transpose(a):
+    return [list(row) for row in zip(*a)]
+
+
+def _beam_column_local(length, ea, ei, p):
+    k = [[0.0] * 6 for _ in range(6)]
+    k[0][0] = k[3][3] = ea / length
+    k[0][3] = k[3][0] = -ea / length
+    if p > 0.0:
+        phi = length * math.sqrt(p / ei)
+        den = 2.0 * (1.0 - math.cos(phi)) - phi * math.sin(phi)
+        s1 = phi**3 * math.sin(phi) / den
+        s2 = phi**2 * (1.0 - math.cos(phi)) / den
+        s3 = phi * (math.sin(phi) - phi * math.cos(phi)) / den
+        s4 = phi * (phi - math.sin(phi)) / den
+        fac = ei / length**3
+        block = [
+            [s1 * fac, s2 * length * fac, -s1 * fac, s2 * length * fac],
+            [s2 * length * fac, s3 * length**2 * fac, -s2 * length * fac, s4 * length**2 * fac],
+            [-s1 * fac, -s2 * length * fac, s1 * fac, -s2 * length * fac],
+            [s2 * length * fac, s4 * length**2 * fac, -s2 * length * fac, s3 * length**2 * fac],
+        ]
+    else:
+        fac = ei / length**3
+        block = [
+            [12.0 * fac, 6.0 * length * fac, -12.0 * fac, 6.0 * length * fac],
+            [6.0 * length * fac, 4.0 * length**2 * fac, -6.0 * length * fac, 2.0 * length**2 * fac],
+            [-12.0 * fac, -6.0 * length * fac, 12.0 * fac, -6.0 * length * fac],
+            [6.0 * length * fac, 2.0 * length**2 * fac, -6.0 * length * fac, 4.0 * length**2 * fac],
+        ]
+    idx = [1, 2, 4, 5]
+    for a, ia in enumerate(idx):
+        for b, ib in enumerate(idx):
+            k[ia][ib] = block[a][b]
+    return k
+
+
+def _member_global(length, ea, ei, p, t):
+    kl = _beam_column_local(length, ea, ei, p)
+    big = [[0.0] * 6 for _ in range(6)]
+    for node in range(2):
+        for i in range(3):
+            for j in range(3):
+                big[3 * node + i][3 * node + j] = t[i][j]
+    return _matmul(_transpose(big), _matmul(kl, big))
+
+
+def _portal_tangent(lam, pref, h, b, e, area, i33):
+    ea, ei = e * area, e * i33
+    # vertical column: local [u1=uz, u2=ux, r3=ry]; horizontal beam: [ux, uz, -ry]
+    tc = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    tb = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]
+    k = [[0.0] * 6 for _ in range(6)]
+    p = lam * pref
+    for node in range(2):
+        kc = _member_global(h, ea, ei, p, tc)
+        for r in range(3):
+            for c in range(3):
+                k[3 * node + r][3 * node + c] += kc[3 + r][3 + c]
+    kb = _member_global(b, ea, ei, 0.0, tb)
+    for r in range(6):
+        for c in range(6):
+            k[r][c] += kb[r][c]
+    return k
+
+
+def _is_positive_definite(m):
+    a = [row[:] for row in m]
+    n = len(a)
+    for i in range(n):
+        piv = a[i][i]
+        if not (piv > 0.0):
+            return False
+        for r in range(i + 1, n):
+            f = a[r][i] / piv
+            if f != 0.0:
+                for c in range(i + 1, n):
+                    a[r][c] -= f * a[i][c]
+    return True
+
+
+def portal_buckling_factor(pref, h, b, e, area, i33):
+    def pd(lam):
+        return _is_positive_definite(_portal_tangent(lam, pref, h, b, e, area, i33))
+    assert pd(0.0)
+    hi = 1.0
+    while pd(hi):
+        hi *= 2.0
+        if hi > 1e6:
+            raise RuntimeError("no buckling factor found")
+    lo = 0.0
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        if pd(mid):
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+# ---------------------------------------------------------------- linearized buckling cases
+Lb, Ab, Ib33, Ib22, Pb = 5.0, 0.01, 1e-4, 4e-4, 1e6
+buck_seg = 64
+pcr_weak = math.pi**2 * E * Ib33 / (4.0 * Lb**2)
+pcr_strong = math.pi**2 * E * Ib22 / (4.0 * Lb**2)
+write("V-BUCK-001", "Linearized buckling of a fixed-free column: weak and strong axis Euler loads",
+      ["F08-006", "F08-001"], model(
+    "V-BUCK-001 Euler buckling column",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lb)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": buck_seg}}],
+    [{"name": "B", "material": "STEEL", "area": Ab, "i33": Ib33, "i22": Ib22, "j": 1e-4}],
+    [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "T", "values": [0.0, 0.0, -Pb, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "Buckling", "name": "BUCK", "loads": [{"pattern": "P", "scale": 1.0}],
+            "modes": 2, "tolerance": 1e-10}],
+    schema=17,
+), {"kind": "analytical",
+    "source": "Euler buckling of a fixed-free column: P_cr = pi^2 EI/(4 L^2); two bending planes with I33 and I22",
+    "derivation": [
+        "the linear static reference state gives uniform axial compression P_ref in the column",
+        "the critical load factors are P_cr/P_ref for weak (I33) and strong (I22) bending planes",
+        f"P_cr,weak/P_ref = {pcr_weak / Pb:.12g}, P_cr,strong/P_ref = {pcr_strong / Pb:.12g}",
+        "reference linear static tip shortening UZ = -P_ref L/(E A), base reaction FZ = P_ref"]}, [
+    exp("buckling_load_factor", "BUCK", "1", "", pcr_weak / Pb, "1"),
+    exp("buckling_load_factor", "BUCK", "2", "", pcr_strong / Pb, "1"),
+    exp("joint_displacement", "BUCK", "T", "UZ", -Pb * Lb / (E * Ab), "m"),
+    exp("joint_reaction", "BUCK", "A", "FZ", Pb, "N"),
+    exp("frame_station", "BUCK", "COL", "P", -Pb, "N", 0.5),
+])
+
+Hf, Bf, Af, If33, If22, Jf, Pf = 4.0, 6.0, 0.01, 1e-4, 2e-4, 1e-4, 1e6
+lam_frame = portal_buckling_factor(Pf, Hf, Bf, E, Af, If33)
+write("V-BUCK-002", "Linearized buckling of a fixed-base portal frame: sway mode against beam-column stability functions",
+      ["F08-006", "F08-001"], model(
+    "V-BUCK-002 portal frame buckling",
+    [J("BL", 0, 0, 0, FIX), J("BR", Bf, 0, 0, FIX),
+     J("TL", 0, 0, Hf, [False, True, False, True, False, True]),
+     J("TR", Bf, 0, Hf, [False, True, False, True, False, True])],
+    [{"name": "CL", "i": "BL", "j": "TL", "section": "B", "auto_mesh": {"segments": buck_seg}},
+     {"name": "CR", "i": "BR", "j": "TR", "section": "B", "auto_mesh": {"segments": buck_seg}},
+     {"name": "BEAM", "i": "TL", "j": "TR", "section": "B", "auto_mesh": {"segments": buck_seg}}],
+    [{"name": "B", "material": "STEEL", "area": Af, "i33": If33, "i22": If22, "j": Jf}],
+    [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "TL", "values": [0.0, 0.0, -Pf, 0.0, 0.0, 0.0]},
+                 {"pattern": "P", "joint": "TR", "values": [0.0, 0.0, -Pf, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "Buckling", "name": "BUCK", "loads": [{"pattern": "P", "scale": 1.0}],
+            "modes": 1, "tolerance": 1e-10}],
+    schema=17,
+), {"kind": "analytical",
+    "source": "Exact 2D portal-frame tangent stiffness with beam-column stability functions (continuum, no FE mesh); first loss of positive definiteness by bisection in tools/gen_cases.py",
+    "derivation": [
+        "columns of height H and beam of span B, E, A, I33; fixed bases; vertical reference loads P_ref at both top joints -> column compression lambda P_ref",
+        "for each member the exact beam-column stiffness uses phi = kL and s1..s4; the beam has P=0 and the axial EA/L terms are retained",
+        "the 6x6 top-joint matrix K(lambda) (UX, UZ, RY at both tops) is tested for positive definiteness; the first zero eigenvalue gives the critical factor",
+        f"lambda_cr = {lam_frame:.12g}; reference linear static top shortening UZ = -P_ref H/(E A) = {-Pf * Hf / (E * Af):.12g} m"]}, [
+    exp("buckling_load_factor", "BUCK", "1", "", lam_frame, "1"),
+    exp("joint_displacement", "BUCK", "TL", "UZ", -Pf * Hf / (E * Af), "m"),
+    exp("joint_displacement", "BUCK", "TR", "UZ", -Pf * Hf / (E * Af), "m"),
+    exp("joint_reaction", "BUCK", "BL", "FZ", Pf, "N"),
+    exp("joint_reaction", "BUCK", "BR", "FZ", Pf, "N"),
+])
+
+# ---------------------------------------------------------------- path control (decision 0046)
+# A one-degree-of-freedom fiber bar (joint 2 only free in UX): uniform axial
+# strain eps = u/L and four equal fibers, so the internal force is A * sigma(eps).
+# The reference load is P_ref = 500 kN; the load factor is lambda = F_int / P_ref.
+Lc, Ac, fyc = 2.0, 1e-3, 250e6
+fib_ctrl = [{"area": Ac / 4.0, "y": y, "z": z} for y in (-0.02, 0.02) for z in (-0.02, 0.02)]
+Pc = 500_000.0
+Fyc = fyc * Ac
+uyc = fyc / E * Lc
+uc_target = 0.02
+steps_ctrl = 8
+lam_ctrl = Fyc / Pc
+work_ctrl = Fyc * (uc_target - 0.5 * uyc)
+write("V-CTRL-001", "Displacement control of an elastic-perfectly plastic fiber bar: collapse plateau against the closed form",
+      ["F12-005", "F12-001", "F08-004"], model(
+    "V-CTRL-001 displacement control plateau",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_ctrl}], [{"name": "P"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "ElasticPerfectlyPlastic", "yield_stress": fyc}}],
+    joint_loads=[{"pattern": "P", "joint": "2", "values": [Pc, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+            "geometric": "None", "steps": steps_ctrl, "max_iterations": 50, "tolerance": 1e-11,
+            "control": {"type": "Displacement", "joint": "2", "component": "UX", "target": uc_target}}],
+    schema=16,
+), {"kind": "analytical",
+    "source": "Uniaxial elastic-perfectly plastic bar under prescribed tip displacement: yield plateau, closed form",
+    "derivation": [
+        f"yield displacement uy = fy L / E = {uyc:.12g} m; yield force Fy = fy A = {Fyc:.12g} N",
+        f"target u = {uc_target} m in {steps_ctrl} increments; load factor lambda = Fy / P_ref = {lam_ctrl:.12g}",
+        "external work along the equilibrium path: 0.5 Fy uy + Fy (u - uy)",
+        "reaction at the fixed end FX = -Fy; axial force P = +Fy"]}, [
+    exp("joint_displacement", "NL", "2", "UX", uc_target, "m"),
+    exp("nonlinear_load_factor", "NL", "", "", lam_ctrl, "1"),
+    exp("nonlinear_controlled_displacement", "NL", "", "", uc_target, "m"),
+    exp("joint_reaction", "NL", "1", "FX", -Fyc, "N"),
+    exp("frame_station", "NL", "BAR", "P", Fyc, "N", 0.5),
+    exp("external_work", "NL", "", "", work_ctrl, "J"),
+])
+
+# Softening fiber bar (Bilinear with b = -0.05) under one cylindrical
+# arc-length increment from the origin. The equilibrium on the post-peak
+# branch is lambda(u) = (Fy + k_post (u - uy)) / P_ref, and the CALM sphere is
+# u^2 + (psi P_ref lambda)^2 = dL^2; solving the quadratic gives u and lambda.
+bct = -0.05
+psi_arc, dl_arc = 1e-8, 0.02
+kpost = bct * E * Ac / Lc
+c1 = kpost / Pc
+c0 = (Fyc - kpost * uyc) / Pc
+p2 = (psi_arc * Pc) ** 2
+qa = 1.0 + p2 * c1 * c1
+qb = 2.0 * p2 * c0 * c1
+qc = p2 * c0 * c0 - dl_arc * dl_arc
+disc = qb * qb - 4.0 * qa * qc
+assert disc > 0.0
+roots = [(-qb + math.sqrt(disc)) / (2.0 * qa), (-qb - math.sqrt(disc)) / (2.0 * qa)]
+post_peak = [r for r in roots if r > uyc]
+assert len(post_peak) == 1, post_peak
+u_arc = post_peak[0]
+fint_arc = Fyc + kpost * (u_arc - uyc)
+lam_arc = fint_arc / Pc
+assert abs(u_arc**2 + p2 * lam_arc**2 - dl_arc**2) < 1e-18
+write("V-CTRL-002", "Cylindrical arc-length on a softening fiber bar: post-peak limit point against the closed form",
+      ["F12-005", "F12-001", "F08-004"], model(
+    "V-CTRL-002 arc-length softening bar",
+    [J("1", 0, 0, 0, FIX), J("2", Lc, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_ctrl}], [{"name": "P"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fyc, "hardening": bct}}],
+    joint_loads=[{"pattern": "P", "joint": "2", "values": [Pc, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+            "geometric": "None", "steps": 1, "max_iterations": 50, "tolerance": 1e-11,
+            "control": {"type": "ArcLength", "psi": psi_arc, "step_length": dl_arc,
+                        "initial_step_length": dl_arc, "min_step_length": 0.0,
+                        "required_iterations": 3, "max_restarts": 4}}],
+    schema=16,
+), {"kind": "analytical",
+    "source": "Bilinear kinematic-hardening/softening fiber bar (b = -0.05) with one OOFEM CALM cylindrical arc-length increment",
+    "derivation": [
+        f"post-yield slope k_post = b E A / L = {kpost:.12g} N/m; equilibrium lambda(u) = (Fy + k_post (u - uy))/P_ref",
+        f"arc-length constraint ||Δu||^2 + (psi P_ref Δlambda)^2 = dL^2 with psi = {psi_arc:g}, dL = {dl_arc}",
+        "the quadratic in u has one root above uy (the forward post-peak branch); its equilibrium point gives u and lambda",
+        f"u = {u_arc:.12g} m, lambda = {lam_arc:.12g}, internal force = {fint_arc:.12g} N"]}, [
+    exp("joint_displacement", "NL", "2", "UX", u_arc, "m"),
+    exp("nonlinear_load_factor", "NL", "", "", lam_arc, "1"),
+    exp("joint_reaction", "NL", "1", "FX", -fint_arc, "N"),
+    exp("frame_station", "NL", "BAR", "P", fint_arc, "N", 0.5),
+])
+
+# ---------------------------------------------------------------- co-rotational large displacements and P-Delta with fibers (decision 0048)
+# 1) Elastic cantilever under a tip moment: constant curvature circular arc.
+Lco = 5.0
+Ico = 1e-4
+Aco = 0.01
+theta_co = 1.0
+Mco = theta_co * E * Ico / Lco
+ux_co = Lco * math.sin(theta_co) / theta_co - Lco
+uz_co = Lco * (1.0 - math.cos(theta_co)) / theta_co
+coro_seg = 16
+write("V-CORO-001", "Co-rotational cantilever under a tip moment: large-rotation circular arc", ["F12-004", "F08-001", "F18"], model(
+    "V-CORO-001 co-rotational cantilever",
+    [J("A", 0, 0, 0, FIX), J("T", Lco, 0, 0)],
+    [{"name": "BEAM", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": coro_seg}}],
+    [{"name": "B", "material": "STEEL", "area": Aco, "i33": Ico, "i22": 2 * Ico, "j": 2e-4}],
+    [{"name": "M"}],
+    joint_loads=[{"pattern": "M", "joint": "T", "values": [0.0, 0.0, 0.0, 0.0, -Mco, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "CORO", "loads": [{"pattern": "M", "scale": 1.0}],
+            "geometric": "Corotational", "steps": 8, "max_iterations": 80, "tolerance": 1e-10}],
+    schema=18,
+), {"kind": "analytical",
+    "source": "Euler-Bernoulli beam under a pure end moment: constant curvature kappa = M/(E I), circular arc of angle theta = M L/(E I)",
+    "derivation": [
+        f"theta = M L/(E I) = {theta_co:g} rad; tip rotation RY = -theta",
+        "tip displacement of the circular arc of length L: UX = L sin(theta)/theta - L, UZ = L (1-cos(theta))/theta",
+        "base reaction moment MY = M; 16 equal co-rotational segments, mesh error below the declared 1 % tolerance",
+    ]}, [
+    exp("joint_displacement", "CORO", "T", "UX", ux_co, "m"),
+    exp("joint_displacement", "CORO", "T", "UZ", uz_co, "m"),
+    exp("joint_displacement", "CORO", "T", "RY", -theta_co, "rad"),
+    exp("joint_reaction", "CORO", "A", "MY", Mco, "N*m"),
+], tol=MESH_TOL)
+
+# 2) P-Delta with a fiber section: cantilever column with compression and tip lateral load.
+Lpd = 5.0
+Apd = 0.01
+Ipd = 4e-6
+Ppd = 20_000.0
+Hpd = 100.0
+Epd = E
+kpd = math.sqrt(Ppd / (Epd * Ipd))
+w_pd_f = Hpd / (Ppd * kpd) * (math.tan(kpd * Lpd) - kpd * Lpd)
+rot_pd_f = Hpd / Ppd * (1.0 / math.cos(kpd * Lpd) - 1.0)
+M0_pd_f = Hpd * math.tan(kpd * Lpd) / kpd
+uz_pd_f = -Ppd * Lpd / (Epd * Apd)
+fib_pd = [
+    {"area": 0.0025, "y": -0.02, "z": -0.02},
+    {"area": 0.0025, "y": 0.02, "z": -0.02},
+    {"area": 0.0025, "y": -0.02, "z": 0.02},
+    {"area": 0.0025, "y": 0.02, "z": 0.02},
+]
+write("V-CORO-002", "P-Delta with a fiber section: beam-column cantilever against the exact stability functions",
+      ["F12-004", "F08-005", "F12-002"], model(
+    "V-CORO-002 P-Delta fiber column",
+    [J("A", 0, 0, 0, FIX), J("T", 0, 0, Lpd)],
+    [{"name": "COL", "i": "A", "j": "T", "section": "B", "auto_mesh": {"segments": 32}}],
+    [{"name": "B", "material": "STEEL", "j": 1e-6, "fibers": fib_pd}],
+    [{"name": "L"}],
+    materials=[{"name": "STEEL", "e": Epd, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": 1e9, "hardening": 0.01}}],
+    joint_loads=[{"pattern": "L", "joint": "T", "values": [Hpd, 0.0, -Ppd, 0.0, 0.0, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "PD", "loads": [{"pattern": "L", "scale": 1.0}],
+            "geometric": "PDelta", "steps": 4, "max_iterations": 50, "tolerance": 1e-11}],
+    schema=18,
+), {"kind": "analytical",
+    "source": "Beam-column with constant axial compression and tip lateral load: exact Euler-Bernoulli stability functions, fibers all elastic (fy = 1 GPa)",
+    "derivation": [
+        "EI w_xxxx + P w_xx = 0, k^2 = P/(E I)",
+        "tip deflection H (tan(kL) - kL)/(P k), tip rotation H (sec(kL) - 1)/P",
+        "base moment -H tan(kL)/k; reactions FX = -H, FZ = P; axial shortening -P L/(E A)",
+        "fiber section: four equal fibers give A = 0.01 m^2 and I33 = I22 = 4e-6 m^4; stress stays far below fy",
+    ]}, [
+    exp("joint_displacement", "PD", "T", "UX", w_pd_f, "m"),
+    exp("joint_displacement", "PD", "T", "UZ", uz_pd_f, "m"),
+    exp("joint_displacement", "PD", "T", "RY", rot_pd_f, "rad"),
+    exp("joint_reaction", "PD", "A", "FX", -Hpd, "N"),
+    exp("joint_reaction", "PD", "A", "FZ", Ppd, "N"),
+    exp("joint_reaction", "PD", "A", "MY", -M0_pd_f, "N*m"),
+])
+
+# 3) Co-rotational fiber cantilever with yielding fibers under a pure end moment.
+Lcf = 5.0
+depth_cf, width_cf = 0.3, 0.2
+ny_cf, nz_cf = 20, 4
+dy_cf, dz_cf = depth_cf / ny_cf, width_cf / nz_cf
+fib_cf = []
+for iy in range(ny_cf):
+    y = -depth_cf / 2 + (iy + 0.5) * dy_cf
+    for iz in range(nz_cf):
+        z = -width_cf / 2 + (iz + 0.5) * dz_cf
+        fib_cf.append({"area": dy_cf * dz_cf, "y": y, "z": z})
+kappa_cf = 0.2
+theta_cf = kappa_cf * Lcf
+
+
+def stress_cf(eps):
+    ey = fynl / E
+    if abs(eps) <= ey:
+        return E * eps
+    return math.copysign(fynl + bnl * E * (abs(eps) - ey), eps)
+
+
+M_cf = sum(-f["y"] * stress_cf(-f["y"] * kappa_cf) * f["area"] for f in fib_cf)
+nseg_cf = 8
+joints_cf = [J("J0", 0.0, 0.0, 0.0, FIX)]
+for k in range(1, nseg_cf + 1):
+    joints_cf.append(J(f"J{k}", Lcf * k / nseg_cf, 0.0, 0.0, [False, True, False, True, False, True]))
+frames_cf = [{"name": f"B{k}", "i": f"J{k}", "j": f"J{k + 1}", "section": "B"} for k in range(nseg_cf)]
+ux_cf = Lcf * math.sin(theta_cf) / theta_cf - Lcf
+uz_cf = Lcf * (1.0 - math.cos(theta_cf)) / theta_cf
+write("V-CORO-003", "Co-rotational fiber cantilever with yielding fibers under pure moment: circular arc against the independent fiber sum",
+      ["F12-004", "F12-002", "F12-001"], model(
+    "V-CORO-003 co-rotational nonlinear fiber cantilever",
+    joints_cf, frames_cf,
+    [{"name": "B", "material": "S", "j": 1e-4, "fibers": fib_cf}],
+    [{"name": "M"}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fynl, "hardening": bnl}}],
+    joint_loads=[{"pattern": "M", "joint": f"J{nseg_cf}", "values": [0.0, 0.0, 0.0, 0.0, -M_cf, 0.0]}],
+    cases=[{"type": "NonlinearStatic", "name": "CORO", "loads": [{"pattern": "M", "scale": 1.0}],
+            "geometric": "Corotational", "steps": 8, "max_iterations": 80, "tolerance": 1e-8}],
+    schema=18,
+), {"kind": "analytical",
+    "source": "Bilinear fiber section under constant pure moment: independent fiber stress sum in tools/gen_cases.py gives kappa and M; circular arc elastica of length L and angle theta = kappa L",
+    "derivation": [
+        "fiber strain eps = -y kappa; bilinear stress from fy = 250 MPa, E = 200 GPa, b = 0.01",
+        "M = sum(-y stress A); with M applied at the tip every section has this moment and curvature kappa = 0.2 1/m",
+        "continuum circular arc: tip RY = -kappa L = -1 rad, UX = L sin(theta)/theta - L, UZ = L (1-cos(theta))/theta",
+        "8 co-rotational planar segments with out-of-plane DOFs restrained; mesh error below the declared 1 % tolerance",
+    ]}, [
+    exp("joint_displacement", "CORO", f"J{nseg_cf}", "UX", ux_cf, "m"),
+    exp("joint_displacement", "CORO", f"J{nseg_cf}", "UZ", uz_cf, "m"),
+    exp("joint_displacement", "CORO", f"J{nseg_cf}", "RY", -theta_cf, "rad"),
+    exp("joint_reaction", "CORO", "J0", "MY", M_cf, "N*m"),
+], tol=MESH_TOL)
+
+
+# ---------------------------------------------------------------- links, cables and tendons (decision 0050)
+# V-LINK-001: linear springs in global components UX and RX.
+kl_u, kl_r, Pl_u, Pl_r = 2e5, 1e5, 1000.0, 400.0
+ul_u, ul_r = Pl_u / kl_u, Pl_r / kl_r
+write("V-LINK-001", "Two-joint linear link: axial and rotational springs against the equivalent spring",
+      ["F04-007"], model(
+    "V-LINK-001 linear link",
+    [J("A", 0, 0, 0, FIX), J("B", 1, 0, 0, [False, True, True, False, True, True])],
+    [], [SEC], [{"name": "L"}],
+    joint_loads=[{"pattern": "L", "joint": "B", "values": [Pl_u, 0.0, 0.0, Pl_r, 0.0, 0.0]}],
+    links=[{"name": "L1", "i": "A", "j": "B", "components": [
+        {"component": "UX", "law": {"kind": "Elastic", "stiffness": kl_u}},
+        {"component": "RX", "law": {"kind": "Elastic", "stiffness": kl_r}},
+    ]}],
+    schema=20,
+), {"kind": "analytical", "source": "Two independent linear springs on global UX and RX between joints A and B: F = k delta",
+    "derivation": [
+        f"UX: u = P/k = {Pl_u}/{kl_u} = {ul_u} m; RX: theta = M/k = {Pl_r}/{kl_r} = {ul_r} rad",
+        "link relative displacement is u_B - u_A and link force at J is k delta; reaction at A is -force",
+        f"external work = 0.5 (P u + M theta) = {0.5 * (Pl_u * ul_u + Pl_r * ul_r)} J",
+    ]}, [
+    exp("joint_displacement", "LC1", "B", "UX", ul_u, "m"),
+    exp("joint_displacement", "LC1", "B", "RX", ul_r, "rad"),
+    exp("joint_reaction", "LC1", "A", "FX", -Pl_u, "N"),
+    exp("joint_reaction", "LC1", "A", "MX", -Pl_r, "N*m"),
+    exp("link_relative", "LC1", "L1", "UX", ul_u, "m"),
+    exp("link_relative", "LC1", "L1", "RX", ul_r, "rad"),
+    exp("link_force", "LC1", "L1", "FX", Pl_u, "N"),
+    exp("link_force", "LC1", "L1", "MX", Pl_r, "N*m"),
+    exp("external_work", "LC1", "", "", 0.5 * (Pl_u * ul_u + Pl_r * ul_r), "J"),
+])
+
+# V-LINK-002: gap and hook links in parallel with an axial bar.
+kf_l, kg_l, kh_l, gg_l, gh_l = 1e6, 2e6, 3e6, 0.001, 0.002
+Pt_l, Pc_l = 5000.0, -8000.0
+u_gap_t = (Pt_l + kh_l * gh_l) / (kf_l + kh_l)
+fgap_t, fhook_t = 0.0, kh_l * (u_gap_t - gh_l)
+u_gap_c = (Pc_l - kg_l * gg_l) / (kf_l + kg_l)
+fgap_c, fhook_c = kg_l * (u_gap_c + gg_l), 0.0
+write("V-LINK-002", "Gap and hook links parallel to an axial bar: opening and closing against the closed form",
+      ["F12-003", "F04-007"], model(
+    "V-LINK-002 gap and hook",
+    [J("A", 0, 0, 0, FIX), J("B", 1, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [{"name": "B", "material": "LIN", "area": 1.0, "i33": 1.0, "i22": 1.0, "j": 1.0}],
+    [{"name": "TENS"}, {"name": "COMP"}],
+    materials=[{"name": "LIN", "e": kf_l, "nu": 0.3, "unit_weight": 0.0}],
+    joint_loads=[{"pattern": "TENS", "joint": "B", "values": [Pt_l, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                 {"pattern": "COMP", "joint": "B", "values": [Pc_l, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    links=[
+        {"name": "GAP", "i": "A", "j": "B", "components": [
+            {"component": "UX", "law": {"kind": "Gap", "stiffness": kg_l, "gap": gg_l}}
+        ]},
+        {"name": "HOOK", "i": "A", "j": "B", "components": [
+            {"component": "UX", "law": {"kind": "Hook", "stiffness": kh_l, "gap": gh_l}}
+        ]},
+    ],
+    cases=[
+        {"type": "NonlinearStatic", "name": "T", "loads": [{"pattern": "TENS", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11},
+        {"type": "NonlinearStatic", "name": "C", "loads": [{"pattern": "COMP", "scale": 1.0}],
+         "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11},
+    ],
+    schema=20,
+), {"kind": "analytical", "source": "Gap (open for delta > -gap, F = k(delta+gap) below) and hook (slack below gap, F = k(delta-gap) above) parallel to an axial bar",
+    "derivation": [
+        f"tension P = {Pt_l}: gap open, hook active; {kf_l} u + {kh_l}(u - {gh_l}) = {Pt_l} gives u = {u_gap_t} m, hook force {fhook_t} N",
+        f"compression P = {Pc_l}: hook slack, gap active; {kf_l} u + {kg_l}(u + {gg_l}) = {Pc_l} gives u = {u_gap_c} m, gap force {fgap_c} N",
+        f"frame axial force kf u = {kf_l * u_gap_t} N in tension and {kf_l * u_gap_c} N in compression; reactions are -P",
+    ]}, [
+    exp("joint_displacement", "T", "B", "UX", u_gap_t, "m"),
+    exp("joint_reaction", "T", "A", "FX", -Pt_l, "N"),
+    exp("link_relative", "T", "GAP", "UX", u_gap_t, "m"),
+    exp("link_force", "T", "GAP", "FX", fgap_t, "N"),
+    exp("link_force", "T", "HOOK", "FX", fhook_t, "N"),
+    exp("frame_station", "T", "BAR", "P", kf_l * u_gap_t, "N", 0.5),
+    exp("joint_displacement", "C", "B", "UX", u_gap_c, "m"),
+    exp("joint_reaction", "C", "A", "FX", -Pc_l, "N"),
+    exp("link_relative", "C", "GAP", "UX", u_gap_c, "m"),
+    exp("link_force", "C", "GAP", "FX", fgap_c, "N"),
+    exp("link_force", "C", "HOOK", "FX", fhook_c, "N"),
+    exp("frame_station", "C", "BAR", "P", kf_l * u_gap_c, "N", 0.5),
+])
+
+# V-LINK-003: bilinear kinematic-hardening link parallel to an axial bar.
+kb_l, fy_l, hb_l, Pb_l = 2e6, 4000.0, 0.1, 10000.0
+uy_b = fy_l / kb_l
+u_bil = uy_b + (Pb_l - (kf_l * uy_b + fy_l)) / (kf_l + hb_l * kb_l)
+f_bil = fy_l + hb_l * kb_l * (u_bil - uy_b)
+write("V-LINK-003", "Bilinear kinematic-hardening link parallel to an axial bar against the closed form",
+      ["F12-003", "F04-007"], model(
+    "V-LINK-003 bilinear link",
+    [J("A", 0, 0, 0, FIX), J("B", 1, 0, 0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [{"name": "B", "material": "LIN", "area": 1.0, "i33": 1.0, "i22": 1.0, "j": 1.0}],
+    [{"name": "P"}],
+    materials=[{"name": "LIN", "e": kf_l, "nu": 0.3, "unit_weight": 0.0}],
+    joint_loads=[{"pattern": "P", "joint": "B", "values": [Pb_l, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    links=[{"name": "SLIP", "i": "A", "j": "B", "components": [
+        {"component": "UX", "law": {"kind": "Bilinear", "stiffness": kb_l, "yield_force": fy_l, "hardening": hb_l}}
+    ]}],
+    cases=[{"type": "NonlinearStatic", "name": "NL", "loads": [{"pattern": "P", "scale": 1.0}],
+            "geometric": "None", "steps": 4, "max_iterations": 50, "tolerance": 1e-11}],
+    schema=20,
+), {"kind": "analytical", "source": "Bilinear kinematic-hardening link F = fy + b k (u - uy) after yield uy = fy/k, parallel to an axial bar kf",
+    "derivation": [
+        f"yield displacement uy = {fy_l}/{kb_l} = {uy_b} m; total force at yield = kf uy + fy = {kf_l * uy_b + fy_l} N",
+        f"post-yield tangent kf + b kb = {kf_l + hb_l * kb_l} N/m; u = uy + (P - Fy_total)/tangent = {u_bil} m",
+        f"link force = {f_bil} N, frame axial force = {kf_l * u_bil} N, reaction = -P",
+    ]}, [
+    exp("joint_displacement", "NL", "B", "UX", u_bil, "m"),
+    exp("joint_reaction", "NL", "A", "FX", -Pb_l, "N"),
+    exp("link_relative", "NL", "SLIP", "UX", u_bil, "m"),
+    exp("link_force", "NL", "SLIP", "FX", f_bil, "N"),
+    exp("frame_station", "NL", "BAR", "P", kf_l * u_bil, "N", 0.5),
+    exp("nonlinear_load_factor", "NL", "", "", 1.0, "1"),
+])
+
+# V-CABLE-001: parabolic sag cable, self-weight reactions and tension.
+wc_l, Ac_l, Lc_l, fc_l = 1000.0, 0.001, 10.0, 0.25
+w_cable = wc_l * Ac_l
+H_cable = w_cable * Lc_l**2 / (8.0 * fc_l)
+write("V-CABLE-001", "Taut cable with parabolic sag under self-weight: anchor reactions and tension",
+      ["F05-001"], model(
+    "V-CABLE-001 sag cable",
+    [J("A", 0, 0, 0, FIX), J("B", Lc_l, 0, 0, FIX)],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [{"name": "B", "material": "ZERO", "area": 0.01, "i33": 1e-4, "i22": 1e-4, "j": 1e-4}],
+    [{"name": "SW", "self_weight_multiplier": 1.0}],
+    materials=[{"name": "ZERO", "e": E, "nu": NU, "unit_weight": 0.0},
+               {"name": "CABLE", "e": E, "nu": NU, "unit_weight": wc_l}],
+    cables=[{"name": "C1", "i": "A", "j": "B", "material": "CABLE", "area": Ac_l, "sag": fc_l}],
+    cases=[{"type": "LinearStatic", "name": "SW", "loads": [{"pattern": "SW", "scale": 1.0}]}],
+    schema=20,
+), {"kind": "analytical", "source": "Parabolic cable approximation: H = w L^2/(8 f), vertical anchor reactions w L/2 at the two supports",
+    "derivation": [
+        f"weight per length w = unit_weight A = {w_cable} N/m; sag f = {fc_l} m gives H = w L^2/(8 f) = {H_cable} N",
+        f"self-weight w L = {w_cable * Lc_l} N goes half ({w_cable * Lc_l / 2} N) to each anchor joint",
+        "reactions at fixed anchors are horizontal ±H (outward) and vertical +wL/2 (upward); cable tension is H",
+    ]}, [
+    exp("joint_reaction", "SW", "A", "FX", -H_cable, "N"),
+    exp("joint_reaction", "SW", "A", "FZ", w_cable * Lc_l / 2.0, "N"),
+    exp("joint_reaction", "SW", "B", "FX", H_cable, "N"),
+    exp("joint_reaction", "SW", "B", "FZ", w_cable * Lc_l / 2.0, "N"),
+    exp("cable_force", "SW", "C1", "", H_cable, "N"),
+])
+
+# V-TENDON-001: straight prestressing tendon anchor pair.
+Tt_l = 2500.0
+tx, ty = 4.0, 3.0
+tl = math.hypot(tx, ty)
+e_t = (tx / tl, ty / tl, 0.0)
+write("V-TENDON-001", "Straight prestressing tendon: equivalent equal and opposite anchor forces",
+      ["F05-002"], model(
+    "V-TENDON-001 straight tendon",
+    [J("A", 0, 0, 0, FIX), J("B", tx, ty, 0, FIX)],
+    [{"name": "BAR", "i": "A", "j": "B", "section": "B"}],
+    [SEC], [{"name": "P"}],
+    tendons=[{"name": "T1", "pattern": "P", "joints": ["A", "B"], "force": Tt_l}],
+    cases=[{"type": "LinearStatic", "name": "P", "loads": [{"pattern": "P", "scale": 1.0}]}],
+    schema=20,
+), {"kind": "analytical", "source": "Straight tendon tension T along the unit chord e = (0.8, 0.6, 0) applies +T e at one anchor and -T e at the other",
+    "derivation": [
+        f"unit vector A->B = ({e_t[0]}, {e_t[1]}, 0); T = {Tt_l} N",
+        f"joint loads on the structure: A ({Tt_l * e_t[0]}, {Tt_l * e_t[1]}, 0), B ({-Tt_l * e_t[0]}, {-Tt_l * e_t[1]}, 0)",
+        "fixed anchor reactions are the opposite pair; net force and moment are zero",
+    ]}, [
+    exp("joint_reaction", "P", "A", "FX", -Tt_l * e_t[0], "N"),
+    exp("joint_reaction", "P", "A", "FY", -Tt_l * e_t[1], "N"),
+    exp("joint_reaction", "P", "B", "FX", Tt_l * e_t[0], "N"),
+    exp("joint_reaction", "P", "B", "FY", Tt_l * e_t[1], "N"),
+    exp("external_work", "P", "", "", 0.0, "J"),
+])
+
+# V-TENDON-002: bent tendon with an intermediate deviator joint.
+Tb_l = 1000.0
+pta, ptb, ptc = (0.0, 0.0, 0.0), (3.0, 0.0, 0.0), (6.0, 3.0, 0.0)
+e1_tb = tuple((b - a) / math.dist(pta, ptb) for a, b in zip(pta, ptb))
+e2_tb = tuple((c - b) / math.dist(ptb, ptc) for b, c in zip(ptb, ptc))
+fa_tb = tuple(Tb_l * v for v in e1_tb)
+fb_tb = tuple(Tb_l * (a + c) for a, c in zip(tuple(-v for v in e1_tb), e2_tb))
+fc_tb = tuple(-Tb_l * v for v in e2_tb)
+write("V-TENDON-002", "Bent prestressing tendon: anchor forces and deviator force at the interior joint",
+      ["F05-002"], model(
+    "V-TENDON-002 bent tendon",
+    [J("A", *pta, FIX), J("B", *ptb, FIX), J("C", *ptc, FIX)],
+    [{"name": "AB", "i": "A", "j": "B", "section": "B"},
+     {"name": "BC", "i": "B", "j": "C", "section": "B"}],
+    [SEC], [{"name": "P"}],
+    tendons=[{"name": "T1", "pattern": "P", "joints": ["A", "B", "C"], "force": Tb_l}],
+    cases=[{"type": "LinearStatic", "name": "P", "loads": [{"pattern": "P", "scale": 1.0}]}],
+    schema=20,
+), {"kind": "analytical", "source": "Polyline tendon tension T: anchor forces +T along each end segment, interior deviator force T(e_prev + e_next), all opposed by support reactions",
+    "derivation": [
+        f"A(0,0,0), B(3,0,0), C(6,3,0); e_AB = ({e1_tb[0]:.12g}, {e1_tb[1]:.12g}, 0), e_BC = ({e2_tb[0]:.12g}, {e2_tb[1]:.12g}, 0)",
+        f"loads on structure: A {fa_tb}, B {fb_tb}, C {fc_tb} (N); reactions are minus those loads",
+        "the three forces sum to zero and their moment about A is zero",
+    ]}, [
+    exp("joint_reaction", "P", "A", "FX", -fa_tb[0], "N"),
+    exp("joint_reaction", "P", "A", "FY", -fa_tb[1], "N"),
+    exp("joint_reaction", "P", "B", "FX", -fb_tb[0], "N"),
+    exp("joint_reaction", "P", "B", "FY", -fb_tb[1], "N"),
+    exp("joint_reaction", "P", "C", "FX", -fc_tb[0], "N"),
+    exp("joint_reaction", "P", "C", "FY", -fc_tb[1], "N"),
+])
+
+
+# ---------------------------------------------------------------- time histories (decision 0051)
+TH_TOL = "time-history-v1"
+TH_ROWS = "history_displacement", "history_velocity", "history_acceleration"
+
+# V-TH-001: one grounded spring-mass oscillator, modal history under a step load.
+m_th = 1000.0
+w_th = 2.0 * math.pi
+k_th = m_th * w_th * w_th
+F_th = 1000.0
+
+
+def th_step(t, f=F_th, k=k_th, m=m_th, w=w_th):
+    return f / k * (1.0 - math.cos(w * t)), f / k * w * math.sin(w * t), f / m * math.cos(w * t)
+
+
+th1_model = model(
+    "V-TH-001 modal SDOF oscillator",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [k_th, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    [], [], [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "A", "values": [F_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    time_functions=[{"name": "STEP", "points": [[0.0, 1.0]]}],
+    cases=[{"type": "TimeHistory", "name": "MODAL", "dt": 0.01, "steps": 50, "method": "modal",
+            "modes": 1, "modal_damping": 0.0, "loads": [{"pattern": "P", "scale": 1.0}],
+            "load_function": "STEP"}],
+    schema=21,
+)
+th1_rows = []
+for step_th in (12, 25, 37):
+    t_th = step_th * 0.01
+    u_th, v_th, a_th = th_step(t_th)
+    th1_rows += [
+        exp("history_displacement", "MODAL", "A", "UX", u_th, "m", step=step_th),
+        exp("history_velocity", "MODAL", "A", "UX", v_th, "m/s", step=step_th),
+    ]
+    if step_th != 25:  # at quarter period the exact acceleration is zero
+        th1_rows.append(exp("history_acceleration", "MODAL", "A", "UX", a_th, "m/s^2", step=step_th))
+u_end, _, _ = th_step(0.5)
+th1_rows.append(exp("joint_displacement", "MODAL", "A", "UX", u_end, "m"))
+write("V-TH-001", "Modal history of a 1-DOF spring-mass oscillator under a step load against the closed form",
+      ["F11-001"], th1_model,
+      {"kind": "analytical",
+       "source": "Undamped 1-DOF step response u = F/k (1 - cos(w t)), v = F/k w sin(w t), a = F/m cos(w t)",
+       "derivation": [
+           f"m = {m_th} kg, k = m (2 pi)^2 = {k_th:.12g} N/m, w = 2 pi rad/s, F = {F_th} N; a modal history with one mode and Newmark average acceleration at dt = 0.01 s",
+           "the expected values are the continuous closed form; the time-history tolerance bounds the O(dt^2) Newmark discretization error at the sampled steps",
+       ]}, th1_rows, tol=TH_TOL)
+
+# V-TH-002: direct integration (Newmark undamped/damped with Rayleigh stiffness damping, and HHT).
+zeta_th = 0.05
+a1_th = 2.0 * zeta_th / w_th
+wd_th = w_th * math.sqrt(1.0 - zeta_th * zeta_th)
+
+
+def th_damped(t, f=F_th, k=k_th, m=m_th, w=w_th, z=zeta_th, wd=wd_th, a1=a1_th):
+    e = math.exp(-z * w * t)
+    root = math.sqrt(1.0 - z * z)
+    u = f / k * (1.0 - e * (math.cos(wd * t) + z / root * math.sin(wd * t)))
+    v = f / k * e * (w / root) * math.sin(wd * t)
+    a = (f - k * u - a1 * k * v) / m
+    return u, v, a
+
+
+th2_cases = [
+    {"type": "TimeHistory", "name": "UNDAMPED", "dt": 0.01, "steps": 50, "method": "direct",
+     "integrator": {"kind": "Newmark", "gamma": 0.5, "beta": 0.25},
+     "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+    {"type": "TimeHistory", "name": "NEWMARK", "dt": 0.01, "steps": 50, "method": "direct",
+     "integrator": {"kind": "Newmark", "gamma": 0.5, "beta": 0.25},
+     "damping": {"mass": 0.0, "stiffness": a1_th},
+     "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+    {"type": "TimeHistory", "name": "HHT", "dt": 0.01, "steps": 50, "method": "direct",
+     "integrator": {"kind": "Hht", "alpha": -0.02},
+     "damping": {"mass": 0.0, "stiffness": a1_th},
+     "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+]
+th2_model = json.loads(json.dumps(th1_model))
+th2_model["title"] = "V-TH-002 direct linear SDOF oscillator"
+th2_model["load_cases"] = th2_cases
+th2_rows = []
+for case_name, damped in (("UNDAMPED", False), ("NEWMARK", True), ("HHT", True)):
+    for step_th in (10, 30):
+        t_th = step_th * 0.01
+        u_th, v_th, a_th = th_damped(t_th) if damped else th_step(t_th)
+        th2_rows += [
+            exp("history_displacement", case_name, "A", "UX", u_th, "m", step=step_th),
+            exp("history_velocity", case_name, "A", "UX", v_th, "m/s", step=step_th),
+            exp("history_acceleration", case_name, "A", "UX", a_th, "m/s^2", step=step_th),
+        ]
+write("V-TH-002", "Direct linear history: Newmark undamped and damped with Rayleigh stiffness damping, and HHT",
+      ["F11-002"], th2_model,
+      {"kind": "analytical",
+       "source": "Undamped step response and underdamped 1-DOF step response with zeta = a1 w/2 = 0.05",
+       "derivation": [
+           f"Rayleigh C = a1 K with a1 = 2 zeta / w = {a1_th:.12g} s gives zeta = {zeta_th}; wd = w sqrt(1-zeta^2) = {wd_th:.12g} rad/s",
+           "u = F/k [1 - e^{-zeta w t}(cos(wd t) + zeta/sqrt(1-zeta^2) sin(wd t))], v = F/k e^{-zeta w t} (w/sqrt(1-zeta^2)) sin(wd t), a = (F - k u - a1 k v)/m",
+           "Newmark average acceleration and HHT alpha = -0.02 at dt = 0.01 s; the time-history tolerance bounds their discretization error against the closed form",
+       ]}, th2_rows, tol=TH_TOL)
+
+# V-TH-003: two coupled oscillators, modal and direct histories against the closed form.
+m2_th = 1000.0
+w1_2 = 2.0 * math.pi
+w2_2 = 4.0 * math.pi
+kg_2 = m2_th * w1_2 * w1_2
+kl_2 = 0.5 * m2_th * (w2_2 * w2_2 - w1_2 * w1_2)
+F2_th = 1000.0
+
+
+def th_two_dof(t, joint):
+    c1, s1 = math.cos(w1_2 * t), math.sin(w1_2 * t)
+    c2, s2 = math.cos(w2_2 * t), math.sin(w2_2 * t)
+    scale = F2_th / (2.0 * m2_th)
+    u = scale * ((1.0 - c1) / w1_2**2 + (1.0 - c2) / w2_2**2)
+    v = scale * (s1 / w1_2 + s2 / w2_2)
+    a = scale * (c1 + c2)
+    if joint == "B":
+        u = scale * ((1.0 - c1) / w1_2**2 - (1.0 - c2) / w2_2**2)
+        v = scale * (s1 / w1_2 - s2 / w2_2)
+        a = scale * (c1 - c2)
+    return u, v, a
+
+
+th3_model = model(
+    "V-TH-003 two coupled oscillators",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [kg_2, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m2_th, 0.0, 0.0, 0.0, 0.0, 0.0]},
+     {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [kg_2, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m2_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    [], [], [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "A", "values": [F2_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    links=[{"name": "L", "i": "A", "j": "B", "components": [
+        {"component": "UX", "law": {"kind": "Elastic", "stiffness": kl_2}}]}],
+    time_functions=[{"name": "STEP", "points": [[0.0, 1.0]]}],
+    cases=[
+        {"type": "TimeHistory", "name": "MODAL2", "dt": 0.005, "steps": 100, "method": "modal",
+         "modes": 2, "modal_damping": 0.0, "loads": [{"pattern": "P", "scale": 1.0}],
+         "load_function": "STEP"},
+        {"type": "TimeHistory", "name": "DIRECT2", "dt": 0.005, "steps": 100, "method": "direct",
+         "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP"},
+    ],
+    schema=21,
+)
+th3_rows = []
+for case_name in ("MODAL2", "DIRECT2"):
+    for step_th in (25, 75):
+        t_th = step_th * 0.005
+        for joint_th in ("A", "B"):
+            u_th, v_th, a_th = th_two_dof(t_th, joint_th)
+            th3_rows += [
+                exp("history_displacement", case_name, joint_th, "UX", u_th, "m", step=step_th),
+                exp("history_velocity", case_name, joint_th, "UX", v_th, "m/s", step=step_th),
+                exp("history_acceleration", case_name, joint_th, "UX", a_th, "m/s^2", step=step_th),
+            ]
+write("V-TH-003", "Two coupled oscillators: modal and direct time histories against modal superposition",
+      ["F11-001", "F11-002"], th3_model,
+      {"kind": "analytical",
+       "source": "Two equal masses with grounded springs and a coupler: modes (1,1) and (1,-1), w1 = 2 pi and w2 = 4 pi rad/s",
+       "derivation": [
+           f"kg = m w1^2 = {kg_2:.12g} N/m, kl = m (w2^2 - w1^2)/2 = {kl_2:.12g} N/m; modal force p_i = F/sqrt(2m) for i = 1, 2",
+           "u_A = F/(2m)[(1-cos w1 t)/w1^2 + (1-cos w2 t)/w2^2], u_B = F/(2m)[(1-cos w1 t)/w1^2 - (1-cos w2 t)/w2^2], and their time derivatives",
+           "modal history (two modes) and direct Newmark average acceleration at dt = 0.005 s; the time-history tolerance bounds the integrator error",
+       ]}, th3_rows, tol=TH_TOL)
+
+# V-TH-004: uniform base acceleration on a 1-DOF oscillator, direct and modal.
+ag_th = 3.0
+th4_model = model(
+    "V-TH-004 base acceleration SDOF",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "springs": [k_th, 0.0, 0.0, 0.0, 0.0, 0.0], "added_mass": [m_th, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    [], [], [],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    time_functions=[{"name": "AG", "points": [[0.0, ag_th]]}],
+    cases=[
+        {"type": "TimeHistory", "name": "BASE_DIRECT", "dt": 0.01, "steps": 50, "method": "direct",
+         "loads": [], "ground_acceleration": {"axis": "X", "function": "AG"}},
+        {"type": "TimeHistory", "name": "BASE_MODAL", "dt": 0.01, "steps": 50, "method": "modal",
+         "modes": 1, "modal_damping": 0.0, "loads": [],
+         "ground_acceleration": {"axis": "X", "function": "AG"}},
+    ],
+    schema=21,
+)
+th4_rows = []
+for case_name in ("BASE_DIRECT", "BASE_MODAL"):
+    for step_th in (10, 30):
+        t_th = step_th * 0.01
+        u_rel = -ag_th / w_th**2 * (1.0 - math.cos(w_th * t_th))
+        v_rel = -ag_th / w_th * math.sin(w_th * t_th)
+        a_rel = -ag_th * math.cos(w_th * t_th)
+        th4_rows += [
+            exp("history_displacement", case_name, "A", "UX", u_rel, "m", step=step_th),
+            exp("history_velocity", case_name, "A", "UX", v_rel, "m/s", step=step_th),
+            exp("history_acceleration", case_name, "A", "UX", a_rel, "m/s^2", step=step_th),
+        ]
+write("V-TH-004", "Uniform base acceleration: direct and modal histories of a 1-DOF oscillator relative to the ground",
+      ["F11-004", "F11-002", "F11-001"], th4_model,
+      {"kind": "analytical",
+       "source": "Relative-coordinate oscillator under uniform ground acceleration: u = -ag/w^2 (1 - cos(w t)), v = -ag/w sin(w t), a = -ag cos(w t)",
+       "derivation": [
+           f"m ü + k u = -m ag with m = {m_th} kg, k = {k_th:.12g} N/m, w = 2 pi rad/s and a constant ground acceleration ag = {ag_th} m/s^2",
+           "history displacement, velocity and acceleration are the relative-coordinate response of the free joint UX; supports stay at zero relative motion",
+       ]}, th4_rows, tol=TH_TOL)
+
+# V-TH-005: multi-support excitation through two links with different support movements.
+k1_ms, k2_ms, m_ms, p0_ms = 2e5, 1e5, 1000.0, 0.01
+w_ms = math.sqrt((k1_ms + k2_ms) / m_ms)
+
+
+def th_multi(t):
+    amp = (k1_ms * p0_ms + k2_ms * (-p0_ms)) / (k1_ms + k2_ms)
+    return amp * (1.0 - math.cos(w_ms * t)), amp * w_ms * math.sin(w_ms * t), amp * w_ms * w_ms * math.cos(w_ms * t)
+
+
+th5_model = model(
+    "V-TH-005 multi-support links",
+    [{"name": "A", "x": 0.0, "y": 0.0, "z": 0.0, "restraint": FIX},
+     {"name": "B", "x": 1.0, "y": 0.0, "z": 0.0, "restraint": [False, True, True, True, True, True],
+      "added_mass": [m_ms, 0.0, 0.0, 0.0, 0.0, 0.0]},
+     {"name": "C", "x": 2.0, "y": 0.0, "z": 0.0, "restraint": FIX}],
+    [], [], [],
+    materials=[{"name": "M", "e": 2e11, "nu": 0.3, "unit_weight": 0.0}],
+    links=[
+        {"name": "L1", "i": "A", "j": "B", "components": [
+            {"component": "UX", "law": {"kind": "Elastic", "stiffness": k1_ms}}]},
+        {"name": "L2", "i": "B", "j": "C", "components": [
+            {"component": "UX", "law": {"kind": "Elastic", "stiffness": k2_ms}}]},
+    ],
+    time_functions=[{"name": "PA", "points": [[0.0, p0_ms]]},
+                    {"name": "PC", "points": [[0.0, -p0_ms]]}],
+    cases=[{"type": "TimeHistory", "name": "MS", "dt": 0.001, "steps": 200, "method": "direct",
+            "loads": [],
+            "support_motions": [{"joint": "A", "component": "UX", "function": "PA"},
+                                {"joint": "C", "component": "UX", "function": "PC"}]}],
+    schema=21,
+)
+th5_rows = []
+for step_th in (100, 200):
+    t_th = step_th * 0.001
+    u_ms, v_ms, a_ms = th_multi(t_th)
+    th5_rows += [
+        exp("history_displacement", "MS", "B", "UX", u_ms, "m", step=step_th),
+        exp("history_velocity", "MS", "B", "UX", v_ms, "m/s", step=step_th),
+        exp("history_acceleration", "MS", "B", "UX", a_ms, "m/s^2", step=step_th),
+    ]
+th5_rows += [
+    exp("history_displacement", "MS", "A", "UX", p0_ms, "m", step=100),
+    exp("history_displacement", "MS", "C", "UX", -p0_ms, "m", step=100),
+    exp("joint_displacement", "MS", "B", "UX", th_multi(0.2)[0], "m"),
+]
+write("V-TH-005", "Multi-support excitation: two supports moving oppositely through two elastic links",
+      ["F11-004"], th5_model,
+      {"kind": "analytical",
+       "source": "Free joint B with mass m between two prescribed supports through links k1 and k2: m u'' + (k1+k2) u = k1 pA(t) + k2 pC(t)",
+       "derivation": [
+           f"k1 = {k1_ms} N/m, k2 = {k2_ms} N/m, m = {m_ms} kg, pA = {p0_ms} m and pC = {-p0_ms} m (step at t = 0)",
+           f"w = sqrt((k1+k2)/m) = {w_ms:.12g} rad/s; static displacement (k1 pA + k2 pC)/(k1+k2) = {(k1_ms * p0_ms + k2_ms * (-p0_ms)) / (k1_ms + k2_ms):.12g} m",
+           "u_B = amplitude (1 - cos(w t)), v_B = amplitude w sin(w t), a_B = amplitude w^2 cos(w t); prescribed support histories are held constant",
+       ]}, th5_rows, tol=TH_TOL)
+
+# V-TH-006: nonlinear direct history of a fiber bar with a perfect plastic law.
+L_nl, A_nl, fy_nl, m_nl = 2.0, 0.001, 250e6, 1000.0
+k_nl = E * A_nl / L_nl
+Fy_nl = fy_nl * A_nl
+F_nl = 1.5 * Fy_nl
+w_nl = math.sqrt(k_nl / m_nl)
+uy_nl = Fy_nl / k_nl
+t1_nl = math.acos(1.0 - Fy_nl / F_nl) / w_nl
+v1_nl = w_nl * math.sqrt((F_nl / k_nl) ** 2 - (F_nl / k_nl - uy_nl) ** 2)
+fib_th = [{"area": A_nl / 4.0, "y": y, "z": z} for y in (-0.02, 0.02) for z in (-0.02, 0.02)]
+
+
+def th_nl(t):
+    if t <= t1_nl:
+        return th_step(t, f=F_nl, k=k_nl, m=m_nl, w=w_nl)
+    tau = t - t1_nl
+    a = (F_nl - Fy_nl) / m_nl
+    u = uy_nl + v1_nl * tau + 0.5 * a * tau * tau
+    v = v1_nl + a * tau
+    return u, v, a
+
+
+th6_model = model(
+    "V-TH-006 nonlinear fiber bar",
+    [J("1", 0.0, 0.0, 0.0, FIX),
+     J("2", L_nl, 0.0, 0.0, [False, True, True, True, True, True])],
+    [{"name": "BAR", "i": "1", "j": "2", "section": "B"}],
+    [{"name": "B", "material": "S", "j": 1e-6, "fibers": fib_th}],
+    [{"name": "P"}],
+    joint_loads=[{"pattern": "P", "joint": "2", "values": [F_nl, 0.0, 0.0, 0.0, 0.0, 0.0]}],
+    materials=[{"name": "S", "e": E, "nu": NU, "unit_weight": 0.0,
+                "nonlinear": {"kind": "Bilinear", "yield_stress": fy_nl, "hardening": 0.0}}],
+    time_functions=[{"name": "STEP", "points": [[0.0, 1.0]]}],
+    cases=[{"type": "TimeHistory", "name": "NL", "dt": 0.0001, "steps": 60, "method": "direct",
+            "integrator": {"kind": "Newmark", "gamma": 0.5, "beta": 0.25},
+            "loads": [{"pattern": "P", "scale": 1.0}], "load_function": "STEP",
+            "max_iterations": 50, "tolerance": 1e-10}],
+    schema=21,
+)
+# The material nonlinearity needs a fiber state with zero added mass; assign the tip mass explicitly.
+for joint in th6_model["joints"]:
+    if joint["name"] == "2":
+        joint["added_mass"] = [m_nl, 0.0, 0.0, 0.0, 0.0, 0.0]
+th6_rows = []
+for step_th in (30, 45, 60):
+    t_th = step_th * 0.0001
+    u_th, v_th, a_th = th_nl(t_th)
+    th6_rows += [
+        exp("history_displacement", "NL", "2", "UX", u_th, "m", step=step_th),
+        exp("history_velocity", "NL", "2", "UX", v_th, "m/s", step=step_th),
+        exp("history_acceleration", "NL", "2", "UX", a_th, "m/s^2", step=step_th),
+    ]
+u_nl_end, _, _ = th_nl(0.006)
+th6_rows += [
+    exp("joint_displacement", "NL", "2", "UX", u_nl_end, "m"),
+    exp("joint_reaction", "NL", "1", "FX", -Fy_nl, "N"),
+]
+write("V-TH-006", "Nonlinear direct history: elastic-perfectly plastic fiber bar under a step load",
+      ["F11-003", "F12-001"], th6_model,
+      {"kind": "analytical",
+       "source": "1-DOF elastic-perfectly plastic fiber bar under a step force F > Fy: elastic oscillator until yield, then constant acceleration (F - Fy)/m",
+       "derivation": [
+           f"E = {E:.12g} Pa, A = {A_nl} m^2, L = {L_nl} m, k = EA/L = {k_nl:.12g} N/m, m = {m_nl} kg, fy = {fy_nl:.12g} Pa, Fy = fy A = {Fy_nl:.12g} N, F = {F_nl:.12g} N",
+           f"yield displacement uy = Fy/k = {uy_nl:.12g} m; w = sqrt(k/m) = {w_nl:.12g} rad/s; t1 = acos(1 - Fy/F)/w = {t1_nl:.12g} s; v1 = w sqrt((F/k)^2 - (F/k - uy)^2) = {v1_nl:.12g} m/s",
+           f"t <= t1: elastic step response; t > t1: u = uy + v1 (t-t1) + 0.5 (F-Fy)/m (t-t1)^2, v = v1 + (F-Fy)/m (t-t1), a = (F-Fy)/m = {(F_nl - Fy_nl) / m_nl:.12g} m/s^2",
+           "Newmark average acceleration at dt = 1e-4 s with Newton residual tolerance 1e-10; final bar force is Fy = 250 kN, so the fixed-end reaction is -Fy",
+       ]}, th6_rows, tol=TH_TOL)
 
 print("cases written to", ROOT)

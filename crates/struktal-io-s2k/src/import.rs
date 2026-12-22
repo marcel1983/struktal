@@ -375,6 +375,7 @@ impl Importer<'_> {
                 as2: self.num_or(T, row, "AS2", 0.0) * a2,
                 as3: self.num_or(T, row, "AS3", 0.0) * a3,
                 fibers: None,
+                plastic: None,
             };
             let section = with_unit_factors(section, w_mod / a_mod, m_mod / a_mod, materials);
             out.insert(name, (section, a_mod));
@@ -1735,6 +1736,9 @@ pub fn import_with_options(s2k: &S2k, opts: ImportOptions) -> Result<Imported, V
         sections: used,
         joints,
         frames,
+        links: Vec::new(),
+        cables: Vec::new(),
+        tendons: Vec::new(),
         area_sections,
         areas,
         constraints,
@@ -1746,6 +1750,7 @@ pub fn import_with_options(s2k: &S2k, opts: ImportOptions) -> Result<Imported, V
         response_spectra: Vec::new(),
         mass_source: None,
         load_cases: Vec::new(),
+        time_functions: Vec::new(),
         combinations: Vec::new(),
     };
     im.loads(&mut model, &|f| frame_names.iter().any(|n| n == f));

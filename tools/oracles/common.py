@@ -79,10 +79,11 @@ def load_model(path):
         mat["unit_weight"] = mat.get("unit_weight", 0.0) * f / l**3
         mat["mass_density"] = mat.get("mass_density", 0.0) * f / l**4
         if mat.get("nonlinear") is not None:
-            if "yield_stress" in mat["nonlinear"]:
-                mat["nonlinear"]["yield_stress"] *= stress
-            if "tension_modulus" in mat["nonlinear"]:
-                mat["nonlinear"]["tension_modulus"] *= stress
+            law = mat["nonlinear"]
+            for key in ("yield_stress", "tension_modulus", "compressive_strength", "residual_strength",
+                        "tensile_strength", "tension_softening_modulus"):
+                if key in law:
+                    law[key] *= stress
     for s in m["sections"]:
         if s.get("shape"):
             raise SystemExit("parametric sections are not translated: their properties would only repeat the same formulas")
@@ -103,6 +104,10 @@ def load_model(path):
                 s[k] *= l**4
             s["as2"] = s.get("as2", 0.0) * l**2
             s["as3"] = s.get("as3", 0.0) * l**2
+        if s.get("plastic") is not None:
+            s["plastic"]["yield_stress"] *= stress
+            s["plastic"]["z22"] *= l**3
+            s["plastic"]["z33"] *= l**3
     for j in m["joints"]:
         for k in "xyz":
             j[k] *= l
@@ -112,6 +117,24 @@ def load_model(path):
         j["xyz"] = [j["x"], j["y"], j["z"]]
         am = j.get("added_mass") or [0.0] * 6
         j["added_mass"] = [v * f / l for v in am[:3]] + [v * f * l for v in am[3:]]
+    for link in m.get("links", []):
+        for comp in link["components"]:
+            rotational = comp["component"] in ("RX", "RY", "RZ")
+            stiff = f * l if rotational else f / l
+            law = comp["law"]
+            law["stiffness"] *= stiff
+            if "yield_force" in law:
+                law["yield_force"] *= f * l if rotational else f
+            if "gap" in law and not rotational:
+                law["gap"] *= l
+    for cable in m.get("cables", []):
+        cable["area"] *= l * l
+        if cable.get("initial_tension") is not None:
+            cable["initial_tension"] *= f
+        if cable.get("sag") is not None:
+            cable["sag"] *= l
+    for tendon in m.get("tendons", []):
+        tendon["force"] *= f
     by_joint = {j["name"]: j for j in m["joints"]}
     by_section = {s["name"]: s for s in m["sections"]}
     by_material = {x["name"]: x for x in m["materials"]}
@@ -165,6 +188,16 @@ def load_model(path):
     for c in m.get("load_cases", []):
         if c["type"] == "ResponseSpectrum":
             c["scale"] *= l  # the function is in g units, the scale turns it into length/s2
+        if c["type"] == "NonlinearStatic" and c.get("control"):
+            ctrl = c["control"]
+            if ctrl["type"] == "Displacement" and ctrl["component"] in ("UX", "UY", "UZ"):
+                ctrl["target"] *= l
+            elif ctrl["type"] == "ArcLength":
+                ctrl["psi"] *= l / f
+                ctrl["step_length"] *= l
+                if ctrl.get("initial_step_length") is not None:
+                    ctrl["initial_step_length"] *= l
+                ctrl["min_step_length"] = ctrl.get("min_step_length", 0.0) * l
     m["by_joint"] = by_joint
     expand_mesh(m)
     # Struktal meshes areas (decision 0038); the external engines get the object
@@ -389,11 +422,38 @@ def case_loads(m, case, automatic=True):
         for fr in m["frames_orig"]
     }
     by_frame = {fr["name"]: fr for fr in m["frames_orig"]}
+    for tendon in m.get("tendons", []):
+        sc = scale.get(tendon["pattern"], 0.0)
+        if sc == 0.0:
+            continue
+        pts = [m["by_joint"][name]["xyz"] for name in tendon["joints"]]
+        for k, name in enumerate(tendon["joints"]):
+            f = [0.0, 0.0, 0.0]
+            if k > 0:
+                a, b = pts[k], pts[k - 1]
+                d = [b[c] - a[c] for c in range(3)]
+                length = math.sqrt(dot(d, d))
+                f = [f[c] + tendon["force"] * d[c] / length for c in range(3)]
+            if k + 1 < len(pts):
+                a, b = pts[k], pts[k + 1]
+                d = [b[c] - a[c] for c in range(3)]
+                length = math.sqrt(dot(d, d))
+                f = [f[c] + tendon["force"] * d[c] / length for c in range(3)]
+            t = joints.setdefault(name, [0.0] * 6)
+            joints[name] = [t[c] + (sc * f[c] if c < 3 else 0.0) for c in range(6)]
     for p in m.get("load_patterns", []):
         sc = scale.get(p["name"], 0.0) * p.get("self_weight_multiplier", 0.0)
         if sc != 0.0:
             for fr in m["frames_orig"]:
                 frames[fr["name"]]["uniform"][2] -= fr["mat"]["unit_weight"] * fr["sec"]["area"] * sc
+            for cable in m.get("cables", []):
+                mat = next(x for x in m["materials"] if x["name"] == cable["material"])
+                xi, xj = m["by_joint"][cable["i"]]["xyz"], m["by_joint"][cable["j"]]["xyz"]
+                length = math.dist(xi, xj)
+                total = mat["unit_weight"] * cable["area"] * length * sc
+                for name in (cable["i"], cable["j"]):
+                    t = joints.setdefault(name, [0.0] * 6)
+                    joints[name] = [t[c] + (half if c == 2 else 0.0) for c in range(6)] if (half := -0.5 * total) else t
     for fl in m.get("frame_loads", []):
         sc = scale.get(fl["pattern"], 0.0)
         if sc == 0.0:
@@ -479,13 +539,41 @@ def combine(results, m):
             results[c["name"]] = {"status": "ok", "joints": joints}
 
 
-def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None):
+def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None, solve_pushover=None, solve_history=None):
     """Usage: runner.py model.json output.json. Engines also print to stdout."""
     m = load_model(sys.argv[1])
     results = {}
     for case in m.get("load_cases", []):
         if m.get("unsupported"):
             results[case["name"]] = {"status": "unsupported", "reason": m["unsupported"]}
+            continue
+        if case["type"] == "Buckling":
+            results[case["name"]] = {
+                "status": "unsupported",
+                "reason": "linear buckling eigenvalues are not translated to this engine",
+            }
+            continue
+        if case["type"] == "Pushover":
+            if solve_pushover is None:
+                results[case["name"]] = {"status": "skipped", "reason": "Pushover is not translated for this engine"}
+                continue
+            try:
+                results[case["name"]] = {"status": "ok", **solve_pushover(m, case)}
+            except Unsupported as e:
+                results[case["name"]] = {"status": "unsupported", "reason": str(e)}
+            except Exception as e:  # noqa: BLE001
+                results[case["name"]] = {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
+            continue
+        if case["type"] == "TimeHistory":
+            if solve_history is None:
+                results[case["name"]] = {"status": "skipped", "reason": "TimeHistory is not translated for this engine"}
+                continue
+            try:
+                results[case["name"]] = {"status": "ok", "joints": solve_history(m, case)}
+            except Unsupported as e:
+                results[case["name"]] = {"status": "unsupported", "reason": str(e)}
+            except Exception as e:  # noqa: BLE001
+                results[case["name"]] = {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
             continue
         if case["type"] in ("Modal", "ResponseSpectrum"):
             solve = solve_modes if case["type"] == "Modal" else solve_spectrum
@@ -503,13 +591,21 @@ def main(engine, version, solve_case, solve_modes=None, solve_spectrum=None):
                 results[case["name"]] = {"status": "failed", "reason": f"{type(e).__name__}: {e}"[:300]}
             continue
         try:
-            m["_pdelta"] = case.get("type") == "NonlinearStatic" and case.get("geometric") == "PDelta"
-            m["_material"] = (
+            geometric = case.get("geometric")
+            m["_pdelta"] = case.get("type") == "NonlinearStatic" and geometric == "PDelta"
+            m["_corotational"] = case.get("type") == "NonlinearStatic" and geometric == "Corotational"
+            has_nonlinear_links = any(
+                comp["law"]["kind"] != "Elastic"
+                for link in m.get("links", [])
+                for comp in link["components"]
+            )
+            m["_material"] = bool(
                 case.get("type") == "NonlinearStatic"
-                and case.get("geometric") == "None"
-                and any(s.get("fibers") is not None for s in m["sections"])
+                and geometric in ("None", "PDelta", "Corotational")
+                and (any(s.get("fibers") is not None for s in m["sections"]) or has_nonlinear_links)
             )
             m["_steps"] = int(case.get("steps", 1))
+            m["_control"] = case.get("control") or {"type": "Load"}
             joints = solve_case(m, case_loads(m, case))
             results[case["name"]] = {"status": "ok", "joints": joints}
         except Unsupported as e:

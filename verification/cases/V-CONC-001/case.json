@@ -1,0 +1,110 @@
+{
+  "case_id": "V-CONC-001",
+  "title": "Concrete uniaxial law in a fiber bar: compression softening and tension softening under displacement control",
+  "feature_ids": [
+    "F12-001"
+  ],
+  "model": "model.json",
+  "model_sha256": "838dae50323d50f298fc879cc754b8534d016af076100d1a133e34ac1c6f8575",
+  "tolerances_file": "../../tolerances.json",
+  "tolerances_id": "linear-closed-form-v1",
+  "reference": {
+    "kind": "analytical",
+    "source": "Uniaxial concrete envelope in tools/gen_cases.py: parabolic compression, linear softening to residual strength, linear tension softening",
+    "derivation": [
+      "E0 = 2 fc/epsc0 = 30000000000 Pa; compression at eps = -0.006: sigma = -fc + (fc - fcu)(|eps| - epsc0)/(epscu - epsc0) = -17500000 Pa",
+      "tension peak strain ft/E0 = 0.0001; at eps = 0.00015: sigma = ft - Ets (eps - ft/E0) = 1500000 Pa",
+      "uniform fiber bar: u = eps L (compression -0.012 m, tension 0.0003 m); N = sigma A = -175000 N and 15000 N",
+      "load factor is 1 because each reference pattern is the equilibrium nodal force; reactions are -N; the controlled path crosses the compression peak into the softening branch"
+    ]
+  },
+  "expected_status": [],
+  "expected": [
+    {
+      "result": "joint_displacement",
+      "case": "COMP",
+      "entity": "2",
+      "component": "UX",
+      "value": -0.012,
+      "unit": "m"
+    },
+    {
+      "result": "nonlinear_load_factor",
+      "case": "COMP",
+      "entity": "",
+      "component": "",
+      "value": 1.0,
+      "unit": "1"
+    },
+    {
+      "result": "nonlinear_controlled_displacement",
+      "case": "COMP",
+      "entity": "",
+      "component": "",
+      "value": -0.012,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "COMP",
+      "entity": "1",
+      "component": "FX",
+      "value": 175000.0,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "COMP",
+      "entity": "BAR",
+      "component": "P",
+      "value": -175000.0,
+      "unit": "N",
+      "rel": 0.5
+    },
+    {
+      "result": "joint_displacement",
+      "case": "TENS",
+      "entity": "2",
+      "component": "UX",
+      "value": 0.0003,
+      "unit": "m"
+    },
+    {
+      "result": "nonlinear_load_factor",
+      "case": "TENS",
+      "entity": "",
+      "component": "",
+      "value": 1.0,
+      "unit": "1"
+    },
+    {
+      "result": "nonlinear_controlled_displacement",
+      "case": "TENS",
+      "entity": "",
+      "component": "",
+      "value": 0.0003,
+      "unit": "m"
+    },
+    {
+      "result": "joint_reaction",
+      "case": "TENS",
+      "entity": "1",
+      "component": "FX",
+      "value": -15000.000000000005,
+      "unit": "N"
+    },
+    {
+      "result": "frame_station",
+      "case": "TENS",
+      "entity": "BAR",
+      "component": "P",
+      "value": 15000.000000000005,
+      "unit": "N",
+      "rel": 0.5
+    }
+  ],
+  "oracle": {
+    "sap2000": "oracle_pending",
+    "independent": "analytical"
+  }
+}
